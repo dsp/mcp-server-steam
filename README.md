@@ -40,7 +40,7 @@ STEAM_API_KEY=your_steam_api_key
 
 2. Use the development shell:
    ```bash
-   devshell shell
+   devenv shell
    ```
    This will set up the required development environment with all necessary dependencies.
 

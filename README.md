@@ -2,6 +2,10 @@
 
 A Model Context Protocol (MCP) server that provides Steam gaming context to AI assistants. This service integrates with the Steam API to fetch user gaming information and exposes it through the MCP protocol, allowing AI assistants to access and understand users' gaming activities and preferences.
 
+<a href="https://glama.ai/mcp/servers/@dsp/mcp-server-steam">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/@dsp/mcp-server-steam/badge" alt="steam MCP server" />
+</a>
+
 ## Installation
 
 ### Using Docker (Recommended)

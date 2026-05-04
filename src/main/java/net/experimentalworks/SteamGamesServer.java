@@ -32,20 +32,18 @@ public class SteamGamesServer {
   public SteamGamesServer(ServerMcpTransport transport) {
     String version = getClass().getPackage().getImplementationVersion();
     if (version == null) {
-      version = "1.0.0"; // Fallback version if not found
+      version = "1.0.0";
     }
     this.server =
         McpServer.async(transport)
             .serverInfo("steam-games", version)
             .capabilities(ServerCapabilities.builder().tools(true).logging().build())
+            .tools(createGetGamesTool(), createGetRecentGamesTool())
             .build();
   }
 
   public Mono<Void> run() {
-    return server
-        .addTool(createGetGamesTool())
-        .then(server.addTool(createGetRecentGamesTool()))
-        .then(Mono.never());
+    return Mono.never();
   }
 
   private static McpServerFeatures.AsyncToolRegistration createGetGamesTool() {

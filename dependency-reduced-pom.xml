@@ -88,7 +88,7 @@
   </dependencies>
   <properties>
     <maven.compiler.release>19</maven.compiler.release>
-    <spotless.version>2.44.2</spotless.version>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <spotless.version>2.44.2</spotless.version>
   </properties>
 </project>

@@ -1,0 +1,182 @@
+//! MCP Apps views (extension `io.modelcontextprotocol/ui`).
+//!
+//! Three tools have an interactive view: a self-contained HTML document
+//! embedded in the binary and served as a `ui://` resource. A host that
+//! supports MCP Apps finds the view through the tool's `_meta`, reads the
+//! resource and renders it from the same `structuredContent` the model
+//! gets. rmcp has no helpers for this extension; it is plain `_meta` and a
+//! resource, written out here.
+//!
+//! What is advertised to whom:
+//!
+//! - **Tool `_meta` is the same for every client.** `tools/list` has no
+//!   per-client variants, so it stays cacheable by anyone, and a host that
+//!   does not know the key ignores it. Hosts normally keep `_meta` away
+//!   from the model, so it costs no context.
+//! - **`resources/read` works for every client.** A host renders a view by
+//!   reading the URI it found on the tool; whether it declared the
+//!   extension on that particular request must not matter.
+//! - **`resources/list` shows the views only when the request declares the
+//!   extension.** Resource lists are what clients offer users to attach as
+//!   context, and 30 KB of HTML is noise there. The Apps specification
+//!   lets servers leave UI-only resources out of the list, and a host
+//!   never needs the list to render a view.
+//!
+//! The wiring (URIs, owning tools, CSP) is duplicated in
+//! `ui/resources.json` for the browser tests of the views; `tests/
+//! extensions.rs` checks that the two agree.
+
+use rmcp::model::{CacheScope, MetaObject, ReadResourceResult, Resource, ResourceContents};
+use rmcp::object;
+use serde_json::json;
+
+/// The resource MIME type of an MCP Apps view, exactly as hosts match it.
+pub const MIME_TYPE: &str = "text/html;profile=mcp-app";
+
+/// Added to the text of a tool result when the host renders its view: the
+/// model does not see the view, only that the user does.
+pub(crate) const VIEW_NOTE: &str = "The user sees this result as an interactive view; comment \
+                                    on it briefly instead of repeating it in full.";
+
+/// The Steam CDN origins game artwork is served from. A host builds the
+/// view's `img-src` from this list; the views load nothing else.
+const ARTWORK_ORIGINS: [&str; 9] = [
+    "https://shared.akamai.steamstatic.com",
+    "https://shared.fastly.steamstatic.com",
+    "https://shared.cloudflare.steamstatic.com",
+    "https://shared.steamstatic.com",
+    "https://cdn.akamai.steamstatic.com",
+    "https://cdn.fastly.steamstatic.com",
+    "https://cdn.cloudflare.steamstatic.com",
+    "https://steamcdn-a.akamaihd.net",
+    "https://media.steampowered.com",
+];
+
+/// Views change only with a new server version.
+const VIEW_TTL_MS: u64 = 5 * 60 * 1000;
+
+struct View {
+    uri: &'static str,
+    name: &'static str,
+    description: &'static str,
+    html: &'static str,
+    /// The tool whose result the view renders.
+    tool: &'static str,
+    /// Whether the view shows game artwork and so needs the CDN origins.
+    artwork: bool,
+    /// Whether the host should draw a border around the view.
+    prefers_border: bool,
+}
+
+const VIEWS: [View; 3] = [
+    View {
+        uri: "ui://steam/recommendations.html",
+        name: "Recommendations",
+        description: "Recommended games as cards with price, reviews, reasons and actions.",
+        html: include_str!("../ui/recommendations.html"),
+        tool: "recommend_games",
+        artwork: true,
+        prefers_border: false,
+    },
+    View {
+        uri: "ui://steam/buy-advice.html",
+        name: "Buy advice",
+        description: "Verdict, price against the historic low, reviews, taste match and the \
+                      evidence for each game.",
+        html: include_str!("../ui/buy-advice.html"),
+        tool: "get_buy_advice",
+        artwork: true,
+        prefers_border: false,
+    },
+    View {
+        uri: "ui://steam/memories.html",
+        name: "Memories",
+        description: "Review, edit and delete what the server remembers about the user.",
+        html: include_str!("../ui/memories.html"),
+        tool: "list_memories",
+        artwork: false,
+        prefers_border: true,
+    },
+];
+
+fn view_of(tool: &str) -> Option<&'static View> {
+    VIEWS.iter().find(|view| view.tool == tool)
+}
+
+/// True when the result of `tool` has a view.
+pub(crate) fn has_view(tool: &str) -> bool {
+    view_of(tool).is_some()
+}
+
+/// The `_meta` linking `tool` to its view: the current nested key and the
+/// deprecated flat one that older hosts still read. Visibility is left at
+/// its default (model and app): every tool stays callable by the model,
+/// and the views call tools through the host.
+pub(crate) fn tool_meta(tool: &str) -> Option<MetaObject> {
+    view_of(tool).map(|view| {
+        MetaObject(object!({
+            "ui": { "resourceUri": view.uri },
+            "ui/resourceUri": view.uri,
+        }))
+    })
+}
+
+/// The views, for `resources/list` of a client that renders them.
+pub(crate) fn resources() -> Vec<Resource> {
+    VIEWS
+        .iter()
+        .map(|view| {
+            Resource::new(view.uri, view.name)
+                .with_description(view.description)
+                .with_mime_type(MIME_TYPE)
+                .with_size(view.html.len() as u64)
+        })
+        .collect()
+}
+
+/// One view, for `resources/read`; `None` when `uri` is not a view.
+///
+/// The sandbox metadata sits on the content item, where hosts look first.
+pub(crate) fn read(uri: &str) -> Option<ReadResourceResult> {
+    let view = VIEWS.iter().find(|view| view.uri == uri)?;
+    let ui = if view.artwork {
+        json!({
+            "csp": { "resourceDomains": ARTWORK_ORIGINS },
+            "prefersBorder": view.prefers_border,
+        })
+    } else {
+        json!({ "prefersBorder": view.prefers_border })
+    };
+    let contents = ResourceContents::text(view.html, view.uri)
+        .with_mime_type(MIME_TYPE)
+        .with_meta(MetaObject(object!({ "ui": ui })));
+    Some(
+        ReadResourceResult::new(vec![contents])
+            .with_ttl_ms(VIEW_TTL_MS)
+            .with_cache_scope(CacheScope::Public),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn views_are_self_contained_documents() {
+        for view in &VIEWS {
+            assert!(view.uri.starts_with("ui://steam/"), "{}", view.uri);
+            assert!(view.html.starts_with("<!doctype html>"), "{}", view.uri);
+            assert!(read(view.uri).is_some());
+            assert!(tool_meta(view.tool).is_some());
+        }
+        assert!(read("ui://steam/nope.html").is_none());
+        assert!(tool_meta("get_profile").is_none());
+        assert!(!has_view("get_profile"));
+    }
+
+    #[test]
+    fn the_note_is_one_short_sentence() {
+        assert!(VIEW_NOTE.split_whitespace().count() <= 20);
+        assert_eq!(VIEW_NOTE.matches('.').count(), 1);
+    }
+}

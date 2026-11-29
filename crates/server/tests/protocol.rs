@@ -1012,6 +1012,10 @@ async fn resources_expose_the_users_data() {
     let stub = Arc::new(StubAdvisor::new());
     let client = connect(&stub).await;
 
+    // A basic client sees the user's data and nothing else. The MCP Apps
+    // views join the list only for a client that renders them, and the
+    // skills are found through the template; `tests/extensions.rs` covers
+    // both.
     let resources = client.list_all_resources().await.expect("resources/list");
     let listed: Vec<(&str, Option<&str>)> = resources
         .iter()
@@ -1032,9 +1036,11 @@ async fn resources_expose_the_users_data() {
         .list_all_resource_templates()
         .await
         .expect("resources/templates/list");
-    assert_eq!(templates.len(), 1);
+    assert_eq!(templates.len(), 2);
     assert_eq!(templates[0].uri_template, "steam://game/{app_id}");
     assert_eq!(templates[0].mime_type.as_deref(), Some("application/json"));
+    assert_eq!(templates[1].uri_template, "skill://{name}/SKILL.md");
+    assert_eq!(templates[1].mime_type.as_deref(), Some("text/markdown"));
     assert!(stub.calls().is_empty(), "listing touches no user data");
 
     let read = |uri: &'static str| {

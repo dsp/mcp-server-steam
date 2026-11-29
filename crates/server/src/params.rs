@@ -20,7 +20,7 @@ use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 use steam_mcp_core::memory::{GameVerdict, Memory, MemoryKind, PlatformRequirement, Sentiment};
 use steam_mcp_core::output::{
-    BuyAdvice, GameCard, LibrarySort, LibraryStatus, RecommendationSource,
+    BuyAdvice, GameCard, LibrarySort, LibraryStatus, RecommendationSource, TasteProfile,
 };
 use steam_mcp_core::{AppId, Error};
 
@@ -397,6 +397,35 @@ pub struct MemoryList {
 pub struct DeletedMemories {
     /// Number of memories removed.
     pub deleted: u64,
+}
+
+/// A taste profile, and whether it is less than what was asked for.
+///
+/// `coverage` inside the profile says how much of the library it rests on.
+/// `partial` is about the request: a full analysis was asked for and the
+/// server answered with something smaller.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TasteReport {
+    #[serde(flatten)]
+    pub profile: TasteProfile,
+    /// Present only when a full analysis was requested and this is not one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<PartialAnalysis>,
+}
+
+/// Why a full analysis came back as less than that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PartialAnalysis {
+    pub reason: PartialReason,
+    /// What that means and what to do about it.
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PartialReason {
+    /// The analysis ran out of time; the profile is the quick one.
+    TimeBudget,
 }
 
 #[cfg(test)]

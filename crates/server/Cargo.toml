@@ -46,6 +46,8 @@ http = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 dirs = "7"
 futures-util = "0.3"
+# Task ids: random bits straight from the operating system.
+getrandom = "0.4"
 sha2 = "0.11"
 subtle = "2.6"
 tokio-util = "0.7"
@@ -60,6 +62,8 @@ rmcp = { version = "3.12", default-features = false, features = [
 ] }
 jsonschema = { version = "0.63", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
+# A paused clock for the task and time-budget tests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

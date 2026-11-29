@@ -13,22 +13,32 @@
 //!   block from [`crate::render`];
 //! - domain errors become actionable error results (see [`crate::errors`]).
 //!
-//! Adding per-tool `_meta` (for MCP Apps views) later means one more field
-//! on [`Spec`] and one line in [`route`]; no handler changes.
+//! Two things vary by what the client of a request declared (see
+//! [`crate::capabilities`]), and both leave a basic client with exactly the
+//! plain result:
+//!
+//! - a tool whose result has an MCP Apps view (see [`crate::ui`]) adds one
+//!   sentence to its text when the host renders that view;
+//! - a full taste analysis becomes a task (see [`crate::tasks`]) when the
+//!   client can poll for it, and otherwise runs inline under a time budget.
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::try_join_all;
 use rmcp::RoleServer;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRoute, schema_for_output};
-use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
+use rmcp::model::{
+    CallToolResponse, CallToolResult, ContentBlock, CreateTaskResult, JsonObject, Tool,
+    ToolAnnotations,
+};
 use rmcp::service::RequestContext;
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use steam_mcp_core::advisor::{Advisor, AnalysisDepth};
+use steam_mcp_core::advisor::{Advisor, AnalysisDepth, NoProgress, ProgressSink};
 use steam_mcp_core::memory::{
     Memory, MemoryFilter, MemoryId, MemoryPatch, MemorySource, NewMemory, Rule, SavedMemory,
     validate_text,
@@ -41,16 +51,17 @@ use steam_mcp_core::output::{
 use steam_mcp_core::ports::Clock;
 use steam_mcp_core::{AppId, Error, SteamId};
 
-use crate::errors;
+use crate::capabilities::ClientExtensions;
 use crate::params::{
     BuyAdviceArgs, BuyAdviceList, DELETE_ALL_CONFIRMATION, DealsArgs, DeleteAllMemoriesArgs,
     DeleteMemoryArgs, DeletedMemories, Depth, GameArgs, GameRef, LibraryArgs, ListMemoriesArgs,
-    MemoryList, NoArgs, RecommendArgs, RuleInput, SaveMemoryArgs, SearchArgs, SearchResults,
-    TasteArgs, UpdateMemoryArgs, WishlistArgs, minor_units,
+    MemoryList, NoArgs, PartialAnalysis, PartialReason, RecommendArgs, RuleInput, SaveMemoryArgs,
+    SearchArgs, SearchResults, TasteArgs, TasteReport, UpdateMemoryArgs, WishlistArgs, minor_units,
 };
 use crate::progress::ProgressRelay;
-use crate::render;
 use crate::server::SteamMcpServer;
+use crate::tasks::Refused;
+use crate::{errors, render, ui};
 
 // ---------------------------------------------------------------------------
 // Registration
@@ -133,6 +144,20 @@ fn input_schema<I: JsonSchema>() -> Arc<JsonObject> {
     Arc::new(object)
 }
 
+/// What `tools/list` says about a tool with input `I` and output `O`.
+fn describe<I: JsonSchema, O: JsonSchema + 'static>(spec: &Spec) -> Tool {
+    let tool = Tool::new(spec.name, spec.description, input_schema::<I>())
+        .with_title(spec.title)
+        .with_raw_output_schema(schema_for_output::<O>())
+        .with_annotations(spec.effect.annotations());
+    // The link to the tool's MCP Apps view, if it has one. Advertised to
+    // every client; `crate::ui` says why.
+    match ui::tool_meta(spec.name) {
+        Some(meta) => tool.with_meta(meta),
+        None => tool,
+    }
+}
+
 fn route<I, O, H, Fut>(spec: Spec, handler: H) -> ToolRoute<SteamMcpServer>
 where
     I: DeserializeOwned + JsonSchema + Send + 'static,
@@ -140,14 +165,47 @@ where
     H: Fn(Call, I) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = ToolResult<O>> + Send + 'static,
 {
-    let tool = Tool::new(spec.name, spec.description, input_schema::<I>())
-        .with_title(spec.title)
-        .with_raw_output_schema(schema_for_output::<O>())
-        .with_annotations(spec.effect.annotations());
+    let tool = describe::<I, O>(&spec);
     let name = spec.name;
     ToolRoute::new_dyn(tool, move |context: ToolCallContext<'_, SteamMcpServer>| {
         let handler = handler.clone();
         Box::pin(async move { Ok(run(context, name, handler).await.into()) })
+    })
+}
+
+/// A call that passed the checks every tool shares.
+struct Prepared<I> {
+    call: Call,
+    input: I,
+    /// The host renders this tool's view, so the text says so.
+    shows_view: bool,
+}
+
+/// Parses the arguments and resolves the acting user. A failure of either
+/// is an error result the model can read.
+fn prepare<I: DeserializeOwned>(
+    context: ToolCallContext<'_, SteamMcpServer>,
+    name: &'static str,
+) -> Result<Prepared<I>, CallToolResult> {
+    let server = context.service;
+    let request = context.request_context;
+    let arguments = serde_json::Value::Object(context.arguments.unwrap_or_default());
+    let input: I = serde_json::from_value(arguments)
+        .map_err(|problem| failure(errors::invalid_arguments_message(name, &problem)))?;
+    let user = server
+        .identity()
+        .resolve(&request.extensions)
+        .map_err(|_| failure(errors::no_user_message()))?;
+    let shows_view = ui::has_view(name) && ClientExtensions::of(&request).ui;
+    Ok(Prepared {
+        call: Call {
+            advisor: server.advisor(),
+            clock: server.clock(),
+            user,
+            context: request,
+        },
+        input,
+        shows_view,
     })
 }
 
@@ -162,32 +220,36 @@ where
     H: Fn(Call, I) -> Fut,
     Fut: Future<Output = ToolResult<O>>,
 {
-    let server = context.service;
-    let request = context.request_context;
-    let arguments = serde_json::Value::Object(context.arguments.unwrap_or_default());
-    let input: I = match serde_json::from_value(arguments) {
-        Ok(input) => input,
-        Err(problem) => return failure(errors::invalid_arguments_message(name, &problem)),
+    let Prepared {
+        call,
+        input,
+        shows_view,
+    } = match prepare(context, name) {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
     };
-    let user = match server.identity().resolve(&request.extensions) {
-        Ok(user) => user,
-        Err(_) => return failure(errors::no_user_message()),
-    };
-    let cancelled = request.ct.clone();
-    let call = Call {
-        advisor: server.advisor(),
-        clock: server.clock(),
-        user,
-        context: request,
-    };
+    let cancelled = call.context.ct.clone();
     // rmcp signals cancellation through the token and leaves stopping to the
     // handler. Dropping the handler future stops the work at its next await.
     let outcome = tokio::select! {
         outcome = handler(call, input) => outcome,
         () = cancelled.cancelled() => Err(Error::Cancelled),
     };
+    conclude(name, outcome, shows_view)
+}
+
+/// Turns a handler's outcome into the tool result.
+fn conclude<O: Serialize>(name: &str, outcome: ToolResult<O>, shows_view: bool) -> CallToolResult {
     match outcome {
-        Ok(reply) => success(name, reply),
+        Ok(mut reply) => {
+            if shows_view {
+                // The model does not see the view, only this text, which
+                // therefore stays complete: the model must still be able to
+                // talk about what the user is looking at.
+                reply.text = format!("{}\n\n{}", ui::VIEW_NOTE, reply.text);
+            }
+            success(name, reply)
+        }
         Err(error) => {
             log_failure(name, &error);
             failure(errors::tool_message(&error))
@@ -267,18 +329,15 @@ pub(crate) fn routes() -> Vec<ToolRoute<SteamMcpServer>> {
             },
             get_recent_activity,
         ),
-        route(
-            Spec {
-                name: "get_taste_profile",
-                title: "Taste profile",
-                description: "The user's taste, derived from play history and saved memories: \
-                              liked and disliked tags, genres and features with the hours behind \
-                              them, and the games that define it. Call before explaining why a \
-                              game fits the user.",
-                effect: Effect::Read,
-            },
-            get_taste_profile,
-        ),
+        taste_route(Spec {
+            name: TASTE_PROFILE,
+            title: "Taste profile",
+            description: "The user's taste, derived from play history and saved memories: liked \
+                          and disliked tags, genres and features with the hours behind them, and \
+                          the games that define it. Call before explaining why a game fits the \
+                          user.",
+            effect: Effect::Read,
+        }),
         route(
             Spec {
                 name: "search_games",
@@ -642,22 +701,170 @@ async fn get_recent_activity(call: Call, _: NoArgs) -> ToolResult<RecentActivity
     })
 }
 
-async fn get_taste_profile(call: Call, args: TasteArgs) -> ToolResult<TasteProfile> {
-    let depth = match args.depth.unwrap_or_default() {
-        Depth::Quick => AnalysisDepth::Quick,
-        Depth::Full => AnalysisDepth::Full,
-    };
-    let progress = ProgressRelay::start(&call.context);
-    let outcome = call
-        .advisor
-        .taste_profile(call.user, depth, progress.sink())
-        .await;
-    progress.finish().await;
-    let output = outcome?;
-    Ok(Reply {
-        text: render::taste_profile(&output),
-        output,
+// ---------------------------------------------------------------------------
+// The taste profile: the one tool that can take long
+// ---------------------------------------------------------------------------
+
+const TASTE_PROFILE: &str = "get_taste_profile";
+
+/// What a full analysis is called in the task registry. A user asking
+/// again while one runs gets the running task.
+const FULL_ANALYSIS: &str = "taste_profile:full";
+
+/// How long a full taste analysis may take before the server settles for
+/// less. A full analysis of a large, uncached library is the one slow
+/// thing this server does: seconds to a couple of minutes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalysisBudget {
+    /// For a call answered inline, where the client holds the request
+    /// open. Well under common client and proxy timeouts.
+    pub inline: Duration,
+    /// For a task, which the client polls. Well under the lifetime of a
+    /// task, so the result stays readable for a while.
+    pub task: Duration,
+    /// For the quick analysis that stands in when the budget ran out.
+    pub fallback: Duration,
+}
+
+impl Default for AnalysisBudget {
+    fn default() -> Self {
+        AnalysisBudget {
+            inline: Duration::from_secs(45),
+            task: Duration::from_secs(5 * 60),
+            fallback: Duration::from_secs(10),
+        }
+    }
+}
+
+fn taste_route(spec: Spec) -> ToolRoute<SteamMcpServer> {
+    let tool = describe::<TasteArgs, TasteReport>(&spec);
+    ToolRoute::new_dyn(tool, |context: ToolCallContext<'_, SteamMcpServer>| {
+        Box::pin(async move { Ok(get_taste_profile(context).await) })
     })
+}
+
+/// `get_taste_profile`. A quick analysis is an ordinary call. A full one
+/// is a task when this request declared the tasks extension, and otherwise
+/// an inline call bounded by [`AnalysisBudget::inline`].
+async fn get_taste_profile(context: ToolCallContext<'_, SteamMcpServer>) -> CallToolResponse {
+    let server = context.service;
+    let budget = server.analysis_budget();
+    let Prepared { call, input, .. } = match prepare::<TasteArgs>(context, TASTE_PROFILE) {
+        Ok(prepared) => prepared,
+        Err(result) => return result.into(),
+    };
+    let full = input.depth == Some(Depth::Full);
+
+    if full && ClientExtensions::of(&call.context).tasks {
+        let (advisor, user) = (call.advisor.clone(), call.user);
+        let started = server
+            .tasks()
+            .start(user, FULL_ANALYSIS, |progress| async move {
+                let advisor = advisor.as_ref();
+                let outcome =
+                    full_analysis(advisor, user, &progress, budget.task, budget.fallback).await;
+                conclude(TASTE_PROFILE, outcome, false)
+            });
+        match started {
+            Ok(started) => {
+                tracing::debug!(
+                    joined = started.joined,
+                    "full taste analysis runs as a task"
+                );
+                return CallToolResponse::Task(CreateTaskResult::new(started.task));
+            }
+            Err(Refused::UserLimit(limit)) => {
+                return failure(format!(
+                    "This user already has {limit} analyses running in the background. Wait for \
+                     one to finish or cancel it; do not call again right away."
+                ))
+                .into();
+            }
+            Err(Refused::ServerBusy) => {
+                return failure(
+                    "The server is running as many background analyses as it allows. Call again \
+                     in a minute, or use depth \"quick\" now."
+                        .to_owned(),
+                )
+                .into();
+            }
+            // Without an id there is no task. The inline path needs none.
+            Err(Refused::NoRandomness) => {}
+        }
+    }
+
+    let cancelled = call.context.ct.clone();
+    let progress = ProgressRelay::start(&call.context);
+    let work = async {
+        let (advisor, sink) = (call.advisor.as_ref(), progress.sink());
+        if full {
+            full_analysis(advisor, call.user, sink, budget.inline, budget.fallback).await
+        } else {
+            let profile = advisor
+                .taste_profile(call.user, AnalysisDepth::Quick, sink)
+                .await?;
+            Ok(taste_reply(profile, None))
+        }
+    };
+    let outcome = tokio::select! {
+        outcome = work => outcome,
+        () = cancelled.cancelled() => Err(Error::Cancelled),
+    };
+    progress.finish().await;
+    conclude(TASTE_PROFILE, outcome, false).into()
+}
+
+/// A full analysis that always comes back: with the full profile, or, when
+/// `budget` runs out, with the quick profile and a flag saying so.
+///
+/// The domain has no notion of a deadline; dropping its future stops it.
+/// What it fetched until then is in the store cache, which is why the
+/// quick analysis afterwards is cheap and why calling again gets further.
+async fn full_analysis(
+    advisor: &dyn Advisor,
+    user: SteamId,
+    progress: &dyn ProgressSink,
+    budget: Duration,
+    fallback: Duration,
+) -> ToolResult<TasteReport> {
+    let full = advisor.taste_profile(user, AnalysisDepth::Full, progress);
+    if let Ok(profile) = tokio::time::timeout(budget, full).await {
+        // Whatever the domain could not cover (store data that failed to
+        // load) is in the profile's own `coverage`.
+        return Ok(taste_reply(profile?, None));
+    }
+
+    let quick = advisor.taste_profile(user, AnalysisDepth::Quick, &NoProgress);
+    let profile = tokio::time::timeout(fallback, quick)
+        .await
+        .map_err(|_| Error::Upstream {
+            service: "Steam",
+            status: None,
+            message: format!(
+                "the taste analysis did not finish within {} seconds; what was fetched is \
+                 cached, so calling again continues from there",
+                (budget + fallback).as_secs()
+            ),
+        })??;
+    // On a small library the quick analysis already covers everything.
+    let partial = (!profile.coverage.complete).then(|| PartialAnalysis {
+        reason: PartialReason::TimeBudget,
+        message: format!(
+            "The full analysis did not finish within {} seconds, so this is the quick profile \
+             of the most played games. What was fetched is cached: call again with depth \
+             \"full\" to continue.",
+            budget.as_secs()
+        ),
+    });
+    Ok(taste_reply(profile, partial))
+}
+
+fn taste_reply(profile: TasteProfile, partial: Option<PartialAnalysis>) -> Reply<TasteReport> {
+    let output = TasteReport { profile, partial };
+    Reply {
+        text: render::taste_report(&output),
+        output,
+    }
 }
 
 // ---------------------------------------------------------------------------

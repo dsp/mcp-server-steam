@@ -23,6 +23,8 @@ use steam_mcp_core::output::{
     SimilarPlayed, TasteMatch, TasteProfile, TraitAffinity, WishlistView,
 };
 
+use crate::params::TasteReport;
+
 const SEP: &str = " · ";
 
 // ---------------------------------------------------------------------------
@@ -447,6 +449,16 @@ pub fn taste_profile(profile: &TasteProfile) -> String {
         ));
     }
     lines.join("\n")
+}
+
+/// The taste profile as the tool returns it: when a full analysis came
+/// back as less than that, the reason comes first, where it cannot be missed.
+pub fn taste_report(report: &TasteReport) -> String {
+    let profile = taste_profile(&report.profile);
+    match &report.partial {
+        Some(partial) => format!("Partial result. {}\n\n{profile}", partial.message),
+        None => profile,
+    }
 }
 
 // ---------------------------------------------------------------------------

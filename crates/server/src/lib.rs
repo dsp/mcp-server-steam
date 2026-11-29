@@ -2,9 +2,9 @@
 //!
 //! This crate turns the domain service
 //! ([`Advisor`](steam_mcp_core::advisor::Advisor)) into an MCP server for
-//! protocol revision 2026-07-28. It contains no Steam logic: every tool,
-//! resource and prompt is a thin adapter, which is why the whole surface
-//! can be tested against a stub.
+//! protocol revision 2026-07-28 and serves it over stdio or stateless HTTP.
+//! It contains no Steam logic: every tool, resource and prompt is a thin
+//! adapter, which is why the whole surface can be tested against a stub.
 //!
 //! Layout:
 //! - [`server`]: [`SteamMcpServer`], the `ServerHandler` implementation.
@@ -13,9 +13,32 @@
 //!   outputs, and error results a model can act on.
 //! - [`identity`]: which Steam user a request acts as.
 //! - [`capabilities`]: what the client of a request declared.
+//! - [`http`] and [`stdio`]: the transports.
+//! - [`config`], [`bootstrap`], [`app`]: the binary's configuration,
+//!   composition root and main loop.
+//!
+//! ```no_run
+//! # use std::sync::Arc;
+//! # use mcp_server_steam::{Identity, Services, SteamMcpServer, serve_stdio};
+//! # async fn example(
+//! #     advisor: Arc<dyn steam_mcp_core::advisor::Advisor>,
+//! #     user: steam_mcp_core::SteamId,
+//! # ) -> anyhow::Result<()> {
+//! let server = SteamMcpServer::new(Services {
+//!     advisor,
+//!     identity: Identity::single_user(user),
+//!     clock: Arc::new(steam_mcp_core::ports::SystemClock),
+//! });
+//! serve_stdio(server, tokio_util::sync::CancellationToken::new()).await
+//! # }
+//! ```
 
+pub mod app;
+pub mod bootstrap;
 pub mod capabilities;
+pub mod config;
 pub mod errors;
+pub mod http;
 pub mod identity;
 pub mod params;
 mod progress;
@@ -24,10 +47,14 @@ pub mod render;
 mod resources;
 pub mod secret;
 pub mod server;
+pub mod stdio;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod tools;
 
+pub use app::run;
+pub use config::{Cli, Config};
 pub use identity::{AuthedUser, Identity, NoUser};
 pub use secret::Secret;
 pub use server::{Services, SteamMcpServer};
+pub use stdio::serve_stdio;

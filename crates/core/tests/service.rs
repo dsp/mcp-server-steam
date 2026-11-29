@@ -936,7 +936,7 @@ async fn rules_that_could_never_apply_are_rejected_with_a_reason() {
         expires_at: Some(QUIET - DAY),
         ..new_memory("too late", None)
     };
-    assert!(invalid(advisor.remember(player(), expired).await).contains("in the past"));
+    assert!(invalid(advisor.remember(player(), expired).await).contains("must be in the future"));
 
     let stored = advisor
         .memories(player(), &MemoryFilter::default())
@@ -1012,7 +1012,9 @@ async fn memories_can_be_changed_listed_and_forgotten() {
         expires_at: Some(Some(QUIET - 1)),
         ..MemoryPatch::default()
     };
-    assert!(invalid(advisor.update_memory(player(), &id, past).await).contains("in the past"));
+    assert!(
+        invalid(advisor.update_memory(player(), &id, past).await).contains("must be in the future")
+    );
     let cleared = MemoryPatch {
         rule: Some(None),
         expires_at: Some(None),

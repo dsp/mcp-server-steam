@@ -31,7 +31,7 @@ use crate::ids::{AppId, SteamId};
 use crate::library::{self, by_name_then_id, is_backlog};
 use crate::memory::{
     GameVerdict, Memory, MemoryFilter, MemoryId, MemoryPatch, NewMemory, RecommendationLogEntry,
-    RecommendationOutcome, Rule, SavedMemory, validate_rule, validate_text,
+    RecommendationOutcome, Rule, SavedMemory, sanitize_name, validate_rule, validate_text,
 };
 use crate::model::{
     AppKind, FeaturedLists, OwnedGame, Platforms, PriceHistory, Region, SearchHit, StoreApp,
@@ -438,7 +438,7 @@ impl SteamAdvisor {
             .ok_or_else(|| Error::NotFound(format!("app {app_id}")))?;
         Ok(Rule::GameFeedback {
             app_id,
-            name: app.name,
+            name: sanitize_name(&app.name),
             verdict,
         })
     }
@@ -446,7 +446,8 @@ impl SteamAdvisor {
     fn check_expiry(&self, expires_at: Option<UnixSeconds>) -> Result<()> {
         match expires_at {
             Some(at) if at <= self.clock.now() => Err(Error::InvalidInput(
-                "expires_at is in the past; omit it for a memory that does not expire".into(),
+                "the expiry must be in the future; leave it out for a memory that does not expire"
+                    .into(),
             )),
             _ => Ok(()),
         }

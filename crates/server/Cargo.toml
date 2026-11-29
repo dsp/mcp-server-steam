@@ -7,15 +7,59 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "mcp_server_steam"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mcp-server-steam"
+path = "src/main.rs"
+
+[features]
+# `StubAdvisor` and hand-built fixtures, for tests in this and dependent crates.
+testing = []
+
 [dependencies]
 steam-mcp-core.workspace = true
 steam-mcp-client.workspace = true
 steam-mcp-storage.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
+jiff.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "net", "signal"] }
 tracing.workspace = true
+
+# MCP SDK. No `macros`: tools are registered through a typed table (see
+# `tools.rs`), which keeps identity, error mapping and dual text/structured
+# output in one place instead of repeating them per tool.
+rmcp = { version = "3.12", default-features = false, features = [
+    "server",
+    "transport-io",
+    "transport-streamable-http-server",
+] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+http = "1"
+clap = { version = "4.6", features = ["derive", "env"] }
+dirs = "7"
+futures-util = "0.3"
+sha2 = "0.11"
+subtle = "2.6"
+tokio-util = "0.7"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[dev-dependencies]
+mcp-server-steam = { path = ".", features = ["testing"] }
+# The HTTP tests talk to loopback only, so the client needs no TLS backend.
+rmcp = { version = "3.12", default-features = false, features = [
+    "client",
+    "transport-streamable-http-client-reqwest",
+] }
+jsonschema = { version = "0.63", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 
 [lints]
 workspace = true

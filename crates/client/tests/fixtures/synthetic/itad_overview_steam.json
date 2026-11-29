@@ -1,0 +1,30 @@
+{
+  "prices": [
+    {
+      "id": "018d937f-21e1-728e-86d7-9acb3c59f2bb",
+      "current": {
+        "shop": { "id": 61, "name": "Steam" },
+        "price": { "amount": 17.99, "amountInt": 1799, "currency": "USD" },
+        "regular": { "amount": 59.99, "amountInt": 5999, "currency": "USD" },
+        "cut": 70,
+        "voucher": null,
+        "flag": null,
+        "drm": [{ "id": 61, "name": "Steam" }],
+        "platforms": [{ "id": 1, "name": "Windows" }],
+        "timestamp": "2026-11-25T18:00:12+01:00",
+        "expiry": "2026-12-02T19:00:00+01:00",
+        "url": "https://itad.link/example/"
+      },
+      "lowest": {
+        "shop": { "id": 61, "name": "Steam" },
+        "price": { "amount": 17.99, "amountInt": 1799, "currency": "USD" },
+        "regular": { "amount": 59.99, "amountInt": 5999, "currency": "USD" },
+        "cut": 70,
+        "timestamp": "2026-06-26T19:00:21+02:00"
+      },
+      "bundled": 0,
+      "urls": { "game": "https://isthereanydeal.com/game/cyberpunk-2077/info/" }
+    }
+  ],
+  "bundles": []
+}

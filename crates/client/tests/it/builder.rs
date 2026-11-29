@@ -1,0 +1,340 @@
+//! The assembled clients, end to end against one mock server.
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use steam_mcp_client::{BaseUrls, SteamClients, SteamClientsBuilder, Url};
+use steam_mcp_core::ports::{CacheEntry, KeyValueCache};
+use steam_mcp_core::testing::{FixedClock, InMemoryCache};
+use steam_mcp_core::{AppId, Error, Result, SteamId};
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer};
+
+use crate::support::{self, ITAD_KEY, STEAM_KEY, fast_http, ok, region};
+
+/// A cache that records which namespaces were touched.
+struct WatchedCache {
+    inner: InMemoryCache<Arc<FixedClock>>,
+    operations: AtomicUsize,
+    written: Mutex<BTreeSet<String>>,
+}
+
+impl WatchedCache {
+    fn touch(&self) {
+        self.operations.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn written(&self) -> Vec<String> {
+        self.written.lock().unwrap().iter().cloned().collect()
+    }
+}
+
+#[async_trait]
+impl KeyValueCache for WatchedCache {
+    async fn get(&self, namespace: &str, key: &str) -> Result<Option<CacheEntry>> {
+        self.touch();
+        self.inner.get(namespace, key).await
+    }
+
+    async fn get_many(
+        &self,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<Vec<(String, CacheEntry)>> {
+        self.touch();
+        self.inner.get_many(namespace, keys).await
+    }
+
+    async fn put(&self, namespace: &str, key: &str, value: &str, ttl: u64) -> Result<()> {
+        self.touch();
+        self.written.lock().unwrap().insert(namespace.to_owned());
+        self.inner.put(namespace, key, value, ttl).await
+    }
+
+    async fn put_many(
+        &self,
+        namespace: &str,
+        entries: &[(String, String)],
+        ttl: u64,
+    ) -> Result<()> {
+        self.touch();
+        self.written.lock().unwrap().insert(namespace.to_owned());
+        self.inner.put_many(namespace, entries, ttl).await
+    }
+
+    async fn purge_expired(&self, grace: u64) -> Result<u64> {
+        self.touch();
+        self.inner.purge_expired(grace).await
+    }
+}
+
+struct Rig {
+    server: MockServer,
+    cache: Arc<WatchedCache>,
+}
+
+impl Rig {
+    async fn start() -> Self {
+        let clock = Arc::new(FixedClock::new(1_800_000_000));
+        Rig {
+            server: MockServer::start().await,
+            cache: Arc::new(WatchedCache {
+                inner: InMemoryCache::new(clock),
+                operations: AtomicUsize::new(0),
+                written: Mutex::new(BTreeSet::new()),
+            }),
+        }
+    }
+
+    fn builder(&self) -> SteamClientsBuilder {
+        let base = Url::parse(&self.server.uri()).expect("url");
+        SteamClients::builder(self.cache.clone(), Arc::new(FixedClock::new(1_800_000_000)))
+            .http(fast_http())
+            .base_urls(BaseUrls {
+                steam_web_api: base.clone(),
+                steam_store: base.clone(),
+                itad: base,
+            })
+    }
+
+    async fn mount(&self, verb: &str, route: &str, fixture: &str) {
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(ok(fixture))
+            .mount(&self.server)
+            .await;
+    }
+
+    async fn requests(&self) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .len()
+    }
+}
+
+fn robin() -> SteamId {
+    "76561197960435530".parse().expect("steam id")
+}
+
+#[tokio::test]
+async fn account_data_is_cached_in_memory_and_never_touches_the_shared_cache() {
+    let rig = Rig::start().await;
+    Mock::given(path("/IPlayerService/GetOwnedGames/v1/"))
+        .and(header("x-webapi-key", STEAM_KEY))
+        .respond_with(ok("synthetic/owned_games.json"))
+        .expect(1)
+        .mount(&rig.server)
+        .await;
+    rig.mount(
+        "GET",
+        "/ISteamUser/GetPlayerSummaries/v2/",
+        "synthetic/player_summaries_public.json",
+    )
+    .await;
+    rig.mount(
+        "GET",
+        "/IWishlistService/GetWishlist/v1/",
+        "synthetic/wishlist.json",
+    )
+    .await;
+    let clients = rig
+        .builder()
+        .steam_api_key(Some(STEAM_KEY))
+        .build()
+        .expect("clients");
+
+    for _ in 0..2 {
+        assert_eq!(
+            clients
+                .players
+                .owned_games(robin())
+                .await
+                .expect("library")
+                .len(),
+            2
+        );
+        assert_eq!(
+            clients
+                .players
+                .wishlist(robin())
+                .await
+                .expect("wishlist")
+                .len(),
+            2
+        );
+        clients
+            .players
+            .player_summary(robin())
+            .await
+            .expect("summary");
+    }
+    assert_eq!(rig.requests().await, 3, "the second round came from memory");
+    assert_eq!(
+        rig.cache.operations.load(Ordering::SeqCst),
+        0,
+        "personal data must not reach the shared cache"
+    );
+}
+
+#[tokio::test]
+async fn store_and_price_data_go_through_the_shared_cache() {
+    let rig = Rig::start().await;
+    rig.mount(
+        "GET",
+        "/IStoreBrowseService/GetItems/v1/",
+        "synthetic/get_items_1091500.json",
+    )
+    .await;
+    rig.mount(
+        "GET",
+        "/IStoreService/GetTagList/v1/",
+        "synthetic/tag_list_store.json",
+    )
+    .await;
+    rig.mount(
+        "GET",
+        "/api/appdetails",
+        "appdetails_multi_price_overview.json",
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/lookup/id/shop/61/v1"))
+        .and(query_param("key", ITAD_KEY))
+        .respond_with(support::json(
+            200,
+            serde_json::json!({"app/1091500": "018d937f-21e1-728e-86d7-9acb3c59f2bb"}),
+        ))
+        .mount(&rig.server)
+        .await;
+    rig.mount(
+        "POST",
+        "/games/overview/v2",
+        "synthetic/itad_overview_steam.json",
+    )
+    .await;
+
+    let clients = rig
+        .builder()
+        .steam_api_key(Some(STEAM_KEY))
+        .itad_api_key(Some(ITAD_KEY))
+        .build()
+        .expect("clients");
+    let us = region("US", "english");
+    let cyberpunk = AppId(1_091_500);
+    let tracker = clients.price_history.as_ref().expect("configured");
+
+    for _ in 0..2 {
+        let app = clients
+            .catalog
+            .app(cyberpunk, &us)
+            .await
+            .expect("catalog")
+            .expect("listed");
+        assert_eq!(app.name, "Cyberpunk 2077");
+        assert_eq!(app.tags.len(), 5);
+        assert_eq!(app.price.expect("price").currency, "USD");
+
+        let history = tracker
+            .price_history(cyberpunk, &us)
+            .await
+            .expect("history")
+            .expect("tracked");
+        assert_eq!(history.steam_low.expect("low").cents, 1799);
+    }
+
+    // GetItems + tag list + currency probe, then lookup + two overviews.
+    assert_eq!(
+        rig.requests().await,
+        6,
+        "the second round came from the cache"
+    );
+    assert_eq!(
+        rig.cache.written(),
+        ["itad.price_history.v1", "steam.app.v1", "steam.tags.v1"]
+    );
+}
+
+#[tokio::test]
+async fn without_keys_the_catalog_still_works() {
+    let rig = Rig::start().await;
+    rig.mount(
+        "GET",
+        "/IStoreBrowseService/GetItems/v1/",
+        "synthetic/get_items_mixed.json",
+    )
+    .await;
+    rig.mount(
+        "GET",
+        "/IStoreService/GetTagList/v1/",
+        "synthetic/tag_list_store.json",
+    )
+    .await;
+    rig.mount(
+        "GET",
+        "/api/appdetails",
+        "appdetails_multi_price_overview.json",
+    )
+    .await;
+
+    // Unset and blank environment variables both mean "no key".
+    for (steam, itad) in [(None, None), (Some(""), Some("  "))] {
+        let clients = rig
+            .builder()
+            .steam_api_key(steam)
+            .itad_api_key(itad)
+            .build()
+            .expect("clients");
+
+        assert!(clients.price_history.is_none());
+        let err = clients
+            .players
+            .owned_games(robin())
+            .await
+            .expect_err("no key");
+        assert!(matches!(err, Error::NotConfigured(_)), "{err:?}");
+
+        let portal = clients
+            .catalog
+            .app(AppId(620), &region("US", "english"))
+            .await
+            .expect("catalog")
+            .expect("listed");
+        assert_eq!(portal.name, "Portal 2");
+    }
+    for request in rig.server.received_requests().await.expect("recorded") {
+        assert!(request.headers.get("x-webapi-key").is_none());
+    }
+}
+
+#[tokio::test]
+async fn keys_are_only_sent_over_https_or_to_loopback() {
+    let rig = Rig::start().await;
+    let insecure = BaseUrls {
+        steam_web_api: Url::parse("http://api.steampowered.com").expect("url"),
+        ..BaseUrls::default()
+    };
+    let result = rig
+        .builder()
+        .steam_api_key(Some(STEAM_KEY))
+        .base_urls(insecure)
+        .build();
+    assert!(matches!(result.err(), Some(Error::InvalidInput(_))));
+
+    let defaults = BaseUrls::default();
+    assert_eq!(
+        defaults.steam_web_api.as_str(),
+        "https://api.steampowered.com/"
+    );
+    assert_eq!(
+        defaults.steam_store.as_str(),
+        "https://store.steampowered.com/"
+    );
+    assert_eq!(defaults.itad.as_str(), "https://api.isthereanydeal.com/");
+    SteamClients::builder(rig.cache.clone(), Arc::new(FixedClock::new(0)))
+        .build()
+        .expect("the defaults are acceptable");
+}

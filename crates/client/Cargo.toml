@@ -7,14 +7,38 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Test-only seams (for example pointing the OpenID verifier at a mock server).
+# Never enable this in a release build.
+testing = []
+
 [dependencies]
 steam-mcp-core.workspace = true
 async-trait.workspace = true
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+fastrand = "2.3"
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "rustls",
+    "gzip",
+    "json",
+    "http2",
+    "system-proxy",
+] }
+url = "2.5"
+
+[dev-dependencies]
+steam-mcp-client = { path = ".", features = ["testing"] }
+steam-mcp-core = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt"] }
+wiremock = "0.6.5"
 
 [lints]
 workspace = true

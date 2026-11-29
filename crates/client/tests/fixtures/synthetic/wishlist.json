@@ -1,0 +1,16 @@
+{
+  "response": {
+    "items": [
+      {
+        "appid": 1245620,
+        "priority": 1,
+        "date_added": 1700000000
+      },
+      {
+        "appid": 1091500,
+        "priority": 0,
+        "date_added": 1650000000
+      }
+    ]
+  }
+}

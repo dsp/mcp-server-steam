@@ -1,0 +1,30 @@
+{
+  "prices": [
+    {
+      "id": "018d937f-21e1-728e-86d7-9acb3c59f2bb",
+      "current": {
+        "shop": { "id": 35, "name": "GOG" },
+        "price": { "amount": 16.19, "amountInt": 1619, "currency": "USD" },
+        "regular": { "amount": 59.99, "amountInt": 5999, "currency": "USD" },
+        "cut": 73,
+        "voucher": null,
+        "flag": null,
+        "drm": [],
+        "platforms": [{ "id": 1, "name": "Windows" }],
+        "timestamp": "2026-11-26T11:02:40+01:00",
+        "expiry": null,
+        "url": "https://itad.link/example/"
+      },
+      "lowest": {
+        "shop": { "id": 16, "name": "Epic Game Store" },
+        "price": { "amount": 14.99, "amountInt": 1499, "currency": "USD" },
+        "regular": { "amount": 59.99, "amountInt": 5999, "currency": "USD" },
+        "cut": 75,
+        "timestamp": "2025-12-18T17:05:10+01:00"
+      },
+      "bundled": 0,
+      "urls": { "game": "https://isthereanydeal.com/game/cyberpunk-2077/info/" }
+    }
+  ],
+  "bundles": []
+}

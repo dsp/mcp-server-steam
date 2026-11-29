@@ -1,0 +1,14 @@
+{
+  "response": {
+    "version_hash": "0000000000000000",
+    "tags": [
+      { "tagid": 4115, "name": "Cyberpunk" },
+      { "tagid": 1697, "name": "Open World" },
+      { "tagid": 122, "name": "RPG" },
+      { "tagid": 3839, "name": "First-Person" },
+      { "tagid": 3835, "name": "Futuristic" },
+      { "tagid": 1664, "name": "Puzzle" },
+      { "tagid": 4182, "name": "Singleplayer" }
+    ]
+  }
+}

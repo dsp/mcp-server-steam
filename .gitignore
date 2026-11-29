@@ -11,3 +11,4 @@ ui/dist-tmp/
 .data/
 .DS_Store
 *.swp
+.claude/

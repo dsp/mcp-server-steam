@@ -410,6 +410,10 @@ pub struct Block {
 pub struct FitScore {
     /// 0..=100; 50 is neutral.
     pub score: u8,
+    /// What the score would be without the `Avoid` memories that block
+    /// the candidate: how strong a match is being withheld. Equal to
+    /// `score` when no `Avoid` memory matched.
+    pub unblocked_score: u8,
     /// False when the candidate has no usable traits, so the score is the
     /// neutral default rather than a judgement.
     pub known: bool,
@@ -770,6 +774,9 @@ struct FitTally {
     observed: Vec<(f64, String, Vec<MemoryId>)>,
     /// Per winning rule: the best-placed matched trait and its strength.
     matched: BTreeMap<usize, (f64, String, f64)>,
+    /// Weighted value of the matched `Avoid` memories, kept apart so the
+    /// fit can also be stated without them.
+    avoided: f64,
 }
 
 impl FitTally {
@@ -803,6 +810,7 @@ impl FitTally {
     fn finish(mut self, app: &StoreApp, model: &TasteModel) -> FitScore {
         let mut fit = FitScore {
             score: 50,
+            unblocked_score: 50,
             known: false,
             liked_traits: Vec::new(),
             disliked_traits: Vec::new(),
@@ -818,6 +826,9 @@ impl FitTally {
             };
             self.numerator += MEMORY_WEIGHT * value;
             self.denominator += MEMORY_WEIGHT;
+            if rule.sentiment == Sentiment::Avoid {
+                self.avoided += MEMORY_WEIGHT;
+            }
             if value > 0.0 {
                 fit.liked_traits.push(name.clone());
             } else {
@@ -845,8 +856,11 @@ impl FitTally {
 
         fit.known = self.denominator > 0.0;
         if fit.known {
-            let mean = self.numerator / (self.denominator + SHRINKAGE);
-            fit.score = text::score(50.0 + 50.0 * (FIT_GAIN * mean).tanh());
+            fit.score = fit_score(self.numerator, self.denominator);
+            fit.unblocked_score = fit_score(
+                self.numerator - self.avoided * AVOID_VALUE,
+                self.denominator - self.avoided,
+            );
         }
         fit
     }
@@ -868,6 +882,12 @@ impl FitTally {
             }
         }
     }
+}
+
+/// Maps the weighted sums of a candidate onto the 0..=100 fit scale.
+fn fit_score(numerator: f64, denominator: f64) -> u8 {
+    let mean = numerator / (denominator.max(0.0) + SHRINKAGE);
+    text::score(50.0 + 50.0 * (FIT_GAIN * mean).tanh())
 }
 
 /// A block that concerns the app itself rather than its traits.
@@ -1426,6 +1446,10 @@ mod tests {
         assert_eq!(block.memory_id, MemoryId("m9".into()));
         assert!(block.reason.contains("Souls-like"));
         assert!(fit.score < 50);
+        assert!(
+            fit.unblocked_score > 70,
+            "the withheld match is still measurable"
+        );
         assert!(model.score(&store_app(51, "Acre", FARM)).blocked.is_none());
     }
 

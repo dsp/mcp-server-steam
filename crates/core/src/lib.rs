@@ -11,8 +11,10 @@
 //! - logic modules (`library`, `taste`, `recommend`, `advice`, ...): pure functions.
 //! - [`advisor`]: the application service that composes ports and logic.
 
+pub mod advice;
 pub mod advisor;
 pub mod constraints;
+pub mod deals;
 pub mod error;
 pub mod ids;
 pub mod library;
@@ -21,6 +23,7 @@ pub mod model;
 pub mod output;
 pub mod ports;
 pub mod quality;
+pub mod recommend;
 pub mod sales;
 pub mod taste;
 #[cfg(any(test, feature = "testing"))]

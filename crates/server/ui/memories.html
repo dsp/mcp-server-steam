@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Steam memories</title>
+<style>
+/* shared:css begin (byte-identical in every view; tests enforce it) */
+:root {
+  color-scheme: light dark;
+  --bg: var(--color-background-primary, light-dark(#fff, #17191e));
+  --panel: var(--color-background-secondary, light-dark(#f5f6f8, #1f2229));
+  --sunken: var(--color-background-tertiary, light-dark(#eceef2, #2a2e37));
+  --fg: var(--color-text-primary, light-dark(#15171c, #eceef2));
+  --fg2: var(--color-text-secondary, light-dark(#555c6b, #a9b0bd));
+  --line: var(--color-border-primary, light-dark(#d9dde4, #373c48));
+  --ring: var(--color-ring-primary, light-dark(#1a5fd0, #8ab8ff));
+  --ok: var(--color-text-success, light-dark(#136c39, #74d79c));
+  --ok-bg: var(--color-background-success, light-dark(#e2f4e8, #173323));
+  --warn: var(--color-text-warning, light-dark(#855100, #efbf62));
+  --warn-bg: var(--color-background-warning, light-dark(#fcefd4, #3a2d10));
+  --bad: var(--color-text-danger, light-dark(#b3261e, #ff9d95));
+  --bad-bg: var(--color-background-danger, light-dark(#fde8e6, #401c19));
+  --info: var(--color-text-info, light-dark(#1a5fd0, #8ab8ff));
+  --info-bg: var(--color-background-info, light-dark(#e4eefc, #182b49));
+  --radius: var(--border-radius-md, 10px);
+  --radius-sm: var(--border-radius-sm, 6px);
+  --pad: 2px;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+*, ::before, ::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  padding: calc(var(--pad) + var(--inset-top, 0px)) calc(var(--pad) + var(--inset-right, 0px))
+    calc(var(--pad) + var(--inset-bottom, 0px)) calc(var(--pad) + var(--inset-left, 0px));
+  background: var(--bg);
+  color: var(--fg);
+  font: var(--font-weight-normal, 400) var(--font-text-md-size, 14px) / 1.45
+    var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
+  overflow-wrap: anywhere;
+  -webkit-text-size-adjust: 100%;
+}
+/* Untrusted text may carry bidi controls: keep their effect inside the element. */
+a, b, s, span, small, strong, time, button, summary { unicode-bidi: isolate; }
+h1, h2, h3, h4, p, ul, ol, dl, dd { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+h1 { font-size: 1.15em; font-weight: var(--font-weight-semibold, 600); }
+.muted { color: var(--fg2); }
+.label { color: var(--fg2); font-size: .74em; font-weight: var(--font-weight-semibold, 600); letter-spacing: .06em; text-transform: uppercase; }
+.small { font-size: .86em; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 32px; padding: 4px 12px;
+  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg); color: var(--fg);
+  font: inherit; font-weight: var(--font-weight-medium, 500); text-decoration: none; cursor: pointer;
+}
+.btn:hover { background: var(--sunken); }
+.btn.primary { border-color: transparent; background: var(--color-background-inverse, var(--fg)); color: var(--color-text-inverse, var(--bg)); }
+.btn.primary:hover { opacity: .88; }
+.btn.quiet { border-color: transparent; background: none; color: var(--fg2); }
+.btn.quiet:hover { background: var(--sunken); color: var(--fg); }
+.btn.danger { border-color: transparent; background: var(--bad-bg); color: var(--bad); }
+.btn[aria-disabled="true"] { opacity: .55; cursor: default; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip {
+  max-width: 100%; padding: 1px 8px; border-radius: 999px; background: var(--sunken); color: var(--fg2);
+  font-size: .86em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.chip.ok { background: var(--ok-bg); color: var(--ok); }
+.chip.warn { background: var(--warn-bg); color: var(--warn); }
+.chip.bad { background: var(--bad-bg); color: var(--bad); }
+.msg { color: var(--bad); font-size: .86em; }
+.msg:empty { display: none; }
+.state { padding: 28px 12px; text-align: center; }
+.state-title { font-weight: var(--font-weight-medium, 500); }
+.state-detail { margin-top: 4px; color: var(--fg2); white-space: pre-wrap; }
+.state.error .state-title { color: var(--bad); }
+.fallback { margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); font: inherit; white-space: pre-wrap; }
+/* shared:css end */
+
+:root { --pad: 14px; }
+.head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.head p { flex: 1; }
+.flash { margin-top: 10px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--info-bg); color: var(--info); }
+.flash:empty { display: none; }
+.compose { display: grid; gap: 8px; margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.compose label { font-weight: var(--font-weight-medium, 500); }
+.row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+textarea {
+  display: block; width: 100%; min-height: 62px; padding: 7px 10px; resize: vertical;
+  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg); color: var(--fg); font: inherit;
+}
+.group { margin-top: 20px; }
+.group h2 { margin-bottom: 4px; }
+.mem { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.mem > div:first-child { flex: 1 1 260px; min-width: 0; display: grid; gap: 2px; }
+.mem .msg { flex-basis: 100%; }
+.summary { font-weight: var(--font-weight-semibold, 600); }
+.text { white-space: pre-wrap; }
+.summary + .text { color: var(--fg2); }
+.tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.tools .btn { min-height: 28px; padding: 2px 10px; font-size: .93em; }
+.confirm { flex-basis: 100%; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bad-bg); }
+.confirm p { flex: 1 1 200px; color: var(--bad); }
+</style>
+</head>
+<body>
+<main id="app" aria-busy="true"></main>
+<p id="live" class="sr" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+// shared:js begin (byte-identical in every view; tests enforce it)
+// MCP Apps view side, protocol 2026-01-26: JSON-RPC 2.0 over window.parent.postMessage. No dependencies.
+const PROTOCOL_VERSION = '2026-01-26';
+const REQUEST_TIMEOUT_MS = 30000;
+
+const app = document.getElementById('app');
+const live = document.getElementById('live');
+
+// Builds an element. Strings only ever become text nodes; attribute names only come from this file.
+function h(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value == null || value === false) continue;
+    if (key === 'text') node.textContent = value;
+    else if (key === 'on') for (const [type, listener] of Object.entries(value)) node.addEventListener(type, listener);
+    else if (/^on/i.test(key)) throw new Error('inline event handlers are not allowed');
+    else if ((key === 'href' || key === 'src') && !String(value).startsWith('https://')) continue;
+    else node.setAttribute(key, value === true ? '' : value);
+  }
+  node.append(...children.flat(Infinity).filter(Boolean));
+  return node;
+}
+
+const list = (value) => (Array.isArray(value) ? value : []);
+const count = (n) => new Intl.NumberFormat().format(Number(n) || 0);
+const plural = (n, one, many) => `${count(n)} ${Number(n) === 1 ? one : many}`;
+const hours = (n) => new Intl.NumberFormat(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(Number(n) || 0) + ' h';
+const words = (value) => String(value ?? '').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
+const say = (text) => { live.textContent = text; };
+
+// Money arrives as integer hundredths plus an ISO 4217 code. Falls back to "19.99 EUR" when Intl rejects the code.
+function money(cents, currency) {
+  const amount = (Number(cents) || 0) / 100;
+  try {
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(amount);
+  } catch {
+    return `${amount.toFixed(2)} ${clean(currency, 8)}`.trim();
+  }
+}
+
+// Unix seconds or "YYYY-MM-DD", in the viewer's locale.
+function when(value) {
+  const ymd = /^(\d{4})-(\d\d)-(\d\d)$/.exec(value);
+  const date = ymd ? new Date(+ymd[1], ymd[2] - 1, +ymd[3]) : new Date(Number(value) * 1000);
+  if (Number.isNaN(date.getTime())) return h('span', { text: String(value) });
+  const text = date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  return h('time', { datetime: date.toISOString().slice(0, 10), text });
+}
+
+// Text derived from tool results that leaves the view (chat messages, memory text):
+// no control or bidi characters, single spaces, bounded length.
+function clean(text, max = 120) {
+  const plain = String(text ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ');
+  return Array.from(plain.replace(/\s+/g, ' ').trim()).slice(0, max).join('');
+}
+
+const textOf = (result) => list(result && result.content)
+  .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+  .map((block) => block.text).join('\n\n');
+
+function showState(title, detail, kind) {
+  app.setAttribute('aria-busy', String(kind === 'loading'));
+  app.replaceChildren(h('div', { class: 'state ' + (kind || ''), role: kind === 'error' ? 'alert' : 'status' },
+    h('p', { class: 'state-title', text: title }), detail && h('p', { class: 'state-detail', text: detail })));
+}
+
+const bridge = (() => {
+  const pending = new Map();
+  const denied = new Set();
+  let capabilities = {};
+  let handlers = {};
+  let nextId = 1;
+  let closed = false;
+
+  const post = (message) => window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
+  const notify = (method, params) => { if (!closed) post(params ? { method, params } : { method }); };
+
+  function request(method, params, timeoutMs = REQUEST_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+      if (closed) return reject(new Error('This view was closed.'));
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(Object.assign(new Error('The app did not answer in time.'), { timeout: true }));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      post({ id, method, params });
+    });
+  }
+
+  function close() {
+    closed = true;
+    for (const { reject, timer } of pending.values()) { clearTimeout(timer); reject(new Error('This view was closed.')); }
+    pending.clear();
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window.parent) return; // only the host frame may talk to the view
+    const message = event.data;
+    if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0') return;
+    if (typeof message.method === 'string') {
+      const params = message.params && typeof message.params === 'object' ? message.params : {};
+      if (!('id' in message)) return void onNotification(message.method, params);
+      if (message.method === 'ui/resource-teardown') { post({ id: message.id, result: {} }); close(); return; }
+      if (message.method === 'ping') return void post({ id: message.id, result: {} });
+      return void post({ id: message.id, error: { code: -32601, message: 'Method not found' } });
+    }
+    const waiting = pending.get(message.id);
+    if (!waiting) return;
+    pending.delete(message.id);
+    clearTimeout(waiting.timer);
+    if (message.error) waiting.reject(Object.assign(new Error(String(message.error.message || 'Request failed')), { code: message.error.code }));
+    else waiting.resolve(message.result ?? {});
+  });
+
+  function onNotification(method, params) {
+    if (method === 'ui/notifications/tool-input') handlers.input?.(params.arguments || {});
+    else if (method === 'ui/notifications/tool-result') handlers.result?.(params);
+    else if (method === 'ui/notifications/tool-cancelled') handlers.cancelled?.(params.reason);
+    else if (method === 'ui/notifications/host-context-changed') applyContext(params);
+  }
+
+  function applyContext(context) {
+    const root = document.documentElement;
+    if (context.theme === 'light' || context.theme === 'dark') root.dataset.theme = context.theme;
+    for (const [name, value] of Object.entries((context.styles && context.styles.variables) || {})) {
+      if (name.startsWith('--') && typeof value === 'string') root.style.setProperty(name, value);
+    }
+    for (const [side, px] of Object.entries(context.safeAreaInsets || {})) {
+      if (['top', 'right', 'bottom', 'left'].includes(side)) root.style.setProperty('--inset-' + side, (Number(px) || 0) + 'px');
+    }
+  }
+
+  // Reports the content size so the host can fit the iframe (debounced).
+  function watchSize() {
+    let last = '';
+    let timer = 0;
+    const report = () => {
+      const width = Math.ceil(window.innerWidth);
+      const height = Math.ceil(document.documentElement.getBoundingClientRect().height);
+      if (closed || last === `${width}x${height}`) return;
+      last = `${width}x${height}`;
+      notify('ui/notifications/size-changed', { width, height });
+    };
+    const observer = new ResizeObserver(() => { clearTimeout(timer); timer = setTimeout(report, 50); });
+    observer.observe(document.documentElement);
+    observer.observe(document.body);
+    report();
+  }
+
+  async function connect(name, viewHandlers) {
+    handlers = viewHandlers;
+    if (window.parent === window) throw new Error('Open this view from an app that supports MCP Apps.');
+    const init = await request('ui/initialize',
+      { appInfo: { name, version: '1.0.0' }, appCapabilities: {}, protocolVersion: PROTOCOL_VERSION }, 10000);
+    capabilities = init.hostCapabilities || {};
+    applyContext(init.hostContext || {});
+    notify('ui/notifications/initialized'); // the host sends tool-input and tool-result only after this
+    watchSize();
+  }
+
+  // What the host offers: 'tool:<name>', 'message', 'link' or 'context'. An action the host refused once
+  // counts as unavailable from then on, so its controls can be hidden.
+  function can(need) {
+    const capability = need.startsWith('tool:') ? 'serverTools' : { message: 'message', link: 'openLinks', context: 'updateModelContext' }[need];
+    return !closed && !!capabilities[capability] && !denied.has(need);
+  }
+
+  async function guarded(need, method, params) {
+    if (!can(need)) throw Object.assign(new Error('This app does not allow that from here.'), { denied: true });
+    try {
+      const result = await request(method, params);
+      if (result.isError && method !== 'tools/call') throw new Error('The app declined the request.');
+      return result;
+    } catch (error) {
+      if (!error.timeout) { denied.add(need); error.denied = true; }
+      throw error;
+    }
+  }
+
+  // Proxied tools/call. Resolves with the CallToolResult; a result with isError rejects with its text.
+  async function callTool(name, args) {
+    const result = await guarded('tool:' + name, 'tools/call', { name, arguments: args });
+    if (result.isError) throw new Error(textOf(result) || 'The server reported an error.');
+    return result;
+  }
+  const openLink = (url) => guarded('link', 'ui/open-link', { url });
+  const sendMessage = (text) => guarded('message', 'ui/message', { role: 'user', content: [{ type: 'text', text }] });
+  // Silent context for the model's next turn; each call replaces the previous one. Never fails the caller.
+  const updateContext = (text) => guarded('context', 'ui/update-model-context', { content: [{ type: 'text', text }] }).catch(() => {});
+
+  return { connect, can, callTool, openLink, sendMessage, updateContext };
+})();
+
+// Hides controls whose host capability (data-needs) is missing or was refused, and shows notes that
+// stand in for them (data-fallback: shown when none of the listed needs is available).
+function syncControls() {
+  for (const node of document.querySelectorAll('[data-needs]')) node.hidden = !bridge.can(node.dataset.needs);
+  for (const node of document.querySelectorAll('[data-fallback]')) node.hidden = node.dataset.fallback.split(' ').some(bridge.can);
+}
+const problem = (error) => (error.denied && !error.code ? error.message : `That did not work: ${error.message}`);
+
+// Runs the action behind a control and ignores repeat activations while it is pending. The control is
+// marked aria-disabled rather than disabled, so it keeps keyboard focus. A failure goes to `report`.
+async function run(control, report, action) {
+  if (control.getAttribute('aria-disabled') === 'true') return;
+  control.setAttribute('aria-disabled', 'true');
+  try {
+    await action();
+  } catch (error) {
+    report(problem(error));
+  }
+  control.removeAttribute('aria-disabled');
+  syncControls();
+}
+
+// Connects to the host and renders each tool result with `render`. Falls back to the result's text
+// when there is no structured content, `accepts` rejects its shape, or rendering fails.
+function startView(name, loading, accepts, render, onInput) {
+  showState(loading, '', 'loading');
+  const result = (toolResult) => {
+    const data = toolResult.structuredContent;
+    if (toolResult.isError) return showState('This could not be loaded', textOf(toolResult), 'error');
+    app.setAttribute('aria-busy', 'false');
+    try {
+      if (data && accepts(data)) { render(data); return syncControls(); }
+    } catch { /* malformed data: show the text instead */ }
+    const text = textOf(toolResult);
+    if (text) app.replaceChildren(h('pre', { class: 'fallback', text }));
+    else showState('Nothing to show', 'The result had no content this view can display.');
+  };
+  const cancelled = (reason) => showState('Cancelled', typeof reason === 'string' ? reason : '');
+  bridge.connect(name, { input: onInput, result, cancelled })
+    .catch((error) => showState('This view could not connect', error.message, 'error'));
+}
+// shared:js end
+
+const MAX_TEXT = 500; // MAX_MEMORY_TEXT_CHARS on the server
+const GROUPS = [['taste', 'Taste'], ['constraint', 'Constraints'], ['game_feedback', 'Game feedback'], ['note', 'Notes']];
+const SENTIMENTS = { love: 'Loves', like: 'Likes', dislike: 'Dislikes', avoid: 'Avoids' };
+const VERDICTS = { loved: 'Loved', liked: 'Liked', mixed: 'Mixed feelings', disliked: 'Disliked', not_interested: 'Not interested' };
+const PLATFORMS = { windows: 'Windows', mac: 'macOS', linux: 'Linux', deck_verified: 'Steam Deck, Verified', deck_playable: 'Steam Deck, Playable or better' };
+const SOURCES = { conversation: 'from chat', ui: 'added here', import: 'imported' };
+
+let memories = [];
+let listArgs = {}; // arguments of the list_memories call that opened the view; refresh repeats them
+const changes = [];
+
+const kindOf = (memory) => {
+  const type = memory.rule && memory.rule.type;
+  return !type ? 'note' : type === 'taste' || type === 'game_feedback' ? type : 'constraint';
+};
+
+// What the engine does with a rule, in plain words.
+function summary(rule) {
+  switch (rule.type) {
+    case 'taste': return `${SENTIMENTS[rule.sentiment] || words(rule.sentiment)}: ${rule.subject}`;
+    case 'budget': return `Budget: at most ${money(rule.max_price_cents, rule.currency)}`;
+    case 'min_discount': return `Discount: at least ${Number(rule.percent) || 0}% off`;
+    case 'platform': return `Platform: ${PLATFORMS[rule.require] || words(rule.require)}`;
+    case 'min_review_score': return `Reviews: at least ${Number(rule.percent) || 0}% positive`;
+    case 'game_feedback': return `${VERDICTS[rule.verdict] || words(rule.verdict)}: ${rule.name}`;
+    default: return `Rule: ${words(rule.type)}`;
+  }
+}
+
+const quote = (text) => `"${clean(text, 80)}"`;
+const button = (label, style, needs) => h('button', { class: 'btn ' + style, type: 'button', 'data-needs': needs }, label);
+const editor = (label, value) => h('textarea', { 'aria-label': label, maxlength: MAX_TEXT, rows: 2, text: value });
+
+// Static frame, built once per tool result; the list inside is redrawn after every change.
+const total = h('p', { class: 'muted small' });
+const flash = h('p', { class: 'flash', role: 'status' });
+const groups = h('div');
+const readOnly = h('p', { class: 'readonly muted small', 'data-fallback': 'tool:save_memory tool:update_memory tool:delete_memory',
+  text: 'This app shows your memories read-only. Ask in the chat to change them.' });
+
+// After every change: tell the user, and tell the model so its picture of the memories is not stale.
+function changed(what, notice) {
+  changes.push(what);
+  flash.textContent = notice;
+  say(notice);
+  draw();
+  bridge.updateContext(`The user changed their saved memories in the memories view: ${changes.slice(-8).join('; ')}. `
+    + `${plural(memories.length, 'memory', 'memories')} now. Call list_memories before relying on them.`);
+}
+
+function row(memory) {
+  const msg = h('p', { class: 'msg', role: 'alert' });
+  const report = (text) => { msg.textContent = text; };
+  const now = Date.now() / 1000;
+  const expired = memory.expires_at != null && memory.expires_at <= now;
+  const meta = [
+    ['Saved ', when(memory.created_at)],
+    memory.updated_at > memory.created_at && ['edited ', when(memory.updated_at)],
+    SOURCES[memory.source],
+    memory.expires_at != null && [expired ? 'expired ' : 'expires ', when(memory.expires_at)],
+  ].filter(Boolean).map((part, i) => [i ? ' · ' : '', part]);
+
+  const text = h('p', { class: 'text', text: memory.text });
+  const edit = button('Edit', 'quiet', 'tool:update_memory');
+  const remove = button('Delete', 'quiet', 'tool:delete_memory');
+  const tools = h('div', { class: 'tools' }, edit, remove);
+  const main = h('div', {},
+    memory.rule && h('p', { class: 'summary', text: summary(memory.rule) }),
+    text,
+    h('p', { class: 'muted small' }, expired && h('span', { class: 'chip warn', text: 'Expired' }), expired && ' ', meta));
+  const item = h('li', { class: 'mem' }, main, tools, msg);
+
+  edit.addEventListener('click', () => {
+    const input = editor('Memory text', memory.text);
+    const save = button('Save', 'primary', 'tool:update_memory');
+    const cancel = button('Cancel', '');
+    const close = () => { form.replaceWith(text); tools.hidden = false; edit.focus(); };
+    const form = h('div', { class: 'compose' }, input,
+      memory.rule && h('p', { class: 'muted small', text: `This changes the wording only. The rule stays "${summary(memory.rule)}".` }),
+      h('div', { class: 'tools' }, save, cancel));
+    cancel.addEventListener('click', close);
+    save.addEventListener('click', () => run(save, report, async () => {
+      const value = input.value.trim();
+      if (!value) return report('Write something, or delete the memory instead.');
+      if (value === memory.text) return close();
+      const data = (await bridge.callTool('update_memory', { id: memory.id, text: value })).structuredContent || {};
+      const updated = data.memory || (data.id ? data : { ...memory, text: value, updated_at: Math.floor(now) });
+      memories = memories.map((other) => (other.id === memory.id ? updated : other));
+      changed(`edited ${clean(memory.id, 40)} to ${quote(value)}`, 'Saved your edit.');
+      flash.focus();
+    }));
+    report('');
+    text.replaceWith(form);
+    tools.hidden = true;
+    input.focus();
+  });
+
+  remove.addEventListener('click', () => {
+    const confirm = button('Delete for good', 'danger', 'tool:delete_memory');
+    const keep = button('Keep', '');
+    const ask = h('div', { class: 'row confirm' }, h('p', { text: 'Delete this memory? It cannot be restored.' }), h('div', { class: 'tools' }, confirm, keep));
+    const close = () => { ask.remove(); tools.hidden = false; remove.focus(); };
+    keep.addEventListener('click', close);
+    confirm.addEventListener('click', () => run(confirm, (problemText) => { close(); report(problemText); }, async () => {
+      await bridge.callTool('delete_memory', { id: memory.id });
+      memories = memories.filter((other) => other.id !== memory.id);
+      changed(`deleted ${clean(memory.id, 40)} ${quote(memory.text)}`, 'Memory deleted. This cannot be undone.');
+      flash.focus();
+    }));
+    report('');
+    tools.hidden = true;
+    item.insertBefore(ask, msg);
+    keep.focus();
+  });
+  return item;
+}
+
+function draw() {
+  total.textContent = plural(memories.length, 'memory', 'memories');
+  groups.replaceChildren(...GROUPS.map(([kind, title]) => {
+    const rows = memories.filter((memory) => kindOf(memory) === kind);
+    return rows.length && h('section', { class: 'group' }, h('h2', { class: 'label', text: `${title} (${count(rows.length)})` }), h('ul', {}, rows.map(row)));
+  }).filter(Boolean));
+  if (!memories.length) {
+    groups.append(h('div', { class: 'state' }, h('p', { class: 'state-title', text: 'Nothing saved yet' }),
+      h('p', { class: 'state-detail', text: 'Tell the assistant what you like, avoid or can spend, and it will remember.' })));
+  }
+  syncControls();
+}
+
+async function refresh(control) {
+  await run(control, (text) => { flash.textContent = text; }, async () => {
+    const data = (await bridge.callTool('list_memories', listArgs)).structuredContent || {};
+    if (!Array.isArray(data.memories)) throw new Error('The server did not return a list.');
+    memories = data.memories;
+    flash.textContent = '';
+    draw();
+    say('Memories refreshed.');
+  });
+}
+
+function render(data) {
+  memories = list(data.memories);
+  changes.length = 0;
+  flash.textContent = '';
+  flash.tabIndex = -1;
+
+  const reload = button('Refresh', '', 'tool:list_memories');
+  reload.addEventListener('click', () => refresh(reload));
+
+  const input = editor('Add a note', '');
+  const left = h('span', { class: 'muted small', text: `0 / ${MAX_TEXT}` });
+  const add = button('Add note', 'primary', 'tool:save_memory');
+  input.id = 'note';
+  input.addEventListener('input', () => { left.textContent = `${Array.from(input.value).length} / ${MAX_TEXT}`; });
+  const submit = () => run(add, (text) => { flash.textContent = text; }, async () => {
+    const value = input.value.trim();
+    if (!value) return input.focus();
+    const data = (await bridge.callTool('save_memory', { text: value })).structuredContent || {};
+    const saved = data.memory || (data.id ? data : null);
+    if (saved) memories = [saved, ...memories.filter((other) => other.id !== saved.id && !(data.replaced && other.id === data.replaced.id))];
+    input.value = '';
+    left.textContent = `0 / ${MAX_TEXT}`;
+    changed(`added the note ${quote(value)}`, 'Note saved.');
+    if (!saved) await refresh(reload);
+  });
+  add.addEventListener('click', submit);
+  input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) submit(); });
+
+  app.replaceChildren(
+    h('header', { class: 'head' }, h('h1', { text: 'Memories' }), total, reload),
+    flash,
+    h('div', { class: 'compose', 'data-needs': 'tool:save_memory' },
+      h('label', { for: 'note', text: 'Add a note' }),
+      h('p', { class: 'muted small', text: 'Free-form context, such as when or how you play. The assistant weighs it when it gives advice.' }),
+      input, h('div', { class: 'row' }, left, add)),
+    readOnly,
+    groups);
+  draw();
+}
+
+startView('steam-memories', 'Loading your memories…', (data) => Array.isArray(data.memories), render, (args) => { listArgs = args; });
+</script>
+</body>
+</html>

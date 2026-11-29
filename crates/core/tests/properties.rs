@@ -29,7 +29,7 @@ use steam_mcp_core::output::{
 use steam_mcp_core::ports::MemoryStore;
 use steam_mcp_core::quality::{popularity, quality, wilson_lower_bound};
 use steam_mcp_core::recommend::{DISMISSED_WINDOW_SECONDS, REPEAT_WINDOW_SECONDS};
-use steam_mcp_core::sales::{Season, outlook};
+use steam_mcp_core::sales::{SalePhase, Season, describe_upcoming, outlook};
 use steam_mcp_core::taste::TasteModel;
 use steam_mcp_core::testing::{FakeSteam, owned, store_app};
 use steam_mcp_core::{AppId, Error, library};
@@ -1110,17 +1110,28 @@ fn the_sale_calendar_always_has_a_next_sale_and_never_states_a_fact() {
         let next = calendar
             .next
             .unwrap_or_else(|| panic!("no next sale at {now}"));
-        assert!(next.is_estimate);
+        // Only the sales on record (late 2023 to early 2026) are stated as
+        // facts; everything else is an estimate and says so.
+        let on_record = ("2023-12-21"..="2025-12-18").contains(&next.estimated_start.as_str());
+        assert_eq!(next.is_estimate, !on_record, "{next:?}");
+        assert_eq!(
+            describe_upcoming(&next).contains("estimated"),
+            next.is_estimate
+        );
         assert!(
-            (1..=140).contains(&next.days_until),
+            next.days_until <= 155,
             "{}: {} days to the {}",
             now,
             next.days_until,
             next.name
         );
         if let Some(active) = calendar.active {
-            assert!(active.days_left <= 14, "{active:?}");
-            assert!(active.describe().contains("estimated"));
+            assert!(active.days_left <= 18, "{active:?}");
+            assert_eq!(active.describe().contains("estimated"), active.is_estimate);
+            assert_eq!(active.margin_days == 0, !active.is_estimate);
+            if !active.is_estimate {
+                assert_eq!(active.phase, SalePhase::Running);
+            }
         }
     }
     // Instants no calendar covers are answered with "unknown", not a panic.

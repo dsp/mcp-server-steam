@@ -586,22 +586,33 @@ impl<'a> Weighing<'a> {
         }
     }
 
-    /// Where today stands in the estimated sale calendar.
+    /// Where today stands in the sale calendar.
+    ///
+    /// Only a discount that is visible counts as "the sale price is
+    /// here". Being inside an estimated window says nothing by itself:
+    /// near its estimated start the sale may not have begun, so an
+    /// undiscounted game is still worth waiting for, exactly as on the
+    /// days before.
     fn sale_timing(&mut self, price: &Price) {
         let discounted = price.is_discounted();
-        if let Some(active) = &self.outlook.active {
-            let observation = if discounted {
-                "the current discount is probably its sale price"
+        if let Some(active) = self.outlook.active.clone() {
+            let described = active.describe();
+            if discounted {
+                let detail =
+                    format!("{described} The current discount is probably its sale price.");
+                self.add(Signal::SaleTiming, Direction::For, 1, detail);
+            } else if active.has_started() {
+                let detail = format!(
+                    "{described} This game shows no discount, so it does not seem to take part."
+                );
+                self.add(Signal::SaleTiming, Direction::Neutral, 1, detail);
             } else {
-                "this game is not discounted in it"
-            };
-            let direction = if discounted {
-                Direction::For
-            } else {
-                Direction::Neutral
-            };
-            let detail = format!("{} If so, {observation}.", active.describe());
-            self.add(Signal::SaleTiming, direction, 1, detail);
+                let detail = format!(
+                    "{described} Most games are discounted during it, and this one shows no discount yet."
+                );
+                self.add(Signal::SaleTiming, Direction::Against, 2, detail);
+                self.price_will_improve = true;
+            }
             return;
         }
         let near = self
@@ -1101,7 +1112,7 @@ mod tests {
     #[test]
     fn inside_a_sale_window_the_discount_is_put_in_context() {
         let mut case = Case::souls_fan();
-        case.now = NOW + 20 * DAY;
+        case.now = NOW + 25 * DAY;
         let advice = case.advise(&souls(50));
         let timing = factor(&advice, Signal::SaleTiming);
         assert_eq!(timing.direction, Direction::For);
@@ -1110,6 +1121,37 @@ mod tests {
                 .detail
                 .contains("inside the estimated Steam Winter Sale window")
         );
+        // No discount a week into the estimated window: the calendar is
+        // not taken as proof of a sale price, and nothing is promised.
+        let undiscounted = case.advise(&souls(0));
+        let timing = factor(&undiscounted, Signal::SaleTiming);
+        assert_eq!(timing.direction, Direction::Neutral);
+        assert!(timing.detail.contains("shows no discount"));
+    }
+
+    #[test]
+    fn the_verdict_does_not_flip_at_the_estimated_start_of_a_sale() {
+        // Winter 2026 is estimated to start on 17 December at 18:00 UTC,
+        // give or take four days. The day before, the hour after and two
+        // days later nobody can tell whether it has begun, so the advice
+        // for an undiscounted game stays "wait".
+        let mut case = Case::souls_fan();
+        for offset_hours in [17 * 24 + 12, 18 * 24 + 1, 18 * 24 + 19, 20 * 24] {
+            case.now = NOW + offset_hours * 3600;
+            let advice = case.advise(&souls(0));
+            assert_eq!(advice.verdict, Verdict::WaitForSale, "+{offset_hours} h");
+            let timing = factor(&advice, Signal::SaleTiming);
+            assert_eq!(timing.direction, Direction::Against);
+            assert!(timing.detail.contains("may or may not have started"));
+            assert_eq!(
+                advice
+                    .factors
+                    .iter()
+                    .filter(|f| f.signal == Signal::SaleTiming)
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]

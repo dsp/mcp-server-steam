@@ -1,0 +1,178 @@
+{
+  "advice": [
+    {
+      "game": {
+        "app_id": 1145350,
+        "name": "Hades II",
+        "kind": "game",
+        "store_url": "https://store.steampowered.com/app/1145350",
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1145350/header.jpg",
+        "short_description": "Battle beyond the Underworld using dark sorcery to take on the Titan of Time in this bewitching sequel.",
+        "is_free": false,
+        "price": {
+          "currency": "EUR",
+          "initial_cents": 2999,
+          "final_cents": 2399,
+          "discount_percent": 20,
+          "discount_ends_at": 1796320800
+        },
+        "review_percent": 94,
+        "review_count": 61204,
+        "review_label": "Very Positive",
+        "tags": ["Action Roguelike", "Hack and Slash", "Mythology", "Roguelite", "Female Protagonist", "Dungeon Crawler"],
+        "release_date": "2025-09-25",
+        "coming_soon": false,
+        "early_access": false,
+        "platforms": { "windows": true, "mac": true, "linux": false },
+        "deck": "verified",
+        "on_wishlist": true
+      },
+      "verdict": "buy_now",
+      "confidence": "high",
+      "factors": [
+        { "signal": "taste_match", "direction": "for", "weight": 3, "detail": "Strong match: you played Hades for 212.4 hours and Dead Cells for 64.1 hours." },
+        { "signal": "price_history", "direction": "for", "weight": 2, "detail": "The current price equals the lowest price recorded on Steam." },
+        { "signal": "reviews", "direction": "for", "weight": 2, "detail": "94% of 61,204 reviews are positive." },
+        { "signal": "memory", "direction": "for", "weight": 1, "detail": "You said you love roguelikes.", "memory_id": "m_7f3k2a" },
+        { "signal": "backlog", "direction": "against", "weight": 1, "detail": "You own one similar game you have barely played (Returnal)." },
+        { "signal": "sale_timing", "direction": "neutral", "weight": 1, "detail": "The Steam Winter Sale is expected in about 18 days, but a deeper discount is unlikely this soon after release." }
+      ],
+      "price_history": {
+        "steam_low": { "currency": "EUR", "cents": 2399, "discount_percent": 20, "at": 1795737600, "shop": "Steam" },
+        "all_time_low": { "currency": "EUR", "cents": 2249, "discount_percent": 25, "at": 1792108800, "shop": "Fanatical" },
+        "best_current_elsewhere": null
+      },
+      "next_major_sale": { "name": "Steam Winter Sale", "estimated_start": "2026-12-17", "days_until": 18, "is_estimate": true },
+      "taste": {
+        "score": 93,
+        "liked_traits": ["Action Roguelike", "Hack and Slash", "Mythology"],
+        "disliked_traits": [],
+        "similar_played": [
+          { "app_id": 1145360, "name": "Hades", "playtime_hours": 212.4, "shared_traits": ["Action Roguelike", "Mythology", "Hack and Slash"] },
+          { "app_id": 588650, "name": "Dead Cells", "playtime_hours": 64.1, "shared_traits": ["Roguelite", "Action Roguelike"] }
+        ],
+        "similar_in_backlog": [
+          { "app_id": 1649240, "name": "Returnal", "playtime_hours": 1.2, "playtime_2weeks_hours": 0.0, "last_played": 1759000000 }
+        ]
+      },
+      "notes": [
+        {
+          "id": "m_66f0b2",
+          "text": "Trying to finish what I already own before buying more.",
+          "rule": null,
+          "source": "ui",
+          "created_at": 1791500000,
+          "updated_at": 1792100000,
+          "expires_at": null
+        }
+      ],
+      "missing": []
+    },
+    {
+      "game": {
+        "app_id": 1245620,
+        "name": "ELDEN RING",
+        "kind": "game",
+        "store_url": "https://store.steampowered.com/app/1245620",
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1245620/header.jpg",
+        "short_description": "THE NEW FANTASY ACTION RPG. Rise, Tarnished, and be guided by grace to brandish the power of the Elden Ring.",
+        "is_free": false,
+        "price": {
+          "currency": "EUR",
+          "initial_cents": 5999,
+          "final_cents": 5999,
+          "discount_percent": 0,
+          "discount_ends_at": null
+        },
+        "review_percent": 93,
+        "review_count": 768340,
+        "review_label": "Very Positive",
+        "tags": ["Souls-like", "Open World", "Dark Fantasy", "RPG", "Difficult", "Action RPG"],
+        "release_date": "2022-02-24",
+        "coming_soon": false,
+        "early_access": false,
+        "platforms": { "windows": true, "mac": false, "linux": false },
+        "deck": "verified",
+        "on_wishlist": false
+      },
+      "verdict": "wait_for_sale",
+      "confidence": "medium",
+      "factors": [
+        { "signal": "price_history", "direction": "against", "weight": 3, "detail": "It has been 40% cheaper on Steam (35.99 EUR in June 2026)." },
+        { "signal": "memory", "direction": "against", "weight": 2, "detail": "At 59.99 EUR it is above your budget of 30.00 EUR.", "memory_id": "m_5b77c1" },
+        { "signal": "sale_timing", "direction": "against", "weight": 2, "detail": "The Steam Winter Sale is expected in about 18 days; it was discounted in each of the last four major sales." },
+        { "signal": "reviews", "direction": "for", "weight": 2, "detail": "93% of 768,340 reviews are positive." },
+        { "signal": "taste_match", "direction": "for", "weight": 2, "detail": "Good match: open-world RPGs account for 24% of your playtime." },
+        { "signal": "platform", "direction": "neutral", "weight": 1, "detail": "Steam Deck Verified, which meets your Deck requirement." }
+      ],
+      "price_history": {
+        "steam_low": { "currency": "EUR", "cents": 3599, "discount_percent": 40, "at": 1782432000, "shop": "Steam" },
+        "all_time_low": { "currency": "EUR", "cents": 3119, "discount_percent": 48, "at": 1782000000, "shop": "GreenManGaming" },
+        "best_current_elsewhere": { "currency": "EUR", "cents": 4979, "discount_percent": 17, "at": null, "shop": "Gamesplanet" }
+      },
+      "next_major_sale": { "name": "Steam Winter Sale", "estimated_start": "2026-12-17", "days_until": 18, "is_estimate": true },
+      "taste": {
+        "score": 71,
+        "liked_traits": ["Open World", "RPG", "Dark Fantasy"],
+        "disliked_traits": ["Difficult"],
+        "similar_played": [
+          { "app_id": 292030, "name": "The Witcher 3: Wild Hunt", "playtime_hours": 96.5, "shared_traits": ["Open World", "RPG"] }
+        ],
+        "similar_in_backlog": []
+      },
+      "notes": [],
+      "missing": []
+    },
+    {
+      "game": {
+        "app_id": 2050650,
+        "name": "Resident Evil 4",
+        "kind": "game",
+        "store_url": "https://store.steampowered.com/app/2050650",
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2050650/header.jpg",
+        "short_description": "Survival is just the beginning. Six years have passed since the biological disaster in Raccoon City.",
+        "is_free": false,
+        "price": {
+          "currency": "EUR",
+          "initial_cents": 3999,
+          "final_cents": 1999,
+          "discount_percent": 50,
+          "discount_ends_at": 1796320800
+        },
+        "review_percent": 97,
+        "review_count": 104882,
+        "review_label": "Overwhelmingly Positive",
+        "tags": ["Survival Horror", "Horror", "Action", "Third-Person Shooter", "Remake", "Zombies"],
+        "release_date": "2023-03-24",
+        "coming_soon": false,
+        "early_access": false,
+        "platforms": { "windows": true, "mac": false, "linux": false },
+        "deck": "verified",
+        "on_wishlist": false
+      },
+      "verdict": "skip",
+      "confidence": "high",
+      "factors": [
+        { "signal": "memory", "direction": "against", "weight": 3, "detail": "You said you avoid horror games.", "memory_id": "m_03e8aa" },
+        { "signal": "taste_match", "direction": "against", "weight": 2, "detail": "Weak match: you have played no survival horror for more than an hour." },
+        { "signal": "reviews", "direction": "for", "weight": 2, "detail": "97% of 104,882 reviews are positive." },
+        { "signal": "price", "direction": "for", "weight": 1, "detail": "50% off and under your budget of 30.00 EUR." }
+      ],
+      "price_history": {
+        "steam_low": { "currency": "EUR", "cents": 1599, "discount_percent": 60, "at": 1790812800, "shop": "Steam" },
+        "all_time_low": { "currency": "EUR", "cents": 1599, "discount_percent": 60, "at": 1790812800, "shop": "Steam" },
+        "best_current_elsewhere": null
+      },
+      "next_major_sale": { "name": "Steam Winter Sale", "estimated_start": "2026-12-17", "days_until": 18, "is_estimate": true },
+      "taste": {
+        "score": 22,
+        "liked_traits": ["Action"],
+        "disliked_traits": ["Horror", "Survival Horror"],
+        "similar_played": [],
+        "similar_in_backlog": []
+      },
+      "notes": [],
+      "missing": []
+    }
+  ]
+}

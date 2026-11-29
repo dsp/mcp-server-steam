@@ -1,0 +1,15 @@
+{
+  "items": [],
+  "excluded": [],
+  "notes": [],
+  "coverage": {
+    "played_games": 0,
+    "games_with_metadata": 0,
+    "hours_covered": 0.0,
+    "complete": true
+  },
+  "caveats": [
+    "Your Steam library is private, so your play history could not be read. In Steam, open Profile > Edit Profile > Privacy Settings and set Game details to Public.",
+    "Your wishlist is private as well."
+  ]
+}

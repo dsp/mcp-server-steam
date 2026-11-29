@@ -10,11 +10,23 @@ repository.workspace = true
 [dependencies]
 steam-mcp-core.workspace = true
 async-trait.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+getrandom = "0.4"
+# 0.40 is the newest line that still builds on the workspace MSRV (1.88).
+rusqlite = { version = "0.40", features = ["bundled"] }
+sha2 = "0.11"
+
+[features]
+# The in-memory `AuthStore`, for tests in this and dependent crates.
+testing = []
+
+[dev-dependencies]
+steam-mcp-core = { workspace = true, features = ["testing"] }
+steam-mcp-storage = { path = ".", features = ["testing"] }
+tempfile = "3"
 
 [lints]
 workspace = true

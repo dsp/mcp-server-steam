@@ -21,6 +21,10 @@ use crate::model::UnixSeconds;
 pub const MAX_MEMORY_TEXT_CHARS: usize = 500;
 /// Most memories one user may keep.
 pub const MAX_MEMORIES_PER_USER: usize = 500;
+/// Longest accepted taste subject, in characters. Trait names on Steam
+/// are far shorter; anything longer is a sentence, which belongs in the
+/// memory text.
+pub const MAX_SUBJECT_CHARS: usize = 60;
 
 /// Opaque identifier of a memory, unique per user. Assigned by storage.
 #[derive(
@@ -270,9 +274,90 @@ pub fn validate_text(text: &str) -> Result<String, crate::Error> {
     Ok(trimmed.to_owned())
 }
 
+/// Validates a rule before it is stored and returns it with the subject
+/// trimmed.
+///
+/// A rule that passes has predictable effects: a taste subject that can
+/// match a trait, percentages in 0..=100, and a currency that can be
+/// compared with store prices (three upper-case letters, as Steam and
+/// ISO 4217 spell them). The name inside game feedback is not checked
+/// here; the advisor replaces it with the store's.
+pub fn validate_rule(rule: Rule) -> Result<Rule, crate::Error> {
+    let invalid = |message: String| Err(crate::Error::InvalidInput(message));
+    match rule {
+        Rule::Taste { subject, sentiment } => {
+            let subject = subject.trim().to_owned();
+            if normalize_subject(&subject).is_empty() {
+                return invalid(
+                    "the taste subject is empty; name a tag, genre, feature or developer".into(),
+                );
+            }
+            if subject.chars().count() > MAX_SUBJECT_CHARS {
+                return invalid(format!(
+                    "the taste subject is longer than {MAX_SUBJECT_CHARS} characters; name one trait and put the rest in the text"
+                ));
+            }
+            if subject.chars().any(char::is_control) {
+                return invalid("the taste subject contains control characters".into());
+            }
+            Ok(Rule::Taste { subject, sentiment })
+        }
+        Rule::Budget { ref currency, .. } => {
+            let well_formed =
+                currency.len() == 3 && currency.bytes().all(|b| b.is_ascii_uppercase());
+            if !well_formed {
+                return invalid(format!(
+                    "currency must be a 3-letter upper-case ISO 4217 code such as \"USD\", not \"{currency}\""
+                ));
+            }
+            Ok(rule)
+        }
+        Rule::MinDiscount { percent } | Rule::MinReviewScore { percent } if percent > 100 => {
+            invalid(format!(
+                "a percentage must be between 0 and 100, not {percent}"
+            ))
+        }
+        other => Ok(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_are_validated() {
+        let taste = |subject: &str| Rule::Taste {
+            subject: subject.to_owned(),
+            sentiment: Sentiment::Like,
+        };
+        assert_eq!(validate_rule(taste("  Co-op ")).ok(), Some(taste("Co-op")));
+        assert!(validate_rule(taste("")).is_err());
+        assert!(validate_rule(taste(" -- ")).is_err());
+        assert!(validate_rule(taste(&"x".repeat(MAX_SUBJECT_CHARS))).is_ok());
+        assert!(validate_rule(taste(&"x".repeat(MAX_SUBJECT_CHARS + 1))).is_err());
+        assert!(validate_rule(taste("co\u{0007}op")).is_err());
+
+        let budget = |currency: &str| Rule::Budget {
+            max_price_cents: 2000,
+            currency: currency.to_owned(),
+        };
+        assert!(validate_rule(budget("EUR")).is_ok());
+        for bad in ["eur", "EURO", "EU", "", "€€€", "E1R"] {
+            assert!(validate_rule(budget(bad)).is_err(), "{bad}");
+        }
+
+        assert!(validate_rule(Rule::MinDiscount { percent: 100 }).is_ok());
+        assert!(validate_rule(Rule::MinDiscount { percent: 101 }).is_err());
+        assert!(validate_rule(Rule::MinReviewScore { percent: 0 }).is_ok());
+        assert!(validate_rule(Rule::MinReviewScore { percent: 255 }).is_err());
+        assert!(
+            validate_rule(Rule::Platform {
+                require: PlatformRequirement::Linux
+            })
+            .is_ok()
+        );
+    }
 
     #[test]
     fn subjects_normalize_for_matching() {

@@ -240,7 +240,7 @@ test('recommendations: text that leaves the view (chat, memory, model context) i
       { role: 'user', content: [{ type: 'text', text: `Should I buy "${safe}" (Steam app 1145350)? Give me buy advice.` }] },
     ]);
     assert.deepEqual((await v.sent('tools/call')).map((message) => message.params), [
-      { name: 'save_memory', arguments: { text: `Not interested in ${safe}`, rule: { type: 'game_feedback', app_id: 1145350, name: safe, verdict: 'not_interested' } } },
+      { name: 'save_memory', arguments: { text: `Not interested in ${safe}`, rule: { type: 'game_feedback', game: 1145350, verdict: 'not_interested' } } },
     ]);
     assert.deepEqual((await v.sent('ui/update-model-context')).at(-1).params, { content: [{ type: 'text',
       text: `In the recommendations view the user marked these games as not interested (saved as memories): "${safe}".` }] });

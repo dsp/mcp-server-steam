@@ -138,7 +138,7 @@ test('"Not interested" saves a memory through the host, dismisses the card, and 
 
   assert.deepEqual((await v.sent('tools/call')).map((message) => message.params), [{
     name: 'save_memory',
-    arguments: { text: 'Not interested in Hades II', rule: { type: 'game_feedback', app_id: 1145350, name: 'Hades II', verdict: 'not_interested' } },
+    arguments: { text: 'Not interested in Hades II', rule: { type: 'game_feedback', game: 1145350, verdict: 'not_interested' } },
   }]);
   assert.equal(await card(v, 0).locator('.body').isVisible(), false);
   assert.equal(await card(v, 0).locator('.art').isVisible(), false);

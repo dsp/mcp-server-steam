@@ -12,14 +12,21 @@
 //! - [`advisor`]: the application service that composes ports and logic.
 
 pub mod advisor;
+pub mod constraints;
 pub mod error;
 pub mod ids;
+pub mod library;
 pub mod memory;
 pub mod model;
 pub mod output;
 pub mod ports;
+pub mod quality;
+pub mod sales;
+pub mod taste;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod text;
+pub mod traits;
 
 pub use error::{Error, Result};
 pub use ids::{AppId, SteamId};

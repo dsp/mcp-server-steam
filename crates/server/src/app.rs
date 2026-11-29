@@ -63,7 +63,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
              that they are not configured"
         );
     }
-    let Backend { advisor, user } = bootstrap::build_services(&config).await?;
+    let Backend { advisor, user, .. } = bootstrap::build_services(&config).await?;
     let shutdown = shutdown_on_signals()?;
     let server = |identity: Identity| {
         SteamMcpServer::new(Services {

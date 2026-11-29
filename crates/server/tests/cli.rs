@@ -1,9 +1,8 @@
 //! The binary itself: help, configuration errors, and what it prints where.
 //!
-//! These tests stop where the composition root begins: the real backend is
-//! wired in at workspace integration, so the binary cannot serve yet. What
-//! it does before that point (and that it keeps stdout and its secrets to
-//! itself while doing it) is checked here.
+//! What the binary does around serving, and that it keeps stdout and its
+//! secrets to itself while doing it. Serving itself is covered by the
+//! protocol, HTTP and end-to-end tests.
 
 use std::process::{Command, Output, Stdio};
 
@@ -157,42 +156,29 @@ fn configuration_errors_are_precise() {
 }
 
 #[test]
-fn a_valid_configuration_reaches_the_composition_root() {
-    let modes: [(Args, Env); 4] = [
+fn a_valid_stdio_configuration_serves_until_the_client_leaves() {
+    let modes: [(Args, Env); 2] = [
         (&[], &[]),
         (&["stdio", "--legacy-protocol"], &[("LOG_LEVEL", "debug")]),
-        (&["http"], &[("MCP_LEGACY_PROTOCOL", "1")]),
-        (
-            &["http", "--listen", "0.0.0.0:0", "--auth", "token"],
-            &[("MCP_AUTH_TOKENS", TOKEN)],
-        ),
     ];
     for (args, extra) in modes {
         let mut env = vec![("STEAM_ID", USER), ("STEAM_API_KEY", STEAM_KEY)];
         env.extend_from_slice(extra);
+        // stdin is closed, so the client "leaves" at once: a clean exit.
         let output = run(args, &env);
-        // The configuration was accepted; only the backend is missing.
         assert_eq!(
             output.status.code(),
-            Some(1),
+            Some(0),
             "{args:?}: {}",
             stderr(&output)
-        );
-        let message = stderr(&output);
-        assert!(
-            message.contains("bootstrap::build_services"),
-            "{args:?}: the reason is explained:\n{message}"
         );
         assert!(
             stdout(&output).is_empty(),
             "stdout belongs to the protocol: {args:?}"
         );
+        let message = stderr(&output);
         assert!(
             !message.contains(STEAM_KEY),
-            "secrets are not echoed:\n{message}"
-        );
-        assert!(
-            !message.contains(TOKEN),
             "secrets are not echoed:\n{message}"
         );
     }

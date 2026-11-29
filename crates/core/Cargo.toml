@@ -1,0 +1,28 @@
+[package]
+name = "steam-mcp-core"
+description = "Domain model, ports and advisor logic for mcp-server-steam."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+jiff.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[features]
+# In-memory fakes of every port, for tests in this and dependent crates.
+testing = []
+
+[dev-dependencies]
+tokio.workspace = true
+steam-mcp-core = { path = ".", features = ["testing"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,664 @@
+//! In-memory fakes of every port, plus terse builders for test data.
+//!
+//! Enabled by the `testing` feature so other crates can use the same fakes
+//! in their tests. Nothing here is compiled into release builds.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use async_trait::async_trait;
+
+use crate::ids::{AppId, SteamId};
+use crate::memory::{
+    MAX_MEMORIES_PER_USER, Memory, MemoryFilter, MemoryId, MemoryPatch, NewMemory,
+    RecommendationLogEntry, SavedMemory, validate_text,
+};
+use crate::model::{
+    AchievementProgress, AppKind, FeaturedLists, OwnedGame, Platforms, PlayerSummary, Price,
+    PriceHistory, ProfileVisibility, Region, Release, ReviewSummary, SearchHit, StoreApp,
+    UnixSeconds, WishlistItem,
+};
+use crate::ports::{
+    CacheEntry, Catalog, Clock, KeyValueCache, MemoryStore, PlayerData, PriceHistoryProvider,
+};
+use crate::{Error, Result};
+
+/// A valid steamid64 for tests.
+pub fn test_user() -> SteamId {
+    SteamId::new(76_561_197_960_287_930).expect("valid test id")
+}
+
+/// A second valid steamid64, for isolation tests.
+pub fn other_user() -> SteamId {
+    SteamId::new(76_561_197_960_287_931).expect("valid test id")
+}
+
+/// A clock that only moves when told to.
+#[derive(Debug)]
+pub struct FixedClock(AtomicI64);
+
+impl FixedClock {
+    pub fn new(now: UnixSeconds) -> Self {
+        FixedClock(AtomicI64::new(now))
+    }
+
+    pub fn advance(&self, seconds: i64) {
+        self.0.fetch_add(seconds, Ordering::SeqCst);
+    }
+
+    pub fn set(&self, now: UnixSeconds) {
+        self.0.store(now, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> UnixSeconds {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl<C: Clock + ?Sized> Clock for std::sync::Arc<C> {
+    fn now(&self) -> UnixSeconds {
+        (**self).now()
+    }
+}
+
+/// Builds an [`OwnedGame`] with the given playtime in minutes.
+pub fn owned(app_id: u32, name: &str, playtime_minutes: u32) -> OwnedGame {
+    OwnedGame {
+        app_id: AppId(app_id),
+        name: name.to_owned(),
+        playtime_minutes,
+        playtime_2weeks_minutes: 0,
+        last_played: None,
+        playtime_deck_minutes: 0,
+    }
+}
+
+/// Builds a released, paid, well-reviewed [`StoreApp`] with the given tags.
+/// Adjust fields on the result for other cases.
+pub fn store_app(app_id: u32, name: &str, tags: &[&str]) -> StoreApp {
+    StoreApp {
+        app_id: AppId(app_id),
+        name: name.to_owned(),
+        kind: AppKind::Game,
+        short_description: None,
+        is_free: false,
+        price: Some(price("USD", 1999, 0)),
+        release: Release {
+            date: Some("2020-01-01".to_owned()),
+            coming_soon: false,
+            early_access: false,
+        },
+        developers: Vec::new(),
+        publishers: Vec::new(),
+        genres: Vec::new(),
+        features: Vec::new(),
+        tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+        platforms: Platforms {
+            windows: true,
+            mac: false,
+            linux: false,
+        },
+        deck: None,
+        reviews: Some(ReviewSummary {
+            positive: 9_000,
+            negative: 1_000,
+            label: Some("Very Positive".to_owned()),
+        }),
+        recent_reviews: None,
+        metacritic: None,
+        header_image: None,
+        parent_app: None,
+    }
+}
+
+/// Builds a [`Price`] from a regular price and a discount percentage.
+pub fn price(currency: &str, initial_cents: u64, discount_percent: u8) -> Price {
+    let final_cents = initial_cents * u64::from(100 - discount_percent.min(100)) / 100;
+    Price {
+        currency: currency.to_owned(),
+        initial_cents,
+        final_cents,
+        discount_percent,
+        discount_ends_at: None,
+    }
+}
+
+/// A scriptable fake of all Steam-facing ports.
+#[derive(Default)]
+pub struct FakeSteam {
+    pub players: Mutex<HashMap<SteamId, PlayerSummary>>,
+    pub libraries: Mutex<HashMap<SteamId, Vec<OwnedGame>>>,
+    pub wishlists: Mutex<HashMap<SteamId, Vec<WishlistItem>>>,
+    pub achievements: Mutex<HashMap<(SteamId, AppId), AchievementProgress>>,
+    pub vanity: Mutex<HashMap<String, SteamId>>,
+    /// Users whose library and wishlist calls fail with `PrivateProfile`.
+    pub private: Mutex<Vec<SteamId>>,
+    pub apps: Mutex<BTreeMap<AppId, StoreApp>>,
+    pub featured: Mutex<FeaturedLists>,
+    pub price_history: Mutex<HashMap<AppId, PriceHistory>>,
+    /// Number of `Catalog::apps` calls made, to assert on batching and caching.
+    pub catalog_calls: AtomicU64,
+}
+
+impl FakeSteam {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a public player with the given library.
+    pub fn with_library(self, user: SteamId, games: Vec<OwnedGame>) -> Self {
+        self.players.lock().expect("lock").insert(
+            user,
+            PlayerSummary {
+                steam_id: user,
+                persona_name: "tester".to_owned(),
+                profile_url: format!("https://steamcommunity.com/profiles/{user}/"),
+                avatar_url: None,
+                visibility: ProfileVisibility::Public,
+                created_at: Some(1_100_000_000),
+                country: Some("US".to_owned()),
+            },
+        );
+        self.libraries.lock().expect("lock").insert(user, games);
+        self
+    }
+
+    pub fn with_apps(self, apps: Vec<StoreApp>) -> Self {
+        {
+            let mut map = self.apps.lock().expect("lock");
+            for app in apps {
+                map.insert(app.app_id, app);
+            }
+        }
+        self
+    }
+
+    pub fn with_wishlist(self, user: SteamId, app_ids: &[u32]) -> Self {
+        let items = app_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| WishlistItem {
+                app_id: AppId(*id),
+                priority: i as u32 + 1,
+                added_at: None,
+            })
+            .collect();
+        self.wishlists.lock().expect("lock").insert(user, items);
+        self
+    }
+
+    pub fn with_featured(self, featured: FeaturedLists) -> Self {
+        *self.featured.lock().expect("lock") = featured;
+        self
+    }
+
+    pub fn make_private(&self, user: SteamId) {
+        self.private.lock().expect("lock").push(user);
+    }
+
+    fn check_public(&self, user: SteamId) -> Result<()> {
+        if self.private.lock().expect("lock").contains(&user) {
+            Err(Error::PrivateProfile)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait]
+impl PlayerData for FakeSteam {
+    async fn player_summary(&self, user: SteamId) -> Result<PlayerSummary> {
+        self.players
+            .lock()
+            .expect("lock")
+            .get(&user)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("player {user}")))
+    }
+
+    async fn owned_games(&self, user: SteamId) -> Result<Vec<OwnedGame>> {
+        self.check_public(user)?;
+        Ok(self
+            .libraries
+            .lock()
+            .expect("lock")
+            .get(&user)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn recently_played(&self, user: SteamId) -> Result<Vec<OwnedGame>> {
+        let mut games: Vec<_> = self
+            .owned_games(user)
+            .await?
+            .into_iter()
+            .filter(|g| g.playtime_2weeks_minutes > 0)
+            .collect();
+        games.sort_by_key(|g| std::cmp::Reverse(g.playtime_2weeks_minutes));
+        Ok(games)
+    }
+
+    async fn wishlist(&self, user: SteamId) -> Result<Vec<WishlistItem>> {
+        self.check_public(user)?;
+        Ok(self
+            .wishlists
+            .lock()
+            .expect("lock")
+            .get(&user)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn achievements(&self, user: SteamId, app: AppId) -> Result<Option<AchievementProgress>> {
+        self.check_public(user)?;
+        Ok(self
+            .achievements
+            .lock()
+            .expect("lock")
+            .get(&(user, app))
+            .cloned())
+    }
+
+    async fn resolve_vanity(&self, name: &str) -> Result<Option<SteamId>> {
+        Ok(self.vanity.lock().expect("lock").get(name).copied())
+    }
+}
+
+#[async_trait]
+impl Catalog for FakeSteam {
+    async fn apps(&self, ids: &[AppId], _region: &Region) -> Result<Vec<StoreApp>> {
+        self.catalog_calls.fetch_add(1, Ordering::SeqCst);
+        let apps = self.apps.lock().expect("lock");
+        Ok(ids.iter().filter_map(|id| apps.get(id).cloned()).collect())
+    }
+
+    async fn search(&self, term: &str, _region: &Region, limit: usize) -> Result<Vec<SearchHit>> {
+        let needle = term.to_lowercase();
+        Ok(self
+            .apps
+            .lock()
+            .expect("lock")
+            .values()
+            .filter(|app| app.name.to_lowercase().contains(&needle))
+            .take(limit)
+            .map(|app| SearchHit {
+                app_id: app.app_id,
+                name: app.name.clone(),
+                price: app.price.clone(),
+            })
+            .collect())
+    }
+
+    async fn featured(&self, _region: &Region) -> Result<FeaturedLists> {
+        Ok(self.featured.lock().expect("lock").clone())
+    }
+}
+
+#[async_trait]
+impl PriceHistoryProvider for FakeSteam {
+    async fn price_history(&self, app: AppId, _region: &Region) -> Result<Option<PriceHistory>> {
+        Ok(self.price_history.lock().expect("lock").get(&app).cloned())
+    }
+}
+
+/// A [`MemoryStore`] kept in process memory. It implements the same
+/// replacement and limit rules as the SQLite store, so it doubles as the
+/// reference behaviour for that store's tests.
+pub struct InMemoryMemoryStore<C = FixedClock> {
+    clock: C,
+    next_id: AtomicU64,
+    memories: Mutex<HashMap<SteamId, Vec<Memory>>>,
+    log: Mutex<HashMap<SteamId, Vec<RecommendationLogEntry>>>,
+}
+
+impl<C: Clock> InMemoryMemoryStore<C> {
+    pub fn new(clock: C) -> Self {
+        InMemoryMemoryStore {
+            clock,
+            next_id: AtomicU64::new(1),
+            memories: Mutex::new(HashMap::new()),
+            log: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Default for InMemoryMemoryStore<FixedClock> {
+    fn default() -> Self {
+        Self::new(FixedClock::new(1_800_000_000))
+    }
+}
+
+#[async_trait]
+impl<C: Clock> MemoryStore for InMemoryMemoryStore<C> {
+    async fn list(&self, user: SteamId, filter: &MemoryFilter) -> Result<Vec<Memory>> {
+        let now = self.clock.now();
+        let query = filter.query.as_ref().map(|q| q.to_lowercase());
+        let mut out: Vec<Memory> = self
+            .memories
+            .lock()
+            .expect("lock")
+            .get(&user)
+            .map(|v| v.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| filter.include_expired || m.is_active(now))
+            .filter(|m| filter.kind.is_none_or(|k| m.kind() == k))
+            .filter(|m| {
+                query
+                    .as_ref()
+                    .is_none_or(|q| m.text.to_lowercase().contains(q))
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(out)
+    }
+
+    async fn get(&self, user: SteamId, id: &MemoryId) -> Result<Option<Memory>> {
+        Ok(self
+            .memories
+            .lock()
+            .expect("lock")
+            .get(&user)
+            .and_then(|v| v.iter().find(|m| &m.id == id).cloned()))
+    }
+
+    async fn save(&self, user: SteamId, new: NewMemory) -> Result<SavedMemory> {
+        let text = validate_text(&new.text)?;
+        let now = self.clock.now();
+        let mut all = self.memories.lock().expect("lock");
+        let list = all.entry(user).or_default();
+
+        let key = new.rule.as_ref().map(|r| r.dedup_key());
+        let replaced_at = list.iter().position(|m| match (&key, &m.rule) {
+            (Some(key), Some(rule)) => &rule.dedup_key() == key,
+            (None, None) => m.text.eq_ignore_ascii_case(&text),
+            _ => false,
+        });
+        let replaced = replaced_at.map(|i| list.remove(i));
+        if replaced.is_none() && list.len() >= MAX_MEMORIES_PER_USER {
+            return Err(Error::InvalidInput(format!(
+                "memory limit of {MAX_MEMORIES_PER_USER} reached; forget some first"
+            )));
+        }
+
+        let memory = Memory {
+            id: MemoryId(format!(
+                "mem_{:06}",
+                self.next_id.fetch_add(1, Ordering::SeqCst)
+            )),
+            text,
+            rule: new.rule,
+            source: new.source,
+            created_at: replaced.as_ref().map_or(now, |m| m.created_at),
+            updated_at: now,
+            expires_at: new.expires_at,
+        };
+        list.push(memory.clone());
+        Ok(SavedMemory { memory, replaced })
+    }
+
+    async fn update(
+        &self,
+        user: SteamId,
+        id: &MemoryId,
+        patch: MemoryPatch,
+    ) -> Result<Option<Memory>> {
+        let now = self.clock.now();
+        let mut all = self.memories.lock().expect("lock");
+        let Some(list) = all.get_mut(&user) else {
+            return Ok(None);
+        };
+        let Some(index) = list.iter().position(|m| &m.id == id) else {
+            return Ok(None);
+        };
+        let mut updated = list[index].clone();
+        if let Some(text) = patch.text {
+            updated.text = validate_text(&text)?;
+        }
+        if let Some(rule) = patch.rule {
+            updated.rule = rule;
+        }
+        if let Some(expires_at) = patch.expires_at {
+            updated.expires_at = expires_at;
+        }
+        if let Some(key) = updated.rule.as_ref().map(|r| r.dedup_key()) {
+            let clash = list
+                .iter()
+                .enumerate()
+                .any(|(i, m)| i != index && m.rule.as_ref().is_some_and(|r| r.dedup_key() == key));
+            if clash {
+                return Err(Error::InvalidInput(
+                    "another memory already covers this subject; update or forget that one".into(),
+                ));
+            }
+        }
+        updated.updated_at = now;
+        list[index] = updated.clone();
+        Ok(Some(updated))
+    }
+
+    async fn delete(&self, user: SteamId, id: &MemoryId) -> Result<Option<Memory>> {
+        let mut all = self.memories.lock().expect("lock");
+        let Some(list) = all.get_mut(&user) else {
+            return Ok(None);
+        };
+        Ok(list
+            .iter()
+            .position(|m| &m.id == id)
+            .map(|index| list.remove(index)))
+    }
+
+    async fn delete_all(&self, user: SteamId) -> Result<u64> {
+        self.log.lock().expect("lock").remove(&user);
+        Ok(self
+            .memories
+            .lock()
+            .expect("lock")
+            .remove(&user)
+            .map_or(0, |v| v.len() as u64))
+    }
+
+    async fn log_recommendations(
+        &self,
+        user: SteamId,
+        entries: &[RecommendationLogEntry],
+    ) -> Result<()> {
+        self.log
+            .lock()
+            .expect("lock")
+            .entry(user)
+            .or_default()
+            .extend_from_slice(entries);
+        Ok(())
+    }
+
+    async fn recommendations_since(
+        &self,
+        user: SteamId,
+        since: UnixSeconds,
+    ) -> Result<Vec<RecommendationLogEntry>> {
+        let mut out: Vec<_> = self
+            .log
+            .lock()
+            .expect("lock")
+            .get(&user)
+            .map(|v| v.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| e.at >= since)
+            .cloned()
+            .collect();
+        out.sort_by_key(|e| std::cmp::Reverse(e.at));
+        Ok(out)
+    }
+}
+
+/// A [`KeyValueCache`] kept in process memory.
+pub struct InMemoryCache<C = FixedClock> {
+    clock: C,
+    entries: Mutex<HashMap<(String, String), CacheEntry>>,
+}
+
+impl<C: Clock> InMemoryCache<C> {
+    pub fn new(clock: C) -> Self {
+        InMemoryCache {
+            clock,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Default for InMemoryCache<FixedClock> {
+    fn default() -> Self {
+        Self::new(FixedClock::new(1_800_000_000))
+    }
+}
+
+#[async_trait]
+impl<C: Clock> KeyValueCache for InMemoryCache<C> {
+    async fn get(&self, namespace: &str, key: &str) -> Result<Option<CacheEntry>> {
+        Ok(self
+            .entries
+            .lock()
+            .expect("lock")
+            .get(&(namespace.to_owned(), key.to_owned()))
+            .cloned())
+    }
+
+    async fn get_many(
+        &self,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<Vec<(String, CacheEntry)>> {
+        let entries = self.entries.lock().expect("lock");
+        Ok(keys
+            .iter()
+            .filter_map(|key| {
+                entries
+                    .get(&(namespace.to_owned(), key.clone()))
+                    .map(|entry| (key.clone(), entry.clone()))
+            })
+            .collect())
+    }
+
+    async fn put(&self, namespace: &str, key: &str, value: &str, ttl_seconds: u64) -> Result<()> {
+        let now = self.clock.now();
+        self.entries.lock().expect("lock").insert(
+            (namespace.to_owned(), key.to_owned()),
+            CacheEntry {
+                value: value.to_owned(),
+                stored_at: now,
+                expires_at: now.saturating_add_unsigned(ttl_seconds),
+            },
+        );
+        Ok(())
+    }
+
+    async fn put_many(
+        &self,
+        namespace: &str,
+        entries: &[(String, String)],
+        ttl_seconds: u64,
+    ) -> Result<()> {
+        for (key, value) in entries {
+            self.put(namespace, key, value, ttl_seconds).await?;
+        }
+        Ok(())
+    }
+
+    async fn purge_expired(&self, grace_seconds: u64) -> Result<u64> {
+        let cutoff = self.clock.now().saturating_sub_unsigned(grace_seconds);
+        let mut entries = self.entries.lock().expect("lock");
+        let before = entries.len();
+        entries.retain(|_, entry| entry.expires_at > cutoff);
+        Ok((before - entries.len()) as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{MemorySource, Rule, Sentiment};
+
+    fn note(text: &str) -> NewMemory {
+        NewMemory {
+            text: text.to_owned(),
+            rule: None,
+            source: MemorySource::Conversation,
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn memories_are_isolated_per_user() {
+        let store = InMemoryMemoryStore::default();
+        store.save(test_user(), note("mine")).await.expect("save");
+        let theirs = store
+            .list(other_user(), &MemoryFilter::default())
+            .await
+            .expect("list");
+        assert!(theirs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_subject_replaces() {
+        let store = InMemoryMemoryStore::default();
+        let taste = |sentiment| NewMemory {
+            text: "about roguelikes".to_owned(),
+            rule: Some(Rule::Taste {
+                subject: "Roguelike".to_owned(),
+                sentiment,
+            }),
+            source: MemorySource::Conversation,
+            expires_at: None,
+        };
+        let first = store
+            .save(test_user(), taste(Sentiment::Like))
+            .await
+            .expect("save");
+        let second = store
+            .save(test_user(), taste(Sentiment::Avoid))
+            .await
+            .expect("save");
+        assert_eq!(second.replaced.map(|m| m.id), Some(first.memory.id));
+        let all = store
+            .list(test_user(), &MemoryFilter::default())
+            .await
+            .expect("list");
+        assert_eq!(all.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_memories_are_hidden_by_default() {
+        let clock = std::sync::Arc::new(FixedClock::new(1_000));
+        let store = InMemoryMemoryStore::new(clock.clone());
+        let mut temporary = note("only have my Deck this month");
+        temporary.expires_at = Some(2_000);
+        store.save(test_user(), temporary).await.expect("save");
+        clock.set(3_000);
+        let active = store
+            .list(test_user(), &MemoryFilter::default())
+            .await
+            .expect("list");
+        assert!(active.is_empty());
+        let all = store
+            .list(
+                test_user(),
+                &MemoryFilter {
+                    include_expired: true,
+                    ..MemoryFilter::default()
+                },
+            )
+            .await
+            .expect("list");
+        assert_eq!(all.len(), 1);
+    }
+}

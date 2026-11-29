@@ -1,0 +1,27 @@
+{
+  "response": {
+    "players": [
+      {
+        "steamid": "76561197960435530",
+        "communityvisibilitystate": 3,
+        "profilestate": 1,
+        "personaname": "Robin",
+        "commentpermission": 1,
+        "profileurl": "https://steamcommunity.com/id/robinwalker/",
+        "avatar": "https://avatars.steamstatic.com/<hash>.jpg",
+        "avatarmedium": "https://avatars.steamstatic.com/<hash>_medium.jpg",
+        "avatarfull": "https://avatars.steamstatic.com/<hash>_full.jpg",
+        "avatarhash": "<hash>",
+        "lastlogoff": 1700000000,
+        "personastate": 0,
+        "realname": "Robin Walker",
+        "primaryclanid": "103582791429521412",
+        "timecreated": 1063407589,
+        "personastateflags": 0,
+        "loccountrycode": "US",
+        "locstatecode": "WA",
+        "loccityid": 3961
+      }
+    ]
+  }
+}

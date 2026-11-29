@@ -1,0 +1,102 @@
+[
+  {
+    "tagid": 492,
+    "name": "Indie"
+  },
+  {
+    "tagid": 19,
+    "name": "Action"
+  },
+  {
+    "tagid": 21,
+    "name": "Adventure"
+  },
+  {
+    "tagid": 597,
+    "name": "Casual"
+  },
+  {
+    "tagid": 4182,
+    "name": "Singleplayer"
+  },
+  {
+    "tagid": 599,
+    "name": "Simulation"
+  },
+  {
+    "tagid": 9,
+    "name": "Strategy"
+  },
+  {
+    "tagid": 122,
+    "name": "RPG"
+  },
+  {
+    "tagid": 3871,
+    "name": "2D"
+  },
+  {
+    "tagid": 4191,
+    "name": "3D"
+  },
+  {
+    "tagid": 493,
+    "name": "Early Access"
+  },
+  {
+    "tagid": 113,
+    "name": "Free to Play"
+  },
+  {
+    "tagid": 4166,
+    "name": "Atmospheric"
+  },
+  {
+    "tagid": 4305,
+    "name": "Colorful"
+  },
+  {
+    "tagid": 1742,
+    "name": "Story Rich"
+  },
+  {
+    "tagid": 3859,
+    "name": "Multiplayer"
+  },
+  {
+    "tagid": 3834,
+    "name": "Exploration"
+  },
+  {
+    "tagid": 1684,
+    "name": "Fantasy"
+  },
+  {
+    "tagid": 4726,
+    "name": "Cute"
+  },
+  {
+    "tagid": 3964,
+    "name": "Pixel Graphics"
+  },
+  {
+    "tagid": 3839,
+    "name": "First-Person"
+  },
+  {
+    "tagid": 3993,
+    "name": "Combat"
+  },
+  {
+    "tagid": 1664,
+    "name": "Puzzle"
+  },
+  {
+    "tagid": 4252,
+    "name": "Stylized"
+  },
+  {
+    "tagid": 1654,
+    "name": "Relaxing"
+  }
+]

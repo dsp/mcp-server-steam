@@ -1,0 +1,124 @@
+{
+  "response": {
+    "store_items": [
+      {
+        "item_type": 0,
+        "id": 1091500,
+        "success": 1,
+        "visible": true,
+        "name": "Cyberpunk 2077",
+        "store_url_path": "app/1091500/Cyberpunk_2077",
+        "appid": 1091500,
+        "type": 0,
+        "is_free": false,
+        "content_descriptorids": [
+          1,
+          2,
+          5
+        ],
+        "tagids": [
+          4115,
+          1697,
+          122,
+          3839,
+          3835
+        ],
+        "categories": {
+          "supported_player_categoryids": [
+            2
+          ],
+          "feature_categoryids": [
+            22,
+            23,
+            29,
+            62
+          ],
+          "controller_categoryids": [
+            28
+          ]
+        },
+        "reviews": {
+          "summary_filtered": {
+            "review_count": 919492,
+            "percent_positive": 86,
+            "review_score": 8,
+            "review_score_label": "Very Positive"
+          }
+        },
+        "basic_info": {
+          "short_description": "...",
+          "publishers": [
+            {
+              "name": "CD PROJEKT RED",
+              "creator_clan_account_id": 0
+            }
+          ],
+          "developers": [
+            {
+              "name": "CD PROJEKT RED",
+              "creator_clan_account_id": 0
+            }
+          ],
+          "franchises": [
+            {
+              "name": "Cyberpunk",
+              "creator_clan_account_id": 0
+            }
+          ]
+        },
+        "tags": [
+          {
+            "tagid": 4115,
+            "weight": 1500
+          },
+          {
+            "tagid": 1697,
+            "weight": 1400
+          },
+          {
+            "tagid": 122,
+            "weight": 1300
+          },
+          {
+            "tagid": 3839,
+            "weight": 1200
+          },
+          {
+            "tagid": 3835,
+            "weight": 1100
+          }
+        ],
+        "release": {
+          "steam_release_date": 1607558400
+        },
+        "platforms": {
+          "windows": true,
+          "mac": true,
+          "steamos_linux": false,
+          "vr_support": {},
+          "steam_deck_compat_category": 3,
+          "steam_os_compat_category": 2
+        },
+        "best_purchase_option": {
+          "packageid": 367653,
+          "purchase_option_name": "Cyberpunk 2077",
+          "final_price_in_cents": "1799",
+          "original_price_in_cents": "5999",
+          "formatted_final_price": "$17.99",
+          "formatted_original_price": "$59.99",
+          "discount_pct": 70,
+          "active_discounts": [
+            {
+              "discount_amount": "4200",
+              "discount_description": "...",
+              "discount_end_date": 1796950800
+            }
+          ],
+          "user_can_purchase_as_gift": true,
+          "hide_discount_pct_for_compliance": false,
+          "included_game_count": 1
+        }
+      }
+    ]
+  }
+}

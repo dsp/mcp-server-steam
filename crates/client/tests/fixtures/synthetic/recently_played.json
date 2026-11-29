@@ -1,0 +1,18 @@
+{
+  "response": {
+    "total_count": 1,
+    "games": [
+      {
+        "appid": 620,
+        "name": "Portal 2",
+        "playtime_2weeks": 260,
+        "playtime_forever": 1153,
+        "img_icon_url": "2e478fc6874d06ae5baf0d147f6f21203291aa02",
+        "playtime_windows_forever": 700,
+        "playtime_mac_forever": 0,
+        "playtime_linux_forever": 453,
+        "playtime_deck_forever": 367
+      }
+    ]
+  }
+}

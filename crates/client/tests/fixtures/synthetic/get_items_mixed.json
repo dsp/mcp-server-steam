@@ -1,0 +1,95 @@
+{
+  "response": {
+    "store_items": [
+      {
+        "item_type": 0,
+        "id": 620,
+        "success": 1,
+        "visible": true,
+        "name": "Portal 2",
+        "store_url_path": "app/620/Portal_2",
+        "appid": 620,
+        "type": 0,
+        "tagids": [1664, 4182, 3839],
+        "tags": [
+          { "tagid": 4182, "weight": 800 },
+          { "tagid": 1664, "weight": 1200 },
+          { "tagid": 3839, "weight": 800 },
+          { "tagid": 999999, "weight": 5000 }
+        ],
+        "categories": {
+          "supported_player_categoryids": [2, 1, 9],
+          "feature_categoryids": [22, 23, 30],
+          "controller_categoryids": [28]
+        },
+        "reviews": {
+          "summary_filtered": {
+            "review_count": 466276,
+            "percent_positive": 99,
+            "review_score": 9,
+            "review_score_label": "Overwhelmingly Positive"
+          }
+        },
+        "basic_info": {
+          "short_description": "The \"Perpetual Testing Initiative\" has been expanded.",
+          "publishers": [{ "name": "Valve", "creator_clan_account_id": 4 }],
+          "developers": [{ "name": "Valve", "creator_clan_account_id": 4 }]
+        },
+        "release": { "steam_release_date": 1303171200 },
+        "platforms": {
+          "windows": true,
+          "mac": false,
+          "steamos_linux": true,
+          "steam_deck_compat_category": 3
+        },
+        "best_purchase_option": {
+          "packageid": 7877,
+          "purchase_option_name": "Portal 2",
+          "final_price_in_cents": "999",
+          "formatted_final_price": "$9.99",
+          "user_can_purchase_as_gift": true
+        },
+        "assets": {
+          "asset_url_format": "steam/apps/620/${FILENAME}?t=1745363004",
+          "header": "header.jpg",
+          "library_capsule": "library_600x900.jpg"
+        }
+      },
+      {
+        "item_type": 0,
+        "id": 440,
+        "success": 1,
+        "visible": true,
+        "name": "Team Fortress 2",
+        "appid": 440,
+        "type": 0,
+        "is_free": true,
+        "platforms": { "windows": true, "steamos_linux": true }
+      },
+      {
+        "item_type": 0,
+        "id": 2138330,
+        "success": 1,
+        "visible": true,
+        "name": "Cyberpunk 2077: Phantom Liberty",
+        "appid": 2138330,
+        "type": 4,
+        "related_items": { "parent_appid": 1091500 },
+        "is_early_access": false,
+        "release": { "is_coming_soon": true }
+      },
+      {
+        "item_type": 0,
+        "id": 999999999,
+        "success": 42,
+        "appid": 999999999
+      },
+      {
+        "item_type": 1,
+        "id": 7877,
+        "success": 1,
+        "name": "Portal 2 (package)"
+      }
+    ]
+  }
+}

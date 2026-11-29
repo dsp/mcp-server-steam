@@ -1,0 +1,798 @@
+//! The HTTP transport on a real socket: protocol handling, hardening, auth.
+//!
+//! Each test starts the server on an ephemeral loopback port, exactly as
+//! the binary does after binding, and talks to it with plain `reqwest`
+//! (to see status codes and headers) or with the rmcp HTTP client.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{MODERN, PATIENCE, TestClient, call, modern, request, text};
+use mcp_server_steam::http::auth::{AuthMode, TokenSet};
+use mcp_server_steam::http::{self, HttpConfig};
+use mcp_server_steam::testing::{self, StubAdvisor, StubCall, fixtures};
+use mcp_server_steam::{Secret, Services, SteamMcpServer, render};
+use reqwest::{RequestBuilder, Response, StatusCode, header};
+use rmcp::model::{ProtocolVersion, ReadResourceRequestParams};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientServiceExt, ServiceExt};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+const TOKEN: &str = "test-token-0123456789abcdef0123456789abcdef";
+const OTHER_TOKEN: &str = "other-token-0123456789abcdef0123456789abcdef";
+
+/// A server listening on loopback, and a client that goes straight to it.
+struct Running {
+    address: SocketAddr,
+    stub: Arc<StubAdvisor>,
+    http: reqwest::Client,
+    shutdown: CancellationToken,
+    serving: JoinHandle<anyhow::Result<()>>,
+}
+
+fn token_auth() -> AuthMode {
+    AuthMode::Token {
+        tokens: TokenSet::new(&[Secret::new(TOKEN), Secret::new(OTHER_TOKEN)]).expect("tokens"),
+        user: testing::user(),
+    }
+}
+
+/// Starts a server the way `run` does: identity policy from the auth mode.
+async fn start_with(legacy: bool, configure: impl FnOnce(&mut HttpConfig)) -> Running {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("local address");
+    let mut config = HttpConfig::new(address, AuthMode::None);
+    configure(&mut config);
+    let stub = Arc::new(StubAdvisor::new());
+    let server = SteamMcpServer::new(Services {
+        identity: config.auth.identity(testing::user()),
+        ..testing::services(stub.clone())
+    })
+    .accept_legacy_protocol(legacy);
+    let shutdown = CancellationToken::new();
+    let serving = tokio::spawn(http::serve_on(listener, server, config, shutdown.clone()));
+    Running {
+        address,
+        stub,
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .timeout(PATIENCE)
+            .build()
+            .expect("http client"),
+        shutdown,
+        serving,
+    }
+}
+
+async fn start(configure: impl FnOnce(&mut HttpConfig)) -> Running {
+    start_with(false, configure).await
+}
+
+impl Running {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    /// A well-formed 2026-07-28 request: body, and the headers that mirror it.
+    fn post(&self, method: &str, params: Value) -> RequestBuilder {
+        let name = params
+            .get("name")
+            .or_else(|| params.get("uri"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut builder = self
+            .http
+            .post(self.url("/mcp"))
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", MODERN)
+            .header("Mcp-Method", method)
+            .json(&request(1, method, params));
+        if let Some(name) = name {
+            builder = builder.header("Mcp-Name", name);
+        }
+        builder
+    }
+
+    fn get_profile(&self) -> RequestBuilder {
+        self.post(
+            "tools/call",
+            json!({ "name": "get_profile", "arguments": {} }),
+        )
+    }
+
+    fn rmcp_transport(
+        &self,
+        token: Option<&str>,
+    ) -> StreamableHttpClientTransport<reqwest::Client> {
+        let mut config = StreamableHttpClientTransportConfig::with_uri(self.url("/mcp"));
+        if let Some(token) = token {
+            config = config.auth_header(token);
+        }
+        StreamableHttpClientTransport::with_client(self.http.clone(), config)
+    }
+}
+
+async fn send(builder: RequestBuilder) -> Response {
+    builder.send().await.expect("the server answers")
+}
+
+async fn json_body(response: Response) -> Value {
+    let status = response.status();
+    let body = response.text().await.expect("a body");
+    serde_json::from_str(&body).unwrap_or_else(|_| panic!("JSON expected, got {status}: {body}"))
+}
+
+fn content_type(response: &Response) -> &str {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Protocol
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rmcp_client_runs_the_stateless_lifecycle() {
+    let running = start(|_| {}).await;
+    let client = TestClient::default()
+        .serve_with_lifecycle(running.rmcp_transport(None), modern())
+        .await
+        .expect("discover over HTTP");
+    let info = client.peer_info().expect("peer info");
+    assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
+    assert_eq!(
+        info.server_info.as_ref().map(|server| server.name.as_str()),
+        Some("mcp-server-steam")
+    );
+
+    assert_eq!(client.list_all_tools().await.expect("tools").len(), 15);
+    assert_eq!(client.list_all_prompts().await.expect("prompts").len(), 5);
+    assert_eq!(
+        client.list_all_resources().await.expect("resources").len(),
+        3
+    );
+
+    let profile = client
+        .call_tool(call("get_profile", json!({})))
+        .await
+        .expect("tool call");
+    assert_eq!(text(&profile), render::profile(&fixtures::profile()));
+    // A call that reports progress is answered as an event stream.
+    let taste = client
+        .call_tool(call("get_taste_profile", json!({ "depth": "full" })))
+        .await
+        .expect("tool call with progress");
+    assert_eq!(
+        text(&taste),
+        render::taste_profile(&fixtures::taste_profile())
+    );
+    let memories = client
+        .read_resource(ReadResourceRequestParams::new("steam://memories"))
+        .await
+        .expect("resource read");
+    assert_eq!(memories.contents.len(), 1);
+    let failed = client
+        .call_tool(call("delete_memory", json!({ "id": "m_404" })))
+        .await
+        .expect("an error result");
+    assert_eq!(failed.is_error, Some(true));
+
+    assert!(
+        running
+            .stub
+            .calls()
+            .iter()
+            .all(|(user, _)| *user == testing::user())
+    );
+    client.cancel().await.expect("client stops");
+}
+
+#[tokio::test]
+async fn plain_requests_get_plain_json() {
+    let running = start(|_| {}).await;
+
+    let response = send(running.get_profile()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(content_type(&response).starts_with("application/json"));
+    assert!(
+        response.headers().get("mcp-session-id").is_none(),
+        "no sessions"
+    );
+    let body = json_body(response).await;
+    assert_eq!(body["id"], 1);
+    assert_eq!(body["result"]["resultType"], "complete", "{body}");
+    assert_eq!(
+        body["result"]["structuredContent"]["player"]["persona_name"],
+        "gabe"
+    );
+    assert_eq!(body["result"]["content"][0]["type"], "text");
+
+    let discover = json_body(send(running.post("server/discover", json!({}))).await).await;
+    assert_eq!(discover["result"]["supportedVersions"], json!([MODERN]));
+    assert_eq!(discover["result"]["cacheScope"], "public");
+
+    let tools = json_body(send(running.post("tools/list", json!({}))).await).await;
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(15));
+    assert_eq!(tools["result"]["ttlMs"], 300_000);
+
+    let read = running.post("resources/read", json!({ "uri": "steam://profile" }));
+    let read = json_body(send(read).await).await;
+    assert_eq!(read["result"]["cacheScope"], "private", "{read}");
+
+    // Tool failures are results (200); protocol errors carry JSON-RPC codes.
+    let failed = running.post(
+        "tools/call",
+        json!({ "name": "delete_memory", "arguments": { "id": "m_404" } }),
+    );
+    let failed = send(failed).await;
+    assert_eq!(failed.status(), StatusCode::OK);
+    assert_eq!(json_body(failed).await["result"]["isError"], true);
+    let missing = running.post("resources/read", json!({ "uri": "steam://game/620" }));
+    let missing = json_body(send(missing).await).await;
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+    let unknown = send(running.post("tools/destroy", json!({}))).await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(unknown).await["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn progress_turns_the_response_into_an_event_stream() {
+    let running = start(|_| {}).await;
+    let params = json!({
+        "name": "get_taste_profile",
+        "arguments": { "depth": "full" },
+        "_meta": { "progressToken": "p-1" }
+    });
+    let response = send(running.post("tools/call", params)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(content_type(&response).starts_with("text/event-stream"));
+    let body = response.text().await.expect("the stream ends");
+    let events: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter(|data| !data.trim().is_empty())
+        .map(|data| serde_json::from_str(data.trim()).expect("JSON event"))
+        .collect();
+    let (result, progress) = events.split_last().expect("at least the result");
+    assert!(!progress.is_empty(), "progress precedes the result: {body}");
+    for update in progress {
+        assert_eq!(update["method"], "notifications/progress", "{update}");
+        assert_eq!(update["params"]["progressToken"], "p-1");
+    }
+    assert_eq!(
+        progress.last().map(|last| &last["params"]["progress"]),
+        Some(&json!(3.0))
+    );
+    assert_eq!(result["id"], 1);
+    assert_eq!(
+        result["result"]["structuredContent"],
+        serde_json::to_value(fixtures::taste_profile()).expect("json")
+    );
+}
+
+#[tokio::test]
+async fn protocol_version_is_required_and_must_agree() {
+    let running = start(|_| {}).await;
+    let body = || request(1, "tools/list", json!({}));
+    let bare = || {
+        running
+            .http
+            .post(running.url("/mcp"))
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("Mcp-Method", "tools/list")
+    };
+    let rejected = |response: Response, code: i64, why: &'static str| async move {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{why}");
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["code"], code, "{why}: {body}");
+    };
+
+    // No version header at all.
+    let response = send(bare().json(&body())).await;
+    rejected(response, -32020, "missing MCP-Protocol-Version").await;
+
+    // A revision the server does not speak, consistently in header and body.
+    let old = request(
+        1,
+        "tools/list",
+        json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "2025-06-18" } }),
+    );
+    let response = send(
+        bare()
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&old),
+    )
+    .await;
+    rejected(response, -32022, "unsupported revision").await;
+
+    // Header and `_meta` disagree.
+    let response = send(
+        bare()
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .json(&body()),
+    )
+    .await;
+    rejected(response, -32020, "header and _meta differ").await;
+
+    // The body carries no `_meta`.
+    let no_meta = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+    let response = send(bare().header("MCP-Protocol-Version", MODERN).json(&no_meta)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "missing _meta");
+    assert!(json_body(response).await["error"]["code"].is_i64());
+
+    // The routing headers must mirror the body.
+    let wrong_method = running
+        .post("tools/list", json!({}))
+        .header("Mcp-Method", "tools/call");
+    rejected(send(wrong_method).await, -32020, "Mcp-Method differs").await;
+    let wrong_name = running
+        .get_profile()
+        .header("Mcp-Name", "delete_all_memories");
+    rejected(send(wrong_name).await, -32020, "Mcp-Name differs").await;
+    let no_method = running
+        .http
+        .post(running.url("/mcp"))
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", MODERN)
+        .json(&body());
+    rejected(send(no_method).await, -32020, "missing Mcp-Method").await;
+
+    // Not JSON at all.
+    let garbage = bare()
+        .header("MCP-Protocol-Version", MODERN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body("{not json");
+    assert!(send(garbage).await.status().is_client_error());
+
+    assert!(running.stub.calls().is_empty(), "nothing reached a tool");
+}
+
+#[tokio::test]
+async fn legacy_revisions_need_the_switch() {
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "legacy-client", "version": "1.0" }
+        }
+    });
+    let post_initialize = |running: &Running| {
+        running
+            .http
+            .post(running.url("/mcp"))
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .json(&initialize)
+    };
+
+    let strict = start(|_| {}).await;
+    let refused = json_body(send(post_initialize(&strict)).await).await;
+    assert_eq!(refused["error"]["code"], -32022, "{refused}");
+    let legacy_client = TestClient::default()
+        .serve(strict.rmcp_transport(None))
+        .await;
+    assert!(
+        legacy_client.is_err(),
+        "legacy clients are refused by default"
+    );
+
+    let lenient = start_with(true, |_| {}).await;
+    let response = send(post_initialize(&lenient)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers().get("mcp-session-id").is_none(),
+        "legacy peers are served without sessions too"
+    );
+    let accepted = json_body(response).await;
+    assert_eq!(
+        accepted["result"]["protocolVersion"], "2025-06-18",
+        "{accepted}"
+    );
+
+    let client = TestClient::default()
+        .serve(lenient.rmcp_transport(None))
+        .await
+        .expect("the legacy handshake is accepted");
+    assert_eq!(client.list_all_tools().await.expect("tools").len(), 15);
+    let profile = client
+        .call_tool(call("get_profile", json!({})))
+        .await
+        .expect("tool call");
+    assert_eq!(text(&profile), render::profile(&fixtures::profile()));
+    client.cancel().await.expect("client stops");
+
+    // The current revision is unaffected by the switch.
+    let modern_client = TestClient::default()
+        .serve_with_lifecycle(lenient.rmcp_transport(None), modern())
+        .await
+        .expect("discover");
+    assert_eq!(
+        modern_client.list_all_tools().await.expect("tools").len(),
+        15
+    );
+    modern_client.cancel().await.expect("client stops");
+}
+
+// ---------------------------------------------------------------------------
+// Hardening
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn only_post_reaches_the_mcp_endpoint() {
+    let running = start(|_| {}).await;
+    let get = send(running.http.get(running.url("/mcp"))).await;
+    assert_eq!(get.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let delete = send(running.http.delete(running.url("/mcp"))).await;
+    assert_eq!(delete.status(), StatusCode::METHOD_NOT_ALLOWED);
+    for elsewhere in ["/", "/mcp/extra", "/sse", "/messages"] {
+        let response = send(running.http.post(running.url(elsewhere)).body("{}")).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{elsewhere}");
+    }
+}
+
+#[tokio::test]
+async fn health_check_answers_without_touching_anything() {
+    let running = start(|config| config.auth = token_auth()).await;
+    let response = send(running.http.get(running.url("/healthz"))).await;
+    assert_eq!(response.status(), StatusCode::OK, "no token needed");
+    assert!(content_type(&response).starts_with("application/json"));
+    let body = json_body(response).await;
+    assert_eq!(
+        body,
+        json!({
+            "status": "ok",
+            "name": "mcp-server-steam",
+            "version": env!("CARGO_PKG_VERSION")
+        })
+    );
+    let post = send(running.http.post(running.url("/healthz"))).await;
+    assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(running.stub.calls().is_empty());
+}
+
+#[tokio::test]
+async fn unknown_hosts_are_rejected() {
+    let running = start(|config| {
+        config.public_url = Some("https://steam.example.com".parse().expect("url"));
+    })
+    .await;
+    let with_host = |host: &str| running.get_profile().header(header::HOST, host);
+
+    for allowed in [
+        format!("127.0.0.1:{}", running.address.port()),
+        format!("localhost:{}", running.address.port()),
+        "steam.example.com".to_owned(),
+        "STEAM.example.com:443".to_owned(),
+    ] {
+        let response = send(with_host(&allowed)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{allowed}");
+    }
+    let answered = running.stub.calls().len();
+    for rebinding in [
+        "evil.example",
+        "steam.example.com.evil.example",
+        "192.168.1.20:8080",
+    ] {
+        let response = send(with_host(rebinding)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{rebinding}");
+    }
+    assert_eq!(
+        running.stub.calls().len(),
+        answered,
+        "rejected before any tool"
+    );
+}
+
+#[tokio::test]
+async fn foreign_origins_are_rejected() {
+    let running = start(|config| {
+        config.public_url = Some("https://steam.example.com".parse().expect("url"));
+        config.allowed_origins = vec!["https://claude.ai".parse().expect("origin")];
+    })
+    .await;
+    let with_origin = |origin: &str| running.get_profile().header(header::ORIGIN, origin);
+
+    // Non-browser clients send no Origin.
+    assert_eq!(send(running.get_profile()).await.status(), StatusCode::OK);
+    for allowed in [
+        "https://claude.ai",
+        "https://claude.ai:443",
+        "https://steam.example.com",
+    ] {
+        assert_eq!(
+            send(with_origin(allowed)).await.status(),
+            StatusCode::OK,
+            "{allowed}"
+        );
+    }
+    let answered = running.stub.calls().len();
+    let own_address = format!("http://{}", running.address);
+    for foreign in [
+        "https://evil.example",
+        "http://claude.ai",
+        "https://claude.ai.evil.example",
+        "null",
+        own_address.as_str(),
+    ] {
+        let response = send(with_origin(foreign)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{foreign}");
+        assert!(
+            response
+                .text()
+                .await
+                .expect("body")
+                .contains("--allowed-origin"),
+            "the response says how to allow it"
+        );
+    }
+    // The check guards every route, not only the MCP endpoint.
+    let health = running
+        .http
+        .get(running.url("/healthz"))
+        .header(header::ORIGIN, "https://evil.example");
+    assert_eq!(send(health).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(running.stub.calls().len(), answered);
+}
+
+#[tokio::test]
+async fn oversized_bodies_are_rejected() {
+    assert_eq!(http::DEFAULT_MAX_BODY_BYTES, 1024 * 1024);
+    let running = start(|_| {}).await;
+    let fits = "x".repeat(400);
+    let params = |text: &str| json!({ "name": "save_memory", "arguments": { "text": text } });
+    assert_eq!(
+        send(running.post("tools/call", params(&fits)))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let too_big = "x".repeat(http::DEFAULT_MAX_BODY_BYTES + 1);
+    let response = send(running.post("tools/call", params(&too_big))).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(running.stub.calls().len(), 1);
+
+    // The limit is the configured one.
+    let strict = start(|config| config.max_body_bytes = 512).await;
+    let response = send(strict.post("tools/call", params(&fits))).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn slow_requests_time_out_and_are_cancelled() {
+    let running = start(|config| config.request_timeout = Duration::from_millis(150)).await;
+    running.stub.stall_for(Duration::from_millis(600));
+    let started = tokio::time::Instant::now();
+    let response = send(running.get_profile()).await;
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "answered at the deadline"
+    );
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(running.stub.calls().len(), 1);
+    assert_eq!(
+        running.stub.answered(),
+        0,
+        "the tool call was cancelled, not left running"
+    );
+
+    // The server is fine afterwards.
+    running.stub.stall_for(Duration::ZERO);
+    assert_eq!(send(running.get_profile()).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn shutdown_is_graceful() {
+    let running = start(|_| {}).await;
+    assert_eq!(send(running.get_profile()).await.status(), StatusCode::OK);
+
+    // A request in flight when the signal arrives still gets its answer.
+    running.stub.stall_for(Duration::from_millis(300));
+    let in_flight = tokio::spawn(running.get_profile().send());
+    while running.stub.calls().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    running.shutdown.cancel();
+    let response = in_flight.await.expect("no panic").expect("answered");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    tokio::time::timeout(PATIENCE, running.serving)
+        .await
+        .expect("the server stops promptly")
+        .expect("no panic")
+        .expect("a requested shutdown is not an error");
+    let refused = running
+        .http
+        .get(format!("http://{}/healthz", running.address))
+        .send()
+        .await;
+    assert!(refused.is_err(), "the listener is closed");
+}
+
+// ---------------------------------------------------------------------------
+// Authentication
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn token_mode_requires_a_valid_bearer_token() {
+    let running = start(|config| config.auth = token_auth()).await;
+    let challenge = |response: &Response| {
+        response
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+
+    let missing = send(running.get_profile()).await;
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        challenge(&missing).as_deref(),
+        Some("Bearer realm=\"mcp-server-steam\"")
+    );
+
+    let wrong = send(
+        running
+            .get_profile()
+            .bearer_auth("wrong-token-0123456789abcdef0123456789abcdef"),
+    )
+    .await;
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        challenge(&wrong).as_deref(),
+        Some("Bearer realm=\"mcp-server-steam\", error=\"invalid_token\"")
+    );
+    let body = wrong.text().await.expect("body");
+    assert!(
+        !body.contains("wrong-token"),
+        "tokens are never echoed: {body}"
+    );
+
+    for not_bearer in [
+        format!("Basic {TOKEN}"),
+        TOKEN.to_owned(),
+        "Bearer".to_owned(),
+    ] {
+        let response = send(
+            running
+                .get_profile()
+                .header(header::AUTHORIZATION, &not_bearer),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{not_bearer}");
+    }
+    // Discovery is behind the token as well.
+    let discover = send(running.post("server/discover", json!({}))).await;
+    assert_eq!(discover.status(), StatusCode::UNAUTHORIZED);
+    assert!(running.stub.calls().is_empty(), "nothing reached a tool");
+
+    // Either configured token works, and acts as the configured user.
+    for token in [TOKEN, OTHER_TOKEN] {
+        let response = send(running.get_profile().bearer_auth(token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(
+            body["result"]["structuredContent"]["player"]["steam_id"],
+            testing::user().to_string()
+        );
+    }
+    assert_eq!(
+        running.stub.calls(),
+        [
+            (testing::user(), StubCall::Profile),
+            (testing::user(), StubCall::Profile)
+        ]
+    );
+
+    // The rmcp client sends its token the same way.
+    let client = TestClient::default()
+        .serve_with_lifecycle(running.rmcp_transport(Some(TOKEN)), modern())
+        .await
+        .expect("discover with a token");
+    let profile = client
+        .call_tool(call("get_profile", json!({})))
+        .await
+        .expect("tool call");
+    assert_eq!(text(&profile), render::profile(&fixtures::profile()));
+    client.cancel().await.expect("client stops");
+    let unauthenticated = TestClient::default()
+        .serve_with_lifecycle(running.rmcp_transport(None), modern())
+        .await;
+    assert!(unauthenticated.is_err(), "no token, no discovery");
+}
+
+#[tokio::test]
+async fn a_request_that_slips_past_authentication_has_no_user() {
+    // A server that expects authenticated requests, behind a router that
+    // authenticates nothing: the misconfiguration must fail closed.
+    let stub = Arc::new(StubAdvisor::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("local address");
+    let router = http::router(
+        common::server_requiring_auth(&stub),
+        HttpConfig::new(address, AuthMode::None),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let running = Running {
+        address,
+        stub: stub.clone(),
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client"),
+        shutdown: CancellationToken::new(),
+        serving: tokio::spawn(async { Ok(()) }),
+    };
+    let body = json_body(send(running.get_profile()).await).await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let message = body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("No Steam user is bound"), "{message}");
+    assert!(stub.calls().is_empty());
+}
+
+#[tokio::test]
+async fn serving_without_auth_is_refused_off_loopback() {
+    let stub = Arc::new(StubAdvisor::new());
+    let exposed: SocketAddr = "0.0.0.0:0".parse().expect("address");
+    let refuse = |config: HttpConfig| {
+        let server = common::server(&stub);
+        async move { http::serve(server, config, CancellationToken::new()).await }
+    };
+
+    let error = refuse(HttpConfig::new(exposed, AuthMode::None))
+        .await
+        .expect_err("refused before binding");
+    let message = error.to_string();
+    assert!(message.contains("without authentication"), "{message}");
+    assert!(message.contains("--i-understand-no-auth"), "{message}");
+    assert!(message.contains("--auth token"), "{message}");
+
+    // The check looks at the socket, so it cannot be bypassed by handing
+    // over a listener that is already bound.
+    let listener = TcpListener::bind("0.0.0.0:0").await.expect("bind");
+    let lying_config = HttpConfig::new("127.0.0.1:8080".parse().expect("address"), AuthMode::None);
+    let error = http::serve_on(
+        listener,
+        common::server(&stub),
+        lying_config,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("refused");
+    assert!(error.to_string().contains("--i-understand-no-auth"));
+
+    // With a token, or with the explicit acknowledgement, it starts.
+    for config in [
+        HttpConfig::new(exposed, token_auth()),
+        HttpConfig {
+            allow_unauthenticated_remote: true,
+            ..HttpConfig::new(exposed, AuthMode::None)
+        },
+    ] {
+        let shutdown = CancellationToken::new();
+        let serving = tokio::spawn(http::serve(common::server(&stub), config, shutdown.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!serving.is_finished(), "the server is running");
+        shutdown.cancel();
+        tokio::time::timeout(PATIENCE, serving)
+            .await
+            .expect("stops")
+            .expect("no panic")
+            .expect("clean shutdown");
+    }
+}

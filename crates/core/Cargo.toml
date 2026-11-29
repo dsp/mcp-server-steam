@@ -9,6 +9,8 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+# Only the combinators for running port calls concurrently; no executor.
+futures-util = "0.3"
 jiff.workspace = true
 schemars.workspace = true
 serde.workspace = true

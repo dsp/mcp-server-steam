@@ -264,6 +264,46 @@ pub struct FeaturedLists {
     pub most_played: Vec<AppId>,
 }
 
+impl FeaturedLists {
+    /// The lists of games that can be bought or played now, with the list
+    /// that says most about a game first: a special is a deal, a top
+    /// seller is popular, and so on. `coming_soon` is deliberately absent.
+    fn released_lists(&self) -> [(StoreList, &[AppId]); 4] {
+        [
+            (StoreList::Specials, &self.specials),
+            (StoreList::TopSellers, &self.top_sellers),
+            (StoreList::NewReleases, &self.new_releases),
+            (StoreList::MostPlayed, &self.most_played),
+        ]
+    }
+
+    /// The list a released app was seen on; the first of specials, top
+    /// sellers, new releases and most played that contains it.
+    pub fn list_of(&self, app: AppId) -> Option<StoreList> {
+        self.released_lists()
+            .into_iter()
+            .find(|(_, ids)| ids.contains(&app))
+            .map(|(list, _)| list)
+    }
+
+    /// Ids on the lists of released games, without duplicates, taking one
+    /// from each list in turn so that truncating the result keeps a mix
+    /// of all lists.
+    pub fn released_ids(&self) -> Vec<AppId> {
+        let lists = self.released_lists();
+        let longest = lists.iter().map(|(_, ids)| ids.len()).max().unwrap_or(0);
+        let mut out: Vec<AppId> = Vec::new();
+        for index in 0..longest {
+            for (_, ids) in &lists {
+                if let Some(id) = ids.get(index).filter(|id| !out.contains(id)) {
+                    out.push(*id);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// A historic price point.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PricePoint {
@@ -285,4 +325,34 @@ pub struct PriceHistory {
     pub all_time_low: Option<PricePoint>,
     /// Best current price on any tracked authorized shop, when cheaper than Steam.
     pub best_current_elsewhere: Option<PricePoint>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(raw: &[u32]) -> Vec<AppId> {
+        raw.iter().copied().map(AppId).collect()
+    }
+
+    #[test]
+    fn featured_ids_interleave_lists_without_duplicates() {
+        let featured = FeaturedLists {
+            specials: ids(&[1, 2, 3]),
+            top_sellers: ids(&[2, 4]),
+            new_releases: ids(&[5]),
+            coming_soon: ids(&[9]),
+            most_played: ids(&[1, 6]),
+        };
+        assert_eq!(featured.released_ids(), ids(&[1, 2, 5, 4, 6, 3]));
+        assert_eq!(featured.list_of(AppId(2)), Some(StoreList::Specials));
+        assert_eq!(featured.list_of(AppId(4)), Some(StoreList::TopSellers));
+        assert_eq!(featured.list_of(AppId(6)), Some(StoreList::MostPlayed));
+        assert_eq!(
+            featured.list_of(AppId(9)),
+            None,
+            "coming soon is not released"
+        );
+        assert!(FeaturedLists::default().released_ids().is_empty());
+    }
 }

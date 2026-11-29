@@ -1,0 +1,770 @@
+//! Current deals and the wishlist view.
+//!
+//! # Deal score
+//!
+//! A deal is a discounted game the user does not own. Its score is a
+//! weighted mean, times 100:
+//!
+//! | Component      | Weight | Applies when                  |
+//! |----------------|--------|-------------------------------|
+//! | discount depth | 0.40   | always (full at 75% off)      |
+//! | taste fit      | 0.35   | the taste model is usable     |
+//! | review quality | 0.25   | always                        |
+//! | popularity     | 0.15   | the taste model is not usable |
+//!
+//! plus 10 points when price history shows the current price matches or
+//! beats the lowest recorded price. A deep discount on a game that does
+//! not fit, or that players dislike, is therefore not a good deal *for
+//! this user*.
+//!
+//! Memories apply as everywhere: hard blocks and unmet constraints remove
+//! a deal.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::constraints::Constraints;
+use crate::ids::AppId;
+use crate::memory::Memory;
+use crate::model::{
+    AppKind, FeaturedLists, OwnedGame, Price, PriceHistory, StoreApp, UnixSeconds, WishlistItem,
+};
+use crate::output::{Deal, DealRequest, DealSet, GameCard, Ownership, WishlistEntry, WishlistView};
+use crate::quality::{popularity, quality};
+use crate::recommend::{deal_depth, discount_sentence, notes, review_share};
+use crate::taste::{FitScore, TasteModel};
+use crate::text::{self, count, percent};
+
+/// Most deals or wishlist entries one call returns.
+pub const MAX_DEALS: usize = 50;
+pub const MAX_WISHLIST_ENTRIES: usize = 200;
+
+/// The discount is what makes a deal a deal, so it leads, but fit and
+/// quality together outweigh it: 90% off a game the user would not enjoy
+/// is not worth their attention.
+const W_DEPTH: f64 = 0.40;
+const W_FIT: f64 = 0.35;
+const W_QUALITY: f64 = 0.25;
+
+/// Stand-in for the fit when the taste model is unusable: widely played
+/// games are the safer suggestion for someone we know nothing about.
+const W_POPULARITY: f64 = 0.15;
+
+/// Points added at the lowest recorded price: the one fact that says the
+/// discount is as good as it has ever been.
+const HISTORIC_LOW_BONUS: f64 = 10.0;
+
+/// Taste fit from which the fit is quoted as a reason for a deal.
+const NOTABLE_FIT: u8 = 60;
+
+/// Review share from which reviews are quoted as a reason, with at least
+/// this many reviews behind it.
+const NOTABLE_REVIEWS: f64 = 0.80;
+const MIN_REVIEWS: u32 = 50;
+
+/// Everything the deal ranking needs, fetched beforehand.
+#[derive(Debug, Clone)]
+pub struct DealInput<'a> {
+    pub owned: &'a [OwnedGame],
+    pub wishlist: &'a [WishlistItem],
+    pub featured: &'a FeaturedLists,
+    /// Store data of wishlist and featured games.
+    pub apps: &'a [StoreApp],
+    pub taste: &'a TasteModel,
+    pub memories: &'a [Memory],
+    /// Price history of whichever deals it was fetched for; may be empty.
+    pub price_history: &'a BTreeMap<AppId, PriceHistory>,
+    pub request: &'a DealRequest,
+    pub now: UnixSeconds,
+}
+
+/// A discounted game that passed every filter.
+struct Offer<'a> {
+    app: &'a StoreApp,
+    price: &'a Price,
+    fit: FitScore,
+    on_wishlist: bool,
+    at_historic_low: bool,
+    score: f64,
+}
+
+/// True when the current price matches or beats the lowest recorded
+/// price in the same currency.
+pub fn at_historic_low(price: &Price, history: &PriceHistory) -> bool {
+    [history.steam_low.as_ref(), history.all_time_low.as_ref()]
+        .into_iter()
+        .flatten()
+        .find(|low| low.currency.eq_ignore_ascii_case(&price.currency))
+        .is_some_and(|low| price.final_cents <= low.cents)
+}
+
+/// Ranks current discounts for the user.
+pub fn deals(input: &DealInput<'_>) -> DealSet {
+    let (offers, mut caveats) = offers(input);
+    let limit = input.request.limit.clamp(1, MAX_DEALS);
+    if !input.taste.is_usable() {
+        caveats.push(
+            "Play history is unavailable or too small to infer taste; deals are ranked by discount, review quality and popularity."
+                .to_owned(),
+        );
+    }
+    DealSet {
+        items: offers
+            .iter()
+            .take(limit)
+            .map(|offer| explain(offer, input))
+            .collect(),
+        notes: notes(input.memories, input.now),
+        caveats,
+    }
+}
+
+/// The apps whose price history is worth fetching: the `count` best
+/// deals as ranked without history. Looking up every discounted game
+/// would cost one tracker request each.
+pub fn history_candidates(input: &DealInput<'_>, count: usize) -> Vec<AppId> {
+    let (offers, _) = offers(input);
+    offers
+        .iter()
+        .take(count)
+        .map(|offer| offer.app.app_id)
+        .collect()
+}
+
+/// Every deal that passes the filters, best first, with the caveats the
+/// filtering produced.
+fn offers<'a>(input: &'a DealInput<'a>) -> (Vec<Offer<'a>>, Vec<String>) {
+    let request = input.request;
+    let owned: BTreeSet<AppId> = input.owned.iter().map(|g| g.app_id).collect();
+    let wished: BTreeSet<AppId> = input.wishlist.iter().map(|w| w.app_id).collect();
+    let constraints = Constraints::compile(input.memories, input.now);
+    let unique: BTreeMap<AppId, &StoreApp> = input.apps.iter().map(|a| (a.app_id, a)).collect();
+
+    let mut caveats: Vec<String> = Vec::new();
+    let mut ruled_out = 0_usize;
+    let mut offers = Vec::new();
+    for app in unique.into_values() {
+        let on_wishlist = wished.contains(&app.app_id);
+        let featured = input.featured.list_of(app.app_id).is_some();
+        let in_scope =
+            (request.include_wishlist && on_wishlist) || (request.include_store && featured);
+        let Some(price) = discount_of(app).filter(|_| in_scope && !owned.contains(&app.app_id))
+        else {
+            continue;
+        };
+        if !within_request(price, request) {
+            continue;
+        }
+        let fit = input.taste.score(app);
+        let evaluation = constraints.evaluate(app, false);
+        for caveat in evaluation.caveats {
+            if !caveats.contains(&caveat) {
+                caveats.push(caveat);
+            }
+        }
+        if fit.blocked.is_some() || !evaluation.violations.is_empty() {
+            ruled_out += 1;
+            continue;
+        }
+        let at_historic_low = input
+            .price_history
+            .get(&app.app_id)
+            .is_some_and(|history| at_historic_low(price, history));
+        let score = deal_score(app, price, &fit, at_historic_low, input.taste.is_usable());
+        offers.push(Offer {
+            app,
+            price,
+            fit,
+            on_wishlist,
+            at_historic_low,
+            score,
+        });
+    }
+    offers.sort_by(offer_order);
+    if ruled_out > 0 {
+        let games = if ruled_out == 1 {
+            "game was"
+        } else {
+            "games were"
+        };
+        caveats.push(format!(
+            "{ruled_out} discounted {games} left out because of your saved preferences and rules."
+        ));
+    }
+    (offers, caveats)
+}
+
+/// The price of a released, discounted game.
+fn discount_of(app: &StoreApp) -> Option<&Price> {
+    let sellable = app.kind == AppKind::Game && !app.release.coming_soon && !app.is_free;
+    app.price
+        .as_ref()
+        .filter(|price| sellable && price.is_discounted())
+}
+
+fn within_request(price: &Price, request: &DealRequest) -> bool {
+    let deep_enough = request
+        .min_discount_percent
+        .is_none_or(|minimum| price.discount_percent >= minimum);
+    let cheap_enough = request
+        .max_price_cents
+        .is_none_or(|ceiling| price.final_cents <= ceiling);
+    deep_enough && cheap_enough
+}
+
+fn deal_score(app: &StoreApp, price: &Price, fit: &FitScore, at_low: bool, usable: bool) -> f64 {
+    let reviews = app.reviews.as_ref();
+    let taste_part = if usable {
+        (W_FIT, f64::from(fit.score) / 100.0)
+    } else {
+        (W_POPULARITY, popularity(reviews))
+    };
+    let parts = [
+        (W_DEPTH, deal_depth(price)),
+        (W_QUALITY, quality(reviews)),
+        taste_part,
+    ];
+    let weight: f64 = parts.iter().map(|(w, _)| w).sum();
+    let value: f64 = parts.iter().map(|(w, v)| w * v).sum();
+    let bonus = if at_low { HISTORIC_LOW_BONUS } else { 0.0 };
+    (100.0 * value / weight + bonus).clamp(0.0, 100.0)
+}
+
+fn offer_order(a: &Offer, b: &Offer) -> Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase()))
+        .then_with(|| a.app.app_id.cmp(&b.app.app_id))
+}
+
+fn explain(offer: &Offer, input: &DealInput<'_>) -> Deal {
+    let usable = input.taste.is_usable();
+    let mut game = GameCard::from_store(offer.app);
+    game.on_wishlist = offer.on_wishlist;
+    let mut reasons = vec![offer_sentence(offer.price)];
+    if offer.at_historic_low {
+        reasons.push("Matches or beats the lowest recorded price.".to_owned());
+    }
+    if offer.on_wishlist {
+        reasons.push("On your wishlist.".to_owned());
+    }
+    if usable && offer.fit.known && offer.fit.score >= NOTABLE_FIT {
+        let named: Vec<&String> = offer.fit.liked_traits.iter().take(3).collect();
+        let shares = if named.is_empty() {
+            String::new()
+        } else {
+            format!(": shares {} with games you play", text::list(&named))
+        };
+        reasons.push(format!("Taste fit {}/100{shares}.", offer.fit.score));
+    }
+    if let Some((ratio, reviews)) = review_share(offer.app.reviews.as_ref())
+        && ratio >= NOTABLE_REVIEWS
+        && reviews.total() >= MIN_REVIEWS
+    {
+        reasons.push(format!(
+            "{}% of {} user reviews are positive.",
+            percent(ratio),
+            count(reviews.total())
+        ));
+    }
+    Deal {
+        game,
+        deal_score: text::score(offer.score),
+        taste_score: (usable && offer.fit.known).then_some(offer.fit.score),
+        at_historic_low: offer.at_historic_low,
+        seen_on: input.featured.list_of(offer.app.app_id),
+        reasons,
+    }
+}
+
+/// The discount, with its end date when Steam gives one.
+fn offer_sentence(price: &Price) -> String {
+    let ends = price
+        .discount_ends_at
+        .and_then(text::date)
+        .map(|date| format!(" The discount ends on {date}."))
+        .unwrap_or_default();
+    format!("{}{ends}", discount_sentence(price))
+}
+
+/// The user's wishlist with current prices: discounted entries first,
+/// best deal first, then the rest in the user's own order.
+///
+/// Entries without store data (delisted, region-locked) cannot be shown
+/// and are counted in a caveat. `total` counts every wishlist entry.
+pub fn wishlist_view(
+    wishlist: &[WishlistItem],
+    owned: &[OwnedGame],
+    apps: &[StoreApp],
+    taste: &TasteModel,
+    limit: usize,
+) -> WishlistView {
+    let metadata: BTreeMap<AppId, &StoreApp> = apps.iter().map(|a| (a.app_id, a)).collect();
+    let owned: BTreeMap<AppId, &OwnedGame> = owned.iter().map(|g| (g.app_id, g)).collect();
+    let usable = taste.is_usable();
+    let mut rows: Vec<(Option<f64>, &WishlistItem, &StoreApp, FitScore)> = wishlist
+        .iter()
+        .filter_map(|item| Some((item, *metadata.get(&item.app_id)?)))
+        .map(|(item, app)| {
+            let fit = taste.score(app);
+            let deal = discount_of(app).map(|price| deal_score(app, price, &fit, false, usable));
+            (deal, item, app, fit)
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.0.is_some()
+            .cmp(&a.0.is_some())
+            .then_with(|| b.0.unwrap_or(0.0).total_cmp(&a.0.unwrap_or(0.0)))
+            .then_with(|| wish_order(a.1, b.1))
+    });
+
+    let mut caveats = Vec::new();
+    let missing = wishlist.len() - rows.len();
+    if missing > 0 {
+        let entries = if missing == 1 {
+            "entry has"
+        } else {
+            "entries have"
+        };
+        caveats.push(format!(
+            "{missing} wishlist {entries} no store data in your region (delisted or unavailable) and cannot be shown."
+        ));
+    }
+    WishlistView {
+        total: wishlist.len() as u32,
+        on_sale: rows.iter().filter(|row| row.0.is_some()).count() as u32,
+        items: rows
+            .into_iter()
+            .take(limit.clamp(1, MAX_WISHLIST_ENTRIES))
+            .map(|(_, item, app, fit)| {
+                let mut game = GameCard::from_store(app);
+                game.on_wishlist = true;
+                game.owned = owned.get(&app.app_id).map(|g| Ownership::from(*g));
+                WishlistEntry {
+                    game,
+                    priority: item.priority,
+                    added_at: item.added_at,
+                    taste_score: (usable && fit.known).then_some(fit.score),
+                }
+            })
+            .collect(),
+        caveats,
+    }
+}
+
+/// The user's own order: ranked entries by rank, then unranked ones,
+/// most recently added first.
+fn wish_order(a: &WishlistItem, b: &WishlistItem) -> Ordering {
+    let rank = |item: &WishlistItem| (item.priority == 0, item.priority);
+    rank(a)
+        .cmp(&rank(b))
+        .then_with(|| b.added_at.cmp(&a.added_at))
+        .then_with(|| a.app_id.cmp(&b.app_id))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::memory::{MemoryId, MemorySource, Rule, Sentiment};
+    use crate::model::{PricePoint, ReviewSummary, StoreList};
+    use crate::testing::{owned, price, store_app};
+    use crate::text::DAY;
+
+    const NOW: UnixSeconds = 1_800_000_000;
+    const SOULS: &[&str] = &["Souls-like", "Dark Fantasy", "Action RPG", "Difficult"];
+    const FARM: &[&str] = &["Farming Sim", "Life Sim", "Relaxing", "Pixel Graphics"];
+
+    #[derive(Default)]
+    struct World {
+        owned: Vec<OwnedGame>,
+        wishlist: Vec<WishlistItem>,
+        featured: FeaturedLists,
+        apps: Vec<StoreApp>,
+        memories: Vec<Memory>,
+        history: BTreeMap<AppId, PriceHistory>,
+    }
+
+    impl World {
+        fn souls_fan() -> World {
+            let mut world = World::default();
+            for id in 1..=4 {
+                let name = format!("Souls {id}");
+                world.owned.push(OwnedGame {
+                    last_played: Some(NOW - 30 * DAY),
+                    ..owned(id, &name, 75 * 60)
+                });
+                world.apps.push(store_app(id, &name, SOULS));
+            }
+            world
+        }
+
+        fn wish(mut self, app: StoreApp) -> Self {
+            self.wishlist.push(WishlistItem {
+                app_id: app.app_id,
+                priority: self.wishlist.len() as u32 + 1,
+                added_at: None,
+            });
+            self.apps.push(app);
+            self
+        }
+
+        fn special(mut self, app: StoreApp) -> Self {
+            self.featured.specials.push(app.app_id);
+            self.apps.push(app);
+            self
+        }
+
+        fn low(mut self, app: u32, cents: u64) -> Self {
+            let history = PriceHistory {
+                steam_low: Some(PricePoint {
+                    currency: "USD".into(),
+                    cents,
+                    discount_percent: 50,
+                    at: None,
+                    shop: "Steam".into(),
+                }),
+                ..PriceHistory::default()
+            };
+            self.history.insert(AppId(app), history);
+            self
+        }
+
+        fn remember(mut self, id: &str, rule: Rule) -> Self {
+            self.memories.push(Memory {
+                id: MemoryId(id.to_owned()),
+                text: "user statement".to_owned(),
+                rule: Some(rule),
+                source: MemorySource::Conversation,
+                created_at: 0,
+                updated_at: 0,
+                expires_at: None,
+            });
+            self
+        }
+
+        fn run(&self, request: &DealRequest) -> DealSet {
+            let taste = TasteModel::build(&self.owned, &self.apps, &self.memories, NOW);
+            deals(&self.input(&taste, request))
+        }
+
+        fn input<'a>(&'a self, taste: &'a TasteModel, request: &'a DealRequest) -> DealInput<'a> {
+            DealInput {
+                owned: &self.owned,
+                wishlist: &self.wishlist,
+                featured: &self.featured,
+                apps: &self.apps,
+                taste,
+                memories: &self.memories,
+                price_history: &self.history,
+                request,
+                now: NOW,
+            }
+        }
+
+        fn view(&self, limit: usize) -> WishlistView {
+            let taste = TasteModel::build(&self.owned, &self.apps, &self.memories, NOW);
+            wishlist_view(&self.wishlist, &self.owned, &self.apps, &taste, limit)
+        }
+    }
+
+    fn on_sale(id: u32, name: &str, tags: &[&str], discount: u8) -> StoreApp {
+        let mut app = store_app(id, name, tags);
+        app.price = Some(price("USD", 3999, discount));
+        app
+    }
+
+    fn names(set: &DealSet) -> Vec<&str> {
+        set.items.iter().map(|d| d.game.name.as_str()).collect()
+    }
+
+    #[test]
+    fn only_discounted_unowned_released_games_are_deals() {
+        let mut unreleased = on_sale(13, "Soon", SOULS, 10);
+        unreleased.release.coming_soon = true;
+        let mut dlc = on_sale(14, "Expansion", SOULS, 50);
+        dlc.kind = AppKind::Dlc;
+        let mut world = World::souls_fan()
+            .special(on_sale(10, "Deal", SOULS, 50))
+            .special(on_sale(11, "Full Price", SOULS, 0))
+            .special(unreleased)
+            .special(dlc)
+            .special(on_sale(15, "Not Featured", SOULS, 50));
+        world.featured.specials.retain(|id| *id != AppId(15));
+        world.featured.specials.push(AppId(1));
+        world.apps[0].price = Some(price("USD", 3999, 90));
+        let set = world.run(&DealRequest::default());
+        assert_eq!(names(&set), ["Deal"]);
+        assert_eq!(set.items[0].seen_on, Some(StoreList::Specials));
+        assert!(!set.items[0].game.on_wishlist);
+    }
+
+    #[test]
+    fn fit_outweighs_a_deeper_discount() {
+        let world = World::souls_fan()
+            .special(on_sale(10, "Souls Deal", SOULS, 40))
+            .special(on_sale(11, "Farm Deal", FARM, 60));
+        let set = world.run(&DealRequest::default());
+        assert_eq!(names(&set), ["Souls Deal", "Farm Deal"]);
+        assert!(set.items[0].taste_score.unwrap() > 80);
+        assert_eq!(
+            set.items[0].reasons[0],
+            "40% off: 23.99 USD instead of 39.99 USD."
+        );
+        assert!(
+            set.items[0]
+                .reasons
+                .iter()
+                .any(|r| r.starts_with("Taste fit "))
+        );
+        assert!(
+            set.items[1]
+                .reasons
+                .iter()
+                .all(|r| !r.starts_with("Taste fit "))
+        );
+    }
+
+    #[test]
+    fn a_deeper_discount_wins_between_equal_games() {
+        let world = World::souls_fan()
+            .special(on_sale(10, "Alpha", SOULS, 30))
+            .special(on_sale(11, "Beta", SOULS, 70));
+        let set = world.run(&DealRequest::default());
+        assert_eq!(names(&set), ["Beta", "Alpha"]);
+    }
+
+    #[test]
+    fn the_historic_low_is_flagged_and_rewarded() {
+        let world = World::souls_fan()
+            .special(on_sale(10, "Alpha", SOULS, 50))
+            .special(on_sale(11, "Beta", SOULS, 50))
+            .low(10, 1500)
+            .low(11, 1999);
+        let set = world.run(&DealRequest::default());
+        assert_eq!(names(&set), ["Beta", "Alpha"]);
+        assert!(set.items[0].at_historic_low && !set.items[1].at_historic_low);
+        assert_eq!(set.items[0].deal_score, set.items[1].deal_score + 10);
+        assert!(
+            set.items[0]
+                .reasons
+                .contains(&"Matches or beats the lowest recorded price.".to_owned())
+        );
+    }
+
+    #[test]
+    fn lows_in_another_currency_are_not_compared() {
+        let mut history = PriceHistory {
+            all_time_low: Some(PricePoint {
+                currency: "EUR".into(),
+                cents: 5000,
+                discount_percent: 0,
+                at: None,
+                shop: "Other".into(),
+            }),
+            ..PriceHistory::default()
+        };
+        let current = price("USD", 3999, 50);
+        assert!(!at_historic_low(&current, &history));
+        history.steam_low = Some(PricePoint {
+            currency: "usd".into(),
+            cents: 1999,
+            discount_percent: 50,
+            at: None,
+            shop: "Steam".into(),
+        });
+        assert!(at_historic_low(&current, &history));
+    }
+
+    #[test]
+    fn wishlist_and_store_can_be_selected() {
+        let world = World::souls_fan()
+            .wish(on_sale(10, "Wished", SOULS, 50))
+            .special(on_sale(11, "Featured", SOULS, 50));
+        let wishlist_only = world.run(&DealRequest {
+            include_store: false,
+            ..DealRequest::default()
+        });
+        assert_eq!(names(&wishlist_only), ["Wished"]);
+        assert!(wishlist_only.items[0].game.on_wishlist);
+        assert_eq!(wishlist_only.items[0].seen_on, None);
+        assert!(
+            wishlist_only.items[0]
+                .reasons
+                .contains(&"On your wishlist.".to_owned())
+        );
+        let store_only = world.run(&DealRequest {
+            include_wishlist: false,
+            ..DealRequest::default()
+        });
+        assert_eq!(names(&store_only), ["Featured"]);
+        let neither = world.run(&DealRequest {
+            include_wishlist: false,
+            include_store: false,
+            ..DealRequest::default()
+        });
+        assert!(neither.items.is_empty());
+    }
+
+    #[test]
+    fn request_bounds_filter_deals() {
+        let world = World::souls_fan()
+            .special(on_sale(10, "Shallow", SOULS, 20))
+            .special(on_sale(11, "Deep", SOULS, 75));
+        let deep = world.run(&DealRequest {
+            min_discount_percent: Some(50),
+            ..DealRequest::default()
+        });
+        assert_eq!(names(&deep), ["Deep"]);
+        let cheap = world.run(&DealRequest {
+            max_price_cents: Some(1000),
+            ..DealRequest::default()
+        });
+        assert_eq!(names(&cheap), ["Deep"]);
+        let one = world.run(&DealRequest {
+            limit: 1,
+            ..DealRequest::default()
+        });
+        assert_eq!(one.items.len(), 1);
+    }
+
+    #[test]
+    fn memories_remove_deals_and_say_so() {
+        let world = World::souls_fan()
+            .special(on_sale(10, "Horror Deal", &["Horror", "Souls-like"], 80))
+            .special(on_sale(11, "Pricey Deal", SOULS, 10))
+            .special(on_sale(12, "Good Deal", SOULS, 60))
+            .remember(
+                "avoid",
+                Rule::Taste {
+                    subject: "horror".into(),
+                    sentiment: Sentiment::Avoid,
+                },
+            )
+            .remember(
+                "budget",
+                Rule::Budget {
+                    max_price_cents: 2000,
+                    currency: "USD".into(),
+                },
+            );
+        let set = world.run(&DealRequest::default());
+        assert_eq!(names(&set), ["Good Deal"]);
+        assert_eq!(
+            set.caveats,
+            ["2 discounted games were left out because of your saved preferences and rules."]
+        );
+    }
+
+    #[test]
+    fn without_a_taste_model_deals_fall_back_to_quality_and_popularity() {
+        let mut gem = on_sale(10, "Popular", SOULS, 50);
+        gem.reviews = Some(ReviewSummary {
+            positive: 95_000,
+            negative: 5_000,
+            label: None,
+        });
+        let mut obscure = on_sale(11, "Obscure", FARM, 50);
+        obscure.reviews = Some(ReviewSummary {
+            positive: 57,
+            negative: 3,
+            label: None,
+        });
+        let world = World::default().special(gem).special(obscure);
+        let set = world.run(&DealRequest::default());
+        assert_eq!(names(&set), ["Popular", "Obscure"]);
+        assert!(set.items.iter().all(|d| d.taste_score.is_none()));
+        assert!(set.caveats[0].contains("too small to infer taste"));
+    }
+
+    #[test]
+    fn history_candidates_are_the_best_deals_without_history() {
+        let world = World::souls_fan()
+            .special(on_sale(10, "Alpha", SOULS, 30))
+            .special(on_sale(11, "Beta", SOULS, 70))
+            .special(on_sale(12, "Gamma", FARM, 50));
+        let taste = TasteModel::build(&world.owned, &world.apps, &[], NOW);
+        let request = DealRequest::default();
+        let ids = history_candidates(&world.input(&taste, &request), 2);
+        assert_eq!(ids, [AppId(11), AppId(10)]);
+    }
+
+    #[test]
+    fn the_wishlist_view_puts_deals_first_then_the_users_order() {
+        let mut ended = on_sale(13, "Ends Soon", SOULS, 30);
+        ended.price.as_mut().unwrap().discount_ends_at = Some(NOW + 2 * DAY);
+        let mut world = World::souls_fan()
+            .wish(on_sale(10, "First", SOULS, 0))
+            .wish(on_sale(11, "Second", SOULS, 0))
+            .wish(on_sale(12, "Third On Sale", SOULS, 60))
+            .wish(ended);
+        world.wishlist.push(WishlistItem {
+            app_id: AppId(999),
+            priority: 9,
+            added_at: None,
+        });
+        world.wishlist.push(WishlistItem {
+            app_id: AppId(1),
+            priority: 0,
+            added_at: None,
+        });
+        let view = world.view(50);
+        let names: Vec<&str> = view.items.iter().map(|e| e.game.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Third On Sale", "Ends Soon", "First", "Second", "Souls 1"]
+        );
+        assert_eq!((view.total, view.on_sale), (6, 2));
+        assert_eq!(
+            view.caveats,
+            [
+                "1 wishlist entry has no store data in your region (delisted or unavailable) and cannot be shown."
+            ]
+        );
+        assert!(view.items.iter().all(|e| e.game.on_wishlist));
+        assert!(view.items[0].taste_score.unwrap() > 80);
+        assert!(
+            view.items[4].game.owned.is_some(),
+            "bought since wishlisting"
+        );
+        assert_eq!(world.view(2).items.len(), 2);
+        assert_eq!(world.view(2).total, 6);
+    }
+
+    #[test]
+    fn an_empty_wishlist_is_an_empty_view() {
+        let view = World::default().view(10);
+        assert!(view.items.is_empty() && view.caveats.is_empty());
+        assert_eq!((view.total, view.on_sale), (0, 0));
+    }
+
+    #[test]
+    fn discount_end_dates_are_stated() {
+        let mut app = on_sale(10, "Deal", SOULS, 50);
+        app.price.as_mut().unwrap().discount_ends_at = Some(NOW);
+        let world = World::souls_fan().special(app);
+        let set = world.run(&DealRequest::default());
+        assert_eq!(
+            set.items[0].reasons[0],
+            "50% off: 19.99 USD instead of 39.99 USD. The discount ends on 2027-01-15."
+        );
+    }
+
+    #[test]
+    fn deal_scores_stay_in_range() {
+        let mut odd = on_sale(10, "Odd", &[], 100);
+        odd.reviews = None;
+        odd.price = Some(Price {
+            currency: String::new(),
+            initial_cents: u64::MAX,
+            final_cents: 0,
+            discount_percent: 255,
+            discount_ends_at: Some(i64::MAX),
+        });
+        let world = World::souls_fan().special(odd).low(10, 0);
+        let set = world.run(&DealRequest::default());
+        assert_eq!(set.items.len(), 1);
+        assert!(set.items[0].deal_score <= 100);
+    }
+}

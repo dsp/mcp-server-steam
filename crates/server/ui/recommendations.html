@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https://shared.akamai.steamstatic.com https://shared.fastly.steamstatic.com https://shared.cloudflare.steamstatic.com https://shared.steamstatic.com https://cdn.akamai.steamstatic.com https://cdn.fastly.steamstatic.com https://cdn.cloudflare.steamstatic.com https://steamcdn-a.akamaihd.net https://media.steampowered.com; base-uri 'none'; form-action 'none'">
+<title>Steam recommendations</title>
+<style>
+/* shared:css begin (byte-identical in every view; tests enforce it) */
+:root {
+  color-scheme: light dark;
+  --bg: var(--color-background-primary, light-dark(#fff, #17191e));
+  --panel: var(--color-background-secondary, light-dark(#f5f6f8, #1f2229));
+  --sunken: var(--color-background-tertiary, light-dark(#eceef2, #2a2e37));
+  --fg: var(--color-text-primary, light-dark(#15171c, #eceef2));
+  --fg2: var(--color-text-secondary, light-dark(#555c6b, #a9b0bd));
+  --line: var(--color-border-primary, light-dark(#d9dde4, #373c48));
+  --ring: var(--color-ring-primary, light-dark(#1a5fd0, #8ab8ff));
+  --ok: var(--color-text-success, light-dark(#136c39, #74d79c));
+  --ok-bg: var(--color-background-success, light-dark(#e2f4e8, #173323));
+  --warn: var(--color-text-warning, light-dark(#855100, #efbf62));
+  --warn-bg: var(--color-background-warning, light-dark(#fcefd4, #3a2d10));
+  --bad: var(--color-text-danger, light-dark(#b3261e, #ff9d95));
+  --bad-bg: var(--color-background-danger, light-dark(#fde8e6, #401c19));
+  --info: var(--color-text-info, light-dark(#1a5fd0, #8ab8ff));
+  --info-bg: var(--color-background-info, light-dark(#e4eefc, #182b49));
+  --radius: var(--border-radius-md, 10px);
+  --radius-sm: var(--border-radius-sm, 6px);
+  --pad: 2px;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+*, ::before, ::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  padding: calc(var(--pad) + var(--inset-top, 0px)) calc(var(--pad) + var(--inset-right, 0px))
+    calc(var(--pad) + var(--inset-bottom, 0px)) calc(var(--pad) + var(--inset-left, 0px));
+  background: var(--bg);
+  color: var(--fg);
+  font: var(--font-weight-normal, 400) var(--font-text-md-size, 14px) / 1.45
+    var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
+  overflow-wrap: anywhere;
+  -webkit-text-size-adjust: 100%;
+}
+/* Untrusted text may carry bidi controls: keep their effect inside the element. */
+a, b, s, span, small, strong, time, button, summary { unicode-bidi: isolate; }
+h1, h2, h3, h4, p, ul, ol, dl, dd { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+h1 { font-size: 1.15em; font-weight: var(--font-weight-semibold, 600); }
+.muted { color: var(--fg2); }
+.label { color: var(--fg2); font-size: .74em; font-weight: var(--font-weight-semibold, 600); letter-spacing: .06em; text-transform: uppercase; }
+.small { font-size: .86em; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 32px; padding: 4px 12px;
+  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg); color: var(--fg);
+  font: inherit; font-weight: var(--font-weight-medium, 500); text-decoration: none; cursor: pointer;
+}
+.btn:hover { background: var(--sunken); }
+.btn.primary { border-color: transparent; background: var(--color-background-inverse, var(--fg)); color: var(--color-text-inverse, var(--bg)); }
+.btn.primary:hover { opacity: .88; }
+.btn.quiet { border-color: transparent; background: none; color: var(--fg2); }
+.btn.quiet:hover { background: var(--sunken); color: var(--fg); }
+.btn.danger { border-color: transparent; background: var(--bad-bg); color: var(--bad); }
+.btn[aria-disabled="true"] { opacity: .55; cursor: default; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip {
+  max-width: 100%; padding: 1px 8px; border-radius: 999px; background: var(--sunken); color: var(--fg2);
+  font-size: .86em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.chip.ok { background: var(--ok-bg); color: var(--ok); }
+.chip.warn { background: var(--warn-bg); color: var(--warn); }
+.chip.bad { background: var(--bad-bg); color: var(--bad); }
+.msg { color: var(--bad); font-size: .86em; }
+.msg:empty { display: none; }
+.state { padding: 28px 12px; text-align: center; }
+.state-title { font-weight: var(--font-weight-medium, 500); }
+.state-detail { margin-top: 4px; color: var(--fg2); white-space: pre-wrap; }
+.state.error .state-title { color: var(--bad); }
+.fallback { margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); font: inherit; white-space: pre-wrap; }
+/* shared:css end */
+
+/* shared:game-css begin (byte-identical in recommendations.html and buy-advice.html) */
+.price { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; }
+.price b { font-size: 1.1em; font-weight: var(--font-weight-semibold, 600); }
+.price s { color: var(--fg2); }
+.off { padding: 0 6px; border-radius: 4px; background: var(--ok-bg); color: var(--ok); font-weight: var(--font-weight-semibold, 600); }
+.art { aspect-ratio: 460 / 215; display: grid; place-items: center; background: var(--sunken); color: var(--fg2); font-size: .86em; overflow: hidden; }
+.art img { grid-area: 1 / 1; width: 100%; height: 100%; object-fit: cover; }
+.art span { grid-area: 1 / 1; }
+h2, .gone p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; } /* an absurdly long name stays three lines */
+/* shared:game-css end */
+
+.head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; margin: 2px 2px 12px; }
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 264px), 1fr)); }
+.card { position: relative; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.card .msg { padding: 0 12px 10px; }
+.body { flex: 1; display: flex; flex-direction: column; gap: 9px; padding: 12px; }
+.title { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.card h2 { font-size: 1.08em; font-weight: var(--font-weight-semibold, 600); line-height: 1.3; }
+.score { flex: none; min-width: 42px; padding: 3px 7px 4px; border-radius: var(--radius-sm); background: var(--info-bg); color: var(--info); text-align: center; line-height: 1.15; }
+.score b { display: block; font-size: 1.2em; }
+.score small { font-size: .68em; letter-spacing: .05em; text-transform: uppercase; }
+.why { display: grid; gap: 3px; }
+.why li { position: relative; padding-left: 18px; }
+.why li::before { position: absolute; left: 2px; font-weight: 700; }
+.why .for::before { content: "+"; color: var(--ok); }
+.why .against::before { content: "!"; left: 4px; color: var(--warn); }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; padding-top: 4px; }
+.actions .btn { flex: 1 1 auto; }
+.dismiss { position: absolute; top: 8px; right: 8px; min-height: 28px; padding: 2px 10px; border-radius: 999px; font-size: .86em; }
+.gone { flex: 1; display: flex; flex-wrap: wrap; align-items: center; align-content: center; justify-content: space-between; gap: 8px; padding: 12px; background: var(--panel); }
+.extras { margin: 14px 2px 2px; display: grid; gap: 6px; }
+details { border: 1px solid var(--line); border-radius: var(--radius-sm); }
+summary { padding: 7px 10px; font-weight: var(--font-weight-medium, 500); cursor: pointer; }
+details ul { display: grid; gap: 5px; padding: 0 10px 10px 12px; color: var(--fg2); }
+details li b { color: var(--fg); font-weight: var(--font-weight-medium, 500); }
+</style>
+</head>
+<body>
+<main id="app" aria-busy="true"></main>
+<p id="live" class="sr" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+// shared:js begin (byte-identical in every view; tests enforce it)
+// MCP Apps view side, protocol 2026-01-26: JSON-RPC 2.0 over window.parent.postMessage. No dependencies.
+const PROTOCOL_VERSION = '2026-01-26';
+const REQUEST_TIMEOUT_MS = 30000;
+
+const app = document.getElementById('app');
+const live = document.getElementById('live');
+
+// Builds an element. Strings only ever become text nodes; attribute names only come from this file.
+function h(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value == null || value === false) continue;
+    if (key === 'text') node.textContent = value;
+    else if (key === 'on') for (const [type, listener] of Object.entries(value)) node.addEventListener(type, listener);
+    else if (/^on/i.test(key)) throw new Error('inline event handlers are not allowed');
+    else if ((key === 'href' || key === 'src') && !String(value).startsWith('https://')) continue;
+    else node.setAttribute(key, value === true ? '' : value);
+  }
+  node.append(...children.flat(Infinity).filter(Boolean));
+  return node;
+}
+
+const list = (value) => (Array.isArray(value) ? value : []);
+const count = (n) => new Intl.NumberFormat().format(Number(n) || 0);
+const plural = (n, one, many) => `${count(n)} ${Number(n) === 1 ? one : many}`;
+const hours = (n) => new Intl.NumberFormat(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(Number(n) || 0) + ' h';
+const words = (value) => String(value ?? '').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
+const say = (text) => { live.textContent = text; };
+
+// Money arrives as integer hundredths plus an ISO 4217 code. Falls back to "19.99 EUR" when Intl rejects the code.
+function money(cents, currency) {
+  const amount = (Number(cents) || 0) / 100;
+  try {
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(amount);
+  } catch {
+    return `${amount.toFixed(2)} ${clean(currency, 8)}`.trim();
+  }
+}
+
+// Unix seconds or "YYYY-MM-DD", in the viewer's locale.
+function when(value) {
+  const ymd = /^(\d{4})-(\d\d)-(\d\d)$/.exec(value);
+  const date = ymd ? new Date(+ymd[1], ymd[2] - 1, +ymd[3]) : new Date(Number(value) * 1000);
+  if (Number.isNaN(date.getTime())) return h('span', { text: String(value) });
+  const text = date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  return h('time', { datetime: date.toISOString().slice(0, 10), text });
+}
+
+// Text derived from tool results that leaves the view (chat messages, memory text):
+// no control or bidi characters, single spaces, bounded length.
+function clean(text, max = 120) {
+  const plain = String(text ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ');
+  return Array.from(plain.replace(/\s+/g, ' ').trim()).slice(0, max).join('');
+}
+
+const textOf = (result) => list(result && result.content)
+  .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+  .map((block) => block.text).join('\n\n');
+
+function showState(title, detail, kind) {
+  app.setAttribute('aria-busy', String(kind === 'loading'));
+  app.replaceChildren(h('div', { class: 'state ' + (kind || ''), role: kind === 'error' ? 'alert' : 'status' },
+    h('p', { class: 'state-title', text: title }), detail && h('p', { class: 'state-detail', text: detail })));
+}
+
+const bridge = (() => {
+  const pending = new Map();
+  const denied = new Set();
+  let capabilities = {};
+  let handlers = {};
+  let nextId = 1;
+  let closed = false;
+
+  const post = (message) => window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
+  const notify = (method, params) => { if (!closed) post(params ? { method, params } : { method }); };
+
+  function request(method, params, timeoutMs = REQUEST_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+      if (closed) return reject(new Error('This view was closed.'));
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(Object.assign(new Error('The app did not answer in time.'), { timeout: true }));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      post({ id, method, params });
+    });
+  }
+
+  function close() {
+    closed = true;
+    for (const { reject, timer } of pending.values()) { clearTimeout(timer); reject(new Error('This view was closed.')); }
+    pending.clear();
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window.parent) return; // only the host frame may talk to the view
+    const message = event.data;
+    if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0') return;
+    if (typeof message.method === 'string') {
+      const params = message.params && typeof message.params === 'object' ? message.params : {};
+      if (!('id' in message)) return void onNotification(message.method, params);
+      if (message.method === 'ui/resource-teardown') { post({ id: message.id, result: {} }); close(); return; }
+      if (message.method === 'ping') return void post({ id: message.id, result: {} });
+      return void post({ id: message.id, error: { code: -32601, message: 'Method not found' } });
+    }
+    const waiting = pending.get(message.id);
+    if (!waiting) return;
+    pending.delete(message.id);
+    clearTimeout(waiting.timer);
+    if (message.error) waiting.reject(Object.assign(new Error(String(message.error.message || 'Request failed')), { code: message.error.code }));
+    else waiting.resolve(message.result ?? {});
+  });
+
+  function onNotification(method, params) {
+    if (method === 'ui/notifications/tool-input') handlers.input?.(params.arguments || {});
+    else if (method === 'ui/notifications/tool-result') handlers.result?.(params);
+    else if (method === 'ui/notifications/tool-cancelled') handlers.cancelled?.(params.reason);
+    else if (method === 'ui/notifications/host-context-changed') applyContext(params);
+  }
+
+  function applyContext(context) {
+    const root = document.documentElement;
+    if (context.theme === 'light' || context.theme === 'dark') root.dataset.theme = context.theme;
+    for (const [name, value] of Object.entries((context.styles && context.styles.variables) || {})) {
+      if (name.startsWith('--') && typeof value === 'string') root.style.setProperty(name, value);
+    }
+    for (const [side, px] of Object.entries(context.safeAreaInsets || {})) {
+      if (['top', 'right', 'bottom', 'left'].includes(side)) root.style.setProperty('--inset-' + side, (Number(px) || 0) + 'px');
+    }
+  }
+
+  // Reports the content size so the host can fit the iframe (debounced).
+  function watchSize() {
+    let last = '';
+    let timer = 0;
+    const report = () => {
+      const width = Math.ceil(window.innerWidth);
+      const height = Math.ceil(document.documentElement.getBoundingClientRect().height);
+      if (closed || last === `${width}x${height}`) return;
+      last = `${width}x${height}`;
+      notify('ui/notifications/size-changed', { width, height });
+    };
+    const observer = new ResizeObserver(() => { clearTimeout(timer); timer = setTimeout(report, 50); });
+    observer.observe(document.documentElement);
+    observer.observe(document.body);
+    report();
+  }
+
+  async function connect(name, viewHandlers) {
+    handlers = viewHandlers;
+    if (window.parent === window) throw new Error('Open this view from an app that supports MCP Apps.');
+    const init = await request('ui/initialize',
+      { appInfo: { name, version: '1.0.0' }, appCapabilities: {}, protocolVersion: PROTOCOL_VERSION }, 10000);
+    capabilities = init.hostCapabilities || {};
+    applyContext(init.hostContext || {});
+    notify('ui/notifications/initialized'); // the host sends tool-input and tool-result only after this
+    watchSize();
+  }
+
+  // What the host offers: 'tool:<name>', 'message', 'link' or 'context'. An action the host refused once
+  // counts as unavailable from then on, so its controls can be hidden.
+  function can(need) {
+    const capability = need.startsWith('tool:') ? 'serverTools' : { message: 'message', link: 'openLinks', context: 'updateModelContext' }[need];
+    return !closed && !!capabilities[capability] && !denied.has(need);
+  }
+
+  async function guarded(need, method, params) {
+    if (!can(need)) throw Object.assign(new Error('This app does not allow that from here.'), { denied: true });
+    try {
+      const result = await request(method, params);
+      if (result.isError && method !== 'tools/call') throw new Error('The app declined the request.');
+      return result;
+    } catch (error) {
+      if (!error.timeout) { denied.add(need); error.denied = true; }
+      throw error;
+    }
+  }
+
+  // Proxied tools/call. Resolves with the CallToolResult; a result with isError rejects with its text.
+  async function callTool(name, args) {
+    const result = await guarded('tool:' + name, 'tools/call', { name, arguments: args });
+    if (result.isError) throw new Error(textOf(result) || 'The server reported an error.');
+    return result;
+  }
+  const openLink = (url) => guarded('link', 'ui/open-link', { url });
+  const sendMessage = (text) => guarded('message', 'ui/message', { role: 'user', content: [{ type: 'text', text }] });
+  // Silent context for the model's next turn; each call replaces the previous one. Never fails the caller.
+  const updateContext = (text) => guarded('context', 'ui/update-model-context', { content: [{ type: 'text', text }] }).catch(() => {});
+
+  return { connect, can, callTool, openLink, sendMessage, updateContext };
+})();
+
+// Hides controls whose host capability (data-needs) is missing or was refused, and shows notes that
+// stand in for them (data-fallback: shown when none of the listed needs is available).
+function syncControls() {
+  for (const node of document.querySelectorAll('[data-needs]')) node.hidden = !bridge.can(node.dataset.needs);
+  for (const node of document.querySelectorAll('[data-fallback]')) node.hidden = node.dataset.fallback.split(' ').some(bridge.can);
+}
+const problem = (error) => (error.denied && !error.code ? error.message : `That did not work: ${error.message}`);
+
+// Runs the action behind a control and ignores repeat activations while it is pending. The control is
+// marked aria-disabled rather than disabled, so it keeps keyboard focus. A failure goes to `report`.
+async function run(control, report, action) {
+  if (control.getAttribute('aria-disabled') === 'true') return;
+  control.setAttribute('aria-disabled', 'true');
+  try {
+    await action();
+  } catch (error) {
+    report(problem(error));
+  }
+  control.removeAttribute('aria-disabled');
+  syncControls();
+}
+
+// Connects to the host and renders each tool result with `render`. Falls back to the result's text
+// when there is no structured content, `accepts` rejects its shape, or rendering fails.
+function startView(name, loading, accepts, render, onInput) {
+  showState(loading, '', 'loading');
+  const result = (toolResult) => {
+    const data = toolResult.structuredContent;
+    if (toolResult.isError) return showState('This could not be loaded', textOf(toolResult), 'error');
+    app.setAttribute('aria-busy', 'false');
+    try {
+      if (data && accepts(data)) { render(data); return syncControls(); }
+    } catch { /* malformed data: show the text instead */ }
+    const text = textOf(toolResult);
+    if (text) app.replaceChildren(h('pre', { class: 'fallback', text }));
+    else showState('Nothing to show', 'The result had no content this view can display.');
+  };
+  const cancelled = (reason) => showState('Cancelled', typeof reason === 'string' ? reason : '');
+  bridge.connect(name, { input: onInput, result, cancelled })
+    .catch((error) => showState('This view could not connect', error.message, 'error'));
+}
+// shared:js end
+
+// shared:game-js begin (byte-identical in recommendations.html and buy-advice.html)
+// Hosts the views may load artwork from. Keep in step with the CSP above and with
+// _meta.ui.csp.resourceDomains of the resource (see README.md); tests compare all three.
+const IMAGE_HOSTS = ['shared.akamai.steamstatic.com', 'shared.fastly.steamstatic.com', 'shared.cloudflare.steamstatic.com',
+  'shared.steamstatic.com', 'cdn.akamai.steamstatic.com', 'cdn.fastly.steamstatic.com', 'cdn.cloudflare.steamstatic.com',
+  'steamcdn-a.akamaihd.net', 'media.steampowered.com'];
+const LINK_HOSTS = ['store.steampowered.com', 'steamcommunity.com'];
+
+// The normalised URL when it is plain https on one of `hosts`, otherwise null.
+function allowedUrl(value, hosts) {
+  try {
+    const url = new URL(String(value));
+    const ok = url.protocol === 'https:' && hosts.includes(url.hostname) && !url.port && !url.username && !url.password;
+    return ok ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+// "Open in Steam": the host opens the link; a plain link where the host has no ui/open-link.
+function steamLink(url, name, report) {
+  const href = allowedUrl(url, LINK_HOSTS);
+  const click = (event) => {
+    if (!bridge.can('link')) return;
+    event.preventDefault();
+    bridge.openLink(href).catch(() => report('The app did not open the link.'));
+  };
+  return href && h('a', { class: 'btn', href, target: '_blank', rel: 'noopener noreferrer', 'aria-label': `Open ${name} in Steam`, on: { click } }, 'Open in Steam');
+}
+
+// Header artwork, only from the Steam CDN allow-list; a neutral placeholder otherwise.
+function artwork(game) {
+  const src = allowedUrl(game.header_image, IMAGE_HOSTS);
+  const box = h('div', { class: 'art' }, h('span', { text: 'No artwork' }));
+  if (src) {
+    const img = h('img', { src, alt: '', decoding: 'async', referrerpolicy: 'no-referrer' });
+    img.addEventListener('error', () => img.remove());
+    box.append(img);
+  }
+  return box;
+}
+
+function priceTag(game) {
+  const price = game.price;
+  if (game.is_free) return h('p', { class: 'price' }, h('b', { text: 'Free' }));
+  if (!price) return h('p', { class: 'price muted', text: game.coming_soon ? 'Not priced yet' : 'No price listed' });
+  const now = money(price.final_cents, price.currency);
+  if (!(price.discount_percent > 0 && price.final_cents < price.initial_cents)) return h('p', { class: 'price' }, h('b', { text: now }));
+  return h('p', { class: 'price' },
+    h('span', { class: 'off', text: `−${price.discount_percent}%` }),
+    h('span', { class: 'sr', text: 'regular price' }), h('s', { text: money(price.initial_cents, price.currency) }),
+    h('span', { class: 'sr', text: 'now' }), h('b', { text: now }));
+}
+
+function reviewText(game) {
+  if (game.review_percent == null || !game.review_count) return 'No reviews yet';
+  return `${Number(game.review_percent) || 0}% positive · ${plural(game.review_count, 'review', 'reviews')}`;
+}
+// shared:game-js end
+
+const SOURCES = { backlog: 'Backlog', wishlist: 'Wishlist', store: 'Store', similar: 'Similar' };
+const dismissed = new Map(); // app id -> cleaned name
+
+function tellModel() {
+  const names = [...dismissed.values()].map((name) => `"${name}"`).join(', ');
+  bridge.updateContext(names
+    ? `In the recommendations view the user marked these games as not interested (saved as memories): ${names}.`
+    : 'In the recommendations view the user has no games marked as not interested.');
+}
+
+function card(rec) {
+  const game = rec.game;
+  const appId = Number(game.app_id) || 0;
+  const name = clean(game.name) || `app ${appId}`;
+  const msg = h('p', { class: 'msg', role: 'alert' });
+  const report = (text) => { msg.textContent = text; };
+  let memoryId = null;
+
+  const button = (label, style, needs, about) => h('button', { class: 'btn ' + style, type: 'button', 'data-needs': needs, 'aria-label': `${about} ${name}` }, label);
+  const tell = button('Tell me more', 'primary', 'message', 'Tell me more about');
+  const dismiss = button('Not interested', 'dismiss', 'tool:save_memory', 'Not interested in');
+  const undo = button('Undo', '', 'none', 'Undo not interested in');
+
+  // A failed action lands in the card's message line.
+  const act = (control, action, hint = '') => control.addEventListener('click', () => run(control, (text) => report(text + hint), action));
+  const setDismissed = (isDismissed) => {
+    body.hidden = art.hidden = isDismissed;
+    gone.hidden = !isDismissed;
+    dismiss.dataset.needs = isDismissed ? 'none' : 'tool:save_memory';
+    undo.dataset.needs = isDismissed && memoryId ? 'tool:delete_memory' : 'none';
+    if (isDismissed) dismissed.set(appId, name); else dismissed.delete(appId);
+    report('');
+    syncControls();
+    tellModel();
+  };
+
+  act(tell, async () => {
+    await bridge.sendMessage(`Should I buy "${name}" (Steam app ${appId})? Give me buy advice.`);
+    report('');
+  });
+  act(dismiss, async () => {
+    const saved = await bridge.callTool('save_memory', {
+      text: `Not interested in ${name}`,
+      rule: { type: 'game_feedback', app_id: appId, name, verdict: 'not_interested' },
+    });
+    const data = saved.structuredContent || {};
+    memoryId = (data.memory && data.memory.id) || data.id || null;
+    setDismissed(true);
+    say(`${name} marked as not interested.`);
+    if (!undo.hidden) undo.focus();
+  });
+  act(undo, async () => {
+    await bridge.callTool('delete_memory', { id: memoryId });
+    setDismissed(false);
+    say(`${name} restored.`);
+    dismiss.focus();
+  }, ' You can still delete it from your memories.');
+
+  const badges = [
+    game.owned && `Owned · ${hours(game.owned.playtime_hours)} played`,
+    game.on_wishlist && 'On wishlist',
+    game.coming_soon && 'Coming soon',
+    game.early_access && 'Early Access',
+  ].filter(Boolean);
+  const similar = list(rec.similar_played).slice(0, 3);
+  const chips = (label, items, tone) => items.length && h('ul', { class: 'chips', 'aria-label': label },
+    items.map((text) => h('li', { class: 'chip ' + tone, text })));
+
+  const art = artwork(game);
+  const body = h('div', { class: 'body' },
+    h('div', { class: 'title' },
+      h('div', {}, h('p', { class: 'label', text: SOURCES[rec.source] || words(rec.source) }), h('h2', { text: game.name })),
+      h('p', { class: 'score' }, h('b', { text: String(Number(rec.score) || 0) }), h('small', { text: 'match' }))),
+    h('div', {}, priceTag(game), h('p', { class: 'muted small', text: reviewText(game) })),
+    chips('Status', badges, 'ok'),
+    chips('Tags', list(game.tags).slice(0, 6), ''),
+    (list(rec.reasons).length || list(rec.cautions).length) && h('ul', { class: 'why' },
+      list(rec.reasons).map((text) => h('li', { class: 'for' }, h('span', { class: 'sr', text: 'Reason: ' }), String(text))),
+      list(rec.cautions).map((text) => h('li', { class: 'against' }, h('span', { class: 'sr', text: 'Caution: ' }), String(text)))),
+    similar.length && h('p', { class: 'muted small' }, 'Because you played ',
+      similar.map((s, i) => [i ? ', ' : '', h('b', { text: s.name }), ` (${hours(s.playtime_hours)})`])),
+    h('div', { class: 'actions' }, tell, steamLink(game.store_url, name, report)));
+  const gone = h('div', { class: 'gone', hidden: true },
+    h('p', {}, h('b', { text: game.name }), h('span', { class: 'muted', text: ' · Not interested, saved to your memories' })), undo);
+  return h('li', { class: 'card' }, art, dismiss, body, gone, msg);
+}
+
+function fold(title, items) {
+  return items.length && h('details', {}, h('summary', { text: `${title} (${count(items.length)})` }), h('ul', {}, items));
+}
+
+function coverageLine(coverage) {
+  if (!coverage || !coverage.played_games) return 'No play history was available, so results are not personalised.';
+  const share = Math.round((Number(coverage.hours_covered) || 0) * 100);
+  return `Based on ${count(coverage.games_with_metadata)} of ${plural(coverage.played_games, 'played game', 'played games')} (${share}% of your playtime).`
+    + (coverage.complete ? '' : ' The analysis was cut short; asking again gives a fuller picture.');
+}
+
+function render(data) {
+  dismissed.clear();
+  const items = list(data.items);
+  app.replaceChildren(
+    h('header', { class: 'head' }, h('h1', { text: 'Recommended for you' }), h('p', { class: 'muted small', text: plural(items.length, 'game', 'games') })),
+    items.length ? h('ul', { class: 'grid' }, items.map(card)) : h('div', { class: 'state' }, h('p', { class: 'state-title', text: 'Nothing to recommend right now' }),
+      h('p', { class: 'state-detail', text: 'Try a different mood, a higher budget, or allow repeats.' })),
+    h('section', { class: 'extras', 'aria-label': 'About these results' },
+      fold('Filtered out', list(data.excluded).map((x) => h('li', {}, h('b', { text: x.name }), ' — ', String(x.reason)))),
+      fold('Your notes', list(data.notes).map((note) => h('li', { text: note.text }))),
+      fold('Caveats', list(data.caveats).map((text) => h('li', { text }))),
+      h('p', { class: 'muted small', text: coverageLine(data.coverage) })));
+}
+
+startView('steam-recommendations', 'Finding games for you…', (data) => Array.isArray(data.items), render);
+</script>
+</body>
+</html>

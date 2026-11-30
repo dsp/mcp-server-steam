@@ -1,0 +1,12 @@
+.git
+.github
+.claude
+target
+**/node_modules
+docs
+rust-toolchain.toml
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*

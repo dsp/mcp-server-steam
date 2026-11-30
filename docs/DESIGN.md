@@ -146,9 +146,13 @@ Design rules for every tool:
 
 - **Intent-level, few.** Fifteen tools that each answer a question, rather than a wrapper per Steam endpoint.
 - **Games by reference.** Anywhere a game is needed the model may pass an app id, a store URL or a name; the server resolves it and says which game it chose.
-- **Two renderings.** `structuredContent` with a declared `outputSchema` for programs and UI views, and a compact Markdown text block that contains every decision-relevant fact, because some clients show the model only the text. Text is not a JSON dump.
-- **Actionable errors.** Domain failures are tool results with `isError` that say what to do next (a private library explains the Steam privacy setting). Protocol errors are reserved for malformed requests.
-- **Honest annotations.** Reads are `readOnlyHint`; deletion is `destructiveHint`.
+- **Two renderings.** `structuredContent` with a declared `outputSchema` for programs and UI views, and a compact Markdown text block that contains every decision-relevant fact, because some clients show the model only the text. Text is not a JSON dump. The two say the same: when a game given by name was resolved, both say to which game and whether the match was exact (`resolved` in the structured content). Absent values are omitted from structured content rather than sent as `null`.
+- **Untrusted text is a value.** Everything that comes from Steam or from a memory passes one sanitiser on its way into the text: one line, invisible characters dropped, the characters the format uses as delimiters replaced, length capped. Game names are quoted, and what the engine computed (verdict, scores) comes before them on a line, so a store page cannot write its own verdict. Caveats about a failed source come before the list they qualify. Structured content keeps the data as it is and only cuts absurd lengths.
+- **Bounded inputs.** Every string, array and number has a limit, declared in the schema and enforced in code; a value outside it is an error result, not a silent clamp. A name is a store search, and the store's rate limit is shared by all users.
+- **Schemas every consumer accepts.** Input schemas are flat objects without `oneOf`, `anyOf`, `type` arrays or generator-specific `format` values; an optional parameter is simply not required. A memory rule is one object with a `type` and the fields of that type. Output schemas carry no descriptions: they are for validators, the text is for the model.
+- **Actionable errors.** Domain failures are tool results with `isError` that say what to do next (a private library explains the Steam privacy setting). A call that outlasts the per-call deadline (100 seconds by default, set below the transport's own) ends the same way. Protocol errors are reserved for malformed requests.
+- **Honest annotations.** Reads are `readOnlyHint`. `recommend_games` is not: it records what it showed so that the next call shows other games. Saving or updating a memory can replace an older one and may look a game up in the store, so both are `destructiveHint` and `openWorldHint`. Deletion is destructive and idempotent.
+- **One call per question.** The instructions and prompts name the tool that answers a question and no warm-up calls: the advice tools apply the user's memories and taste themselves and return the ones that mattered.
 
 ### Resources and prompts
 
@@ -221,18 +225,30 @@ Each is used where it earns its place, and each has a fallback that needs nothin
 
 ### Skills (`io.modelcontextprotocol/skills`)
 
-The server ships a small set of skills (`skills/` in the repository): how to give buy advice, how to recommend, how to curate memories, how to review a backlog. They teach the model the workflow and the etiquette that tool descriptions are too short for: read memories first, present the engine's verdict with its evidence, ask before saving a memory, never invent prices.
+The server ships a small set of skills (`skills/` in the repository): how to give buy advice, how to recommend, how to curate memories, how to review a backlog. They teach the model the workflow and the etiquette that tool descriptions are too short for: which tool answers which question, present the engine's verdict with its evidence, ask before saving a memory, never invent prices.
 
-- With the extension: served through `skills/list`, `skills/get` and `skill://` resources.
-- Without it: the same content is reachable as prompts and as plain resources, and the essentials are in the server instructions.
+The four files are compiled into the binary. The client declares nothing for this extension, so nothing here depends on the request.
+
+- With the extension: `skills/list` and `skills/get` return each skill with its frontmatter and a manifest (URI, SHA-256 digest, size) of its one file, and the client reads `skill://<name>/SKILL.md` through `resources/read` and verifies it against the manifest. The frontmatter is parsed by a deliberately small reader that refuses any YAML it could read differently from a real parser; a skill that does not pass fails the build's tests, not a client.
+- Without it: the essentials are in the server instructions (a few sentences, not the skills pasted in) and the prompts follow the same rules. The files are still readable as plain resources, and a resource template, `skill://{name}/SKILL.md`, names them. They are not entries of `resources/list`: that list is the user's own data, which is what a client offers to attach to a conversation.
 - The same directory installs directly as Agent Skills for clients that load skills from disk.
+
+A test checks that every tool and every rule a skill mentions exists, so the prose cannot drift from the server.
 
 ### Tasks (`io.modelcontextprotocol/tasks`)
 
 Most calls finish in a second or two thanks to batched store requests and caching. One does not: a full taste analysis of a large, uncached library. That call returns a task when the client declares the extension, so the client can poll instead of holding a request open.
 
-- With the extension: `get_taste_profile` with `depth: full` returns `resultType: "task"`; progress is reported through the task status.
-- Without it: the same call runs inline with progress notifications, bounded by a time budget. If the budget runs out it returns a partial profile with `coverage.complete: false`; the metadata it fetched is cached, so calling again finishes the job.
+- With the extension: `get_taste_profile` with `depth: full` returns `resultType: "task"`. The analysis runs in the background, its progress is the task's status message, `tasks/get` returns the finished tool result, and `tasks/cancel` stops the work. A client that did not declare the extension never receives a task, and neither does a quick analysis.
+- Without it: the same call runs inline with progress notifications, bounded by a time budget (45 seconds). If the budget runs out the call returns the quick profile, says so in the first line of the text, and sets `partial: { reason: "time_budget", message }` in the structured content, next to `coverage`, which says how much of the library the profile rests on. What was fetched is cached, so calling again gets further. A task has a budget too (five minutes) and settles the same way.
+
+A task result is a user's data, so the registry is built for that rather than taken from the SDK:
+
+- A task belongs to the user who started it. The id is 192 random bits. For any other user, and for a request without a user, `tasks/get` and `tasks/cancel` answer exactly as for an id that never existed, and the id is not echoed.
+- A user asking for the same analysis while one runs gets the running task. Beyond that a user may have two tasks running, the server sixteen; past the limit the call returns an error result that says to wait or use the quick depth.
+- A task lives ten minutes from its creation, finished or not. Then it is removed, result included; a user keeps at most four finished results.
+- A failure of the tool (a private library) is a completed task whose result has `isError`, as the same call would have returned inline. Only a failure of the server itself is a failed task.
+- Task state is in process memory. A restart loses running tasks, and `tasks/get` for a lost id returns the same not-found error as for an expired one, which tells the client to call the tool again. Several server processes behind one address would each see only their own tasks; a deployment like that needs sticky routing or should not declare the extension.
 
 Tasks are not used anywhere else. Making every tool a task would add polling latency for no benefit.
 
@@ -246,8 +262,12 @@ Three views where a picture beats a paragraph:
 
 Views are single self-contained HTML files with inline vanilla JavaScript that speak the Apps `postMessage` protocol directly, embedded in the binary. No build step, no JavaScript dependencies. Artwork loads from Steam's CDN, declared in the resource's CSP metadata.
 
-- With the extension: tools carry `_meta.ui.resourceUri`; the host renders the view from the same `structuredContent` the model sees.
-- Without it: the tool result is unchanged. The text and structured content are always complete, so the UI is purely additive.
+- With the extension: the host renders the view from the same `structuredContent` the model sees, the three `ui://` resources appear in `resources/list`, and the tool's text starts with one sentence telling the model that the user is looking at a view. The rest of the text stays complete, because the model does not see the view.
+- Without it: the tool result is the plain one. The text and structured content are always complete, so the UI is purely additive.
+
+What is advertised to whom follows from the stateless protocol: `tools/list` is the same for every client and cached publicly, so the three tools always carry `_meta.ui.resourceUri` (and the older flat key). A client that does not know the key ignores it. The views are listed in `resources/list` only for a client that declared the extension, so that other clients do not offer three HTML files as attachable context; they can be read by URI either way. Each view is served as `text/html;profile=mcp-app` with its CSP and border preference on the content item.
+
+A test holds the views to the server: the tools a view calls exist and are the ones its manifest declares, the arguments it sends are accepted, and the samples it is developed against validate against the tools' output schemas.
 
 ## 9. Operations
 

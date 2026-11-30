@@ -53,13 +53,14 @@ tower-http = { version = "0.6", features = ["compression-gzip"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 dirs = "7"
 futures-util = "0.3"
+# Task ids and OAuth secrets: random bits straight from the operating system.
+getrandom = "0.4"
 sha2 = "0.11"
 subtle = "2.6"
 tokio-util = "0.7"
-# The OAuth authorization server (`http::oauth`): random secrets, their
-# encoding, URL handling, and the guarded fetch of client metadata documents.
+# The OAuth authorization server (`http::oauth`): the encoding of its
+# secrets, URL handling, and the guarded fetch of client metadata documents.
 base64 = "0.22"
-getrandom = "0.4"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 url = "2.5"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
@@ -79,6 +80,8 @@ rmcp = { version = "3.12", default-features = false, features = [
 ] }
 jsonschema = { version = "0.63", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
+# A paused clock for the task and time-budget tests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

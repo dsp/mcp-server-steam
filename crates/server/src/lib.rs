@@ -13,6 +13,9 @@
 //!   outputs, and error results a model can act on.
 //! - [`identity`]: which Steam user a request acts as.
 //! - [`capabilities`]: what the client of a request declared.
+//! - `skills`, `tasks`, `ui`: the three optional extensions (Skills, Tasks,
+//!   MCP Apps). Each improves on the core surface for clients that support
+//!   it and changes nothing for clients that do not.
 //! - [`http`] and [`stdio`]: the transports.
 //! - [`config`], [`bootstrap`], [`app`]: the binary's configuration,
 //!   composition root and main loop.
@@ -47,12 +50,16 @@ mod progress;
 mod prompts;
 pub mod render;
 mod resources;
+mod schema;
 pub mod secret;
 pub mod server;
+mod skills;
 pub mod stdio;
+mod tasks;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod tools;
+mod ui;
 
 pub use app::run;
 pub use config::{Cli, Config};
@@ -60,3 +67,5 @@ pub use identity::{AuthedUser, Identity, NoUser, PendingUser};
 pub use secret::Secret;
 pub use server::{Services, SteamMcpServer};
 pub use stdio::serve_stdio;
+pub use tasks::TaskLimits;
+pub use tools::AnalysisBudget;

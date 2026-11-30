@@ -63,12 +63,13 @@ Notes for the Rust side:
 
 ## Tool contract the views assume
 
-The views were written before the tool layer existed. They rely on the following and tolerate the
-variations noted. Anything else falls back to the result's text.
+The views rely on the following and tolerate the variations noted. Anything else falls back to the
+result's text. `crates/server/tests/extensions.rs` sends exactly these arguments to the real tools
+and reads exactly these fields back, so the two sides cannot drift apart unnoticed.
 
 | Call | Arguments sent | Result read |
 | --- | --- | --- |
-| `save_memory` (recommendations, "Not interested") | `{ "text": "Not interested in <name>", "rule": { "type": "game_feedback", "app_id": <u32>, "name": "<name>", "verdict": "not_interested" } }` | `structuredContent.memory.id` (falls back to `structuredContent.id`). Without an id the card is still dismissed but offers no undo. |
+| `save_memory` (recommendations, "Not interested") | `{ "text": "Not interested in <name>", "rule": { "type": "game_feedback", "game": "<app id as a string>", "verdict": "not_interested" } }` (the tool input names the game by reference; the stored rule comes back with `app_id` and `name`) | `structuredContent.memory.id` (falls back to `structuredContent.id`). Without an id the card is still dismissed but offers no undo. |
 | `delete_memory` (recommendations undo, memories delete) | `{ "id": "<memory id>" }` | Only success or failure. |
 | `save_memory` (memories, "Add note") | `{ "text": "<note>" }` | `structuredContent.memory` (or a bare `Memory`); `structuredContent.replaced.id` is removed from the list. Without a memory the view calls `list_memories`. |
 | `update_memory` | `{ "id": "<memory id>", "text": "<new text>" }` | `structuredContent.memory` (or a bare `Memory`). Without one the view keeps its own edited copy. |

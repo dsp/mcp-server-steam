@@ -6,37 +6,85 @@
 //! **Evidence per game.** Each played game `g` contributes
 //! `e_g = playtime(g) × recency(g)`, where
 //!
-//! - `playtime = min(ln(1 + hours) / ln(101), 1.25)`, and 0 under 30
-//!   minutes. Log scaling gives diminishing returns: 2 h is 0.24, 10 h is
-//!   0.52, 100 h is 1.0, and nothing counts for more than 1.25.
+//! - `playtime` is 0 under two hours (such a game is backlog, never
+//!   evidence), `(hours / 100)^0.75` up to a hundred hours and
+//!   `1 + ln(hours / 100)` beyond, capped at 5. That is 0.18 for 10 h,
+//!   0.59 for 50 h, 1.0 for 100 h, 2.4 for 400 h and 4.7 for 4,000 h:
+//!   hundreds of hours dominate a dozen, yet no single game is unbounded.
 //! - `recency = 0.35 + 0.65 × 0.5^(years since last played / 2)`, or the
 //!   neutral 0.675 when the last launch is unknown.
 //! - Game feedback overrides: `Loved` lifts `e_g` to at least 1.0, `Liked`
-//!   to at least 0.6; `Mixed` and `Disliked` set it to 0.
+//!   to at least 0.5; `Mixed` and `Disliked` set it to 0.
 //!
-//! **Strength per trait.** A game carries each of its traits with a weight
-//! `w` (tag rank and vocabulary, see [`crate::traits`]). Summing over
-//! games, `S_t = Σ e_g × w_{g,t}` and `strength_t = S_t / (S_t + 1.5)`.
-//! Because each game's evidence is log-scaled and capped, eight games
-//! sharing a trait add up to far more than one game with the same hours.
+//! **Raw strength per trait.** A game carries each of its traits with a
+//! weight `w` (tag rank and vocabulary, see [`crate::traits`]). A game
+//! vouches mostly for the traits that define it, so the weight enters
+//! squared: `S_t = Σ e_g × w_{g,t}²`.
 //!
-//! **Informativeness per trait.** With `n_t` of `N` evidence games having
-//! the trait, `share_t = (n_t + 10 × prior_t) / (N + 10)` and
-//! `info_t = 1 − 0.7 × share_t²`. Traits on most of the user's games
-//! ("Singleplayer") say little about what sets their taste apart.
+//! **Strength per trait** is relative to the user's defining trait:
+//! `S_ref` is the largest `S_t × info_t²` over all traits (see
+//! informativeness below), so a tag that half the catalogue carries does
+//! not set the bar for a genre. `strength_t = min(1, 1.5 × S_t / (S_t +
+//! 0.5 × S_ref + 0.5))`. The trait where most hours went sits near 1, a
+//! trait with a quarter of that evidence near 0.5, and the constant keeps
+//! every strength low while there is little evidence at all.
+//!
+//! **Informativeness per trait** comes from how common the trait is in
+//! the store catalogue, not in the user's library: `info_t = ln(1 / p_t)
+//! / ln(1 / 0.03)` clipped to 0.05..=1, with `p_t` from the table
+//! [`CATALOGUE_SHARE`] and 1.0 for every trait not listed. "Indie" and
+//! "Singleplayer" sit on most of the catalogue and say almost nothing;
+//! "Grand Strategy" or a studio's name say a lot. The table lists English
+//! tag names only, which is the language the store metadata is requested
+//! in.
 //!
 //! **Dislikes.** A `Disliked` game subtracts
-//! `0.5 × w × info_t × max(0, 1 − E_t / 0.5)` from the strength of each of
-//! its tags, where `E_t = Σ e_g` over the *other* games with that tag.
+//! `0.5 × w × info_t × max(0, 1 − E_t / 0.25)` from the strength of each
+//! of its tags, where `E_t = Σ e_g` over the *other* games with that tag.
 //! Tags the user demonstrably enjoys elsewhere are therefore untouched.
 //!
-//! **Fit of a candidate.** Over the candidate's traits,
-//! `m = Σ w × info × strength / (Σ w × info + 0.5)` and
-//! `fit = 50 + 50 × tanh(1.8 × m)`. A taste memory that matches the
-//! candidate replaces the matched traits by one term of weight 2 and
-//! value +1 (love), +0.6 (like), −0.6 (dislike) or −1 (avoid, which also
-//! hard-blocks). A candidate without usable traits scores a neutral 50
-//! and is flagged as unknown.
+//! **Fit of a candidate.** Over the candidate's traits, with
+//! `N = Σ w × info² × (strength − expected)` and `D = Σ w × info²`,
+//! `m = N / max(D, 3)` and `fit = 50 + 50 × tanh(2.25 × m)`.
+//! Informativeness enters squared so that generic traits dilute nothing
+//! and carry nothing: a game described only by "Action, Indie,
+//! Singleplayer" has almost no mass, scores close to the neutral 50 and
+//! is flagged as `thin`. The floor of 3 (about the mass of four
+//! defining tags) means a candidate needs real evidence on informative
+//! traits to score high.
+//!
+//! `expected = 0.15 × min(1, breadth / 10)`, where `breadth` is the
+//! summed evidence with each game counting for at most 1. It is the
+//! strength a trait has for a game the user would be indifferent to:
+//! someone who played sixty games and no sports game has said something
+//! about sports games, so traits without history count slightly against
+//! a candidate; with four played games they do not. A developer the user
+//! has no history with is left out altogether, because that is true of
+//! nearly every candidate.
+//!
+//! A taste memory that matches the candidate replaces the matched traits
+//! by one term of weight 2 and value +0.85 (love), +0.55 (like), −0.55
+//! (dislike) or −1 (avoid, which also hard-blocks); nothing is
+//! subtracted from a stated preference. A candidate without usable
+//! traits scores a neutral 50 and is flagged as unknown.
+//!
+//! **The scored game is never its own evidence.** When the candidate is
+//! itself among the played games, its contribution is removed from every
+//! strength, from `S_ref` and from `breadth` before it is scored.
+//! Together with the two-hour threshold this makes the fit of a game
+//! depend only on the *other* games played, so it is the same wherever
+//! it is computed.
+//!
+//! # Which memory governs a trait
+//!
+//! Any matching `Avoid` blocks, always. A longer, unrelated subject never
+//! overrides it. The one exception is nesting: when two matching
+//! subjects are nested ("horror" inside "survival horror"), the narrower
+//! statement is the more deliberate one and replaces the broader one for
+//! that game. Among the memories left, the most restrictive sentiment
+//! governs each trait (avoid, dislike, love, like), then the most
+//! recently updated. Of several live memories with the same subject only
+//! the most recently updated one counts.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -54,18 +102,25 @@ use crate::traits::{AppTrait, SubjectMatcher, extract};
 
 /// Playtime below which a game is no evidence at all, in minutes.
 ///
-/// Half an hour is a launch, a tutorial, or idling for trading cards. It
-/// tells us neither that the user liked the game nor that they bounced
-/// off it, so it counts for nothing in either direction.
-pub const MIN_SIGNAL_MINUTES: u32 = 30;
+/// Two hours is Steam's refund window and the line this crate draws
+/// between "backlog" and "played" everywhere else. Using the same line
+/// here means a game is either a backlog candidate or taste evidence,
+/// never both, so a candidate cannot vouch for itself.
+pub const MIN_SIGNAL_MINUTES: u32 = BACKLOG_MAX_MINUTES;
 
 /// Hours at which playtime evidence reaches 1.0. A hundred hours is well
 /// past finishing most games: a deliberate, sustained choice.
 const STRONG_SIGNAL_HOURS: f64 = 100.0;
 
-/// Ceiling of playtime evidence, reached near 320 hours. Without it a
-/// single 5,000-hour game would define the whole profile.
-const MAX_PLAYTIME_EVIDENCE: f64 = 1.25;
+/// Exponent of the curve below [`STRONG_SIGNAL_HOURS`]. Slightly concave:
+/// twenty hours (a finished short game) is 0.3, not the 0.2 a straight
+/// line would give, while two hours stay near zero.
+const PLAYTIME_EXPONENT: f64 = 0.75;
+
+/// Ceiling of playtime evidence, reached near 5,500 hours. Beyond a
+/// hundred hours evidence grows with the logarithm, so 400 hours count
+/// 2.4 times and 4,000 hours 4.7 times as much as 100.
+const MAX_PLAYTIME_EVIDENCE: f64 = 5.0;
 
 /// Years after which the time-dependent part of a game's evidence halves.
 /// Tastes drift over years, not months; two years keeps last year's
@@ -84,48 +139,96 @@ const NEUTRAL_RECENCY: f64 = RECENCY_FLOOR + (1.0 - RECENCY_FLOOR) * 0.5;
 /// recent hours, because an explicit statement outranks inference.
 const LOVED_EVIDENCE: f64 = 1.0;
 
-/// Evidence of a game the user said they liked: about fifteen recent hours.
-const LIKED_EVIDENCE: f64 = 0.6;
+/// Evidence of a game the user said they liked: about forty recent hours.
+const LIKED_EVIDENCE: f64 = 0.5;
 
-/// Summed evidence at which a trait's strength reaches 0.5. One
-/// hundred-hour game alone lifts its top tag to 0.4; it takes several
-/// games to approach 1, which is what makes breadth beat an outlier.
-const STRENGTH_HALF_POINT: f64 = 1.5;
+/// How strongly strength is measured against the user's top trait (the
+/// one with the largest evidence times squared informativeness, so that
+/// "Multiplayer" on sixty games does not set the bar for "Grand
+/// Strategy" on three). With 0.5, a trait holding a quarter of the top
+/// trait's evidence has a strength of 0.5 and one holding a tenth about
+/// 0.25.
+const REFERENCE_SHARE: f64 = 0.5;
 
-/// Pseudo-games added to the library when estimating how common a trait
-/// is, so four games sharing a tag do not make it look "generic".
-const PRIOR_GAMES: f64 = 10.0;
+/// Absolute damping of strength, in units of evidence. Keeps the top
+/// trait of a thin history (one game of twenty hours) near 0.4 instead of
+/// 1.0; it stops mattering once a trait has a few hundred hours.
+const STRENGTH_DAMPING: f64 = 0.5;
 
-/// Assumed share of games carrying an ordinary trait. Most tags sit on a
-/// few percent of the catalogue.
-const PRIOR_SHARE: f64 = 0.05;
+/// Informativeness from which a trait may be named in an explanation.
+/// 0.45 is a trait found on about a fifth of the catalogue, such as
+/// "Strategy"; anything more common ("Action", "Indie") is context, not
+/// taste.
+const SPECIFIC_INFO: f64 = 0.45;
 
-/// Assumed share for traits known to sit on most of the catalogue.
-const GENERIC_PRIOR_SHARE: f64 = 0.75;
+/// Catalogue share at which informativeness reaches 1.0. Three percent:
+/// most genre-defining tags ("Souls-like", "Grand Strategy") are rarer.
+const RARE_SHARE: f64 = 0.03;
 
-/// How much of a trait's weight is removed when it is on every game. Not
-/// 1.0: a trait on all of a user's games is uninformative *within* their
-/// library but still separates candidates in the store.
-const GENERIC_DAMPING: f64 = 0.7;
+/// Lowest informativeness. Not zero, so that a game described only by
+/// generic traits is still "known", if thinly.
+const MIN_INFO: f64 = 0.05;
 
-/// Canonical keys of traits that describe most Steam games. They only
-/// seed the prior; the user's own library takes over as it grows.
-const GENERIC_TRAITS: &[&str] = &[
-    "singleplayer",
-    "multiplayer",
-    "action",
-    "adventure",
-    "indie",
-    "casual",
-    "2d",
-    "3d",
-    "atmospheric",
-    "greatsoundtrack",
-    "controller",
-    "fullcontrollersupport",
-    "partialcontrollersupport",
-    "earlyaccess",
-    "freetoplay",
+/// Approximate share of Steam games carrying a trait, by canonical key
+/// ([`crate::traits::canonical`]), for the traits common enough to say
+/// little about taste. Rounded from public tag counts; the exact values
+/// matter little because only their logarithm is used. Every trait not
+/// listed here is treated as specific (informativeness 1.0).
+pub const CATALOGUE_SHARE: &[(&str, f64)] = &[
+    ("indie", 0.65),
+    ("singleplayer", 0.60),
+    ("fullcontrollersupport", 0.50),
+    ("partialcontrollersupport", 0.50),
+    ("action", 0.45),
+    ("casual", 0.40),
+    ("adventure", 0.40),
+    ("2d", 0.30),
+    ("simulation", 0.20),
+    ("strategy", 0.20),
+    ("rpg", 0.20),
+    ("multiplayer", 0.15),
+    ("atmospheric", 0.15),
+    ("puzzle", 0.15),
+    ("3d", 0.15),
+    ("pixelgraphic", 0.13),
+    ("storyrich", 0.13),
+    ("colorful", 0.13),
+    ("fantasy", 0.12),
+    ("exploration", 0.12),
+    ("cute", 0.12),
+    ("firstperson", 0.11),
+    ("arcade", 0.10),
+    ("earlyaccess", 0.10),
+    ("funny", 0.10),
+    ("shooter", 0.10),
+    ("retro", 0.10),
+    ("combat", 0.08),
+    ("familyfriendly", 0.08),
+    ("platformer", 0.08),
+    ("horror", 0.08),
+    ("scifi", 0.08),
+    ("anime", 0.08),
+    ("relaxing", 0.08),
+    ("freetoplay", 0.08),
+    ("pvp", 0.08),
+    ("actionadventure", 0.07),
+    ("femaleprotagonist", 0.07),
+    ("thirdperson", 0.07),
+    ("openworld", 0.07),
+    ("stylized", 0.06),
+    ("realistic", 0.06),
+    ("difficult", 0.06),
+    ("coop", 0.06),
+    ("onlinecoop", 0.06),
+    ("onlinepvp", 0.06),
+    ("controller", 0.06),
+    ("greatsoundtrack", 0.06),
+    ("survival", 0.06),
+    ("sandbox", 0.05),
+    ("topdown", 0.05),
+    ("oldschool", 0.05),
+    ("minimalist", 0.05),
+    ("linear", 0.05),
 ];
 
 /// Strength removed from the top tag of a disliked game. Half the scale:
@@ -133,39 +236,62 @@ const GENERIC_TRAITS: &[&str] = &[
 const DISLIKED_GAME_PENALTY: f64 = 0.5;
 
 /// Evidence in other games at which a tag is fully protected from a
-/// disliked game's penalty: roughly one game played for ten recent hours.
-const PROTECTING_EVIDENCE: f64 = 0.5;
+/// disliked game's penalty: roughly one game played for fifteen recent
+/// hours.
+const PROTECTING_EVIDENCE: f64 = 0.25;
 
-/// Value of a trait the user loves, likes, dislikes or avoids.
-const LOVE_VALUE: f64 = 1.0;
-const LIKE_VALUE: f64 = 0.6;
-const DISLIKE_VALUE: f64 = -0.6;
+/// Value of a trait the user loves, likes, dislikes or avoids. Chosen so
+/// that, with nothing else known about a game, a loved trait puts it at
+/// about 85, a liked one at about 75 and a disliked one at about 25.
+const LOVE_VALUE: f64 = 0.85;
+const LIKE_VALUE: f64 = 0.55;
+const DISLIKE_VALUE: f64 = -0.55;
 const AVOID_VALUE: f64 = -1.0;
 
 /// Weight of a matched taste memory inside a candidate, in units of "top
 /// tags". Two makes a stated preference outweigh any single observed
-/// trait while leaving room for the rest of the game to matter: a
-/// disliked trait lowers a strong match by some thirty points but does
-/// not bury it, and a loved trait lifts an otherwise unknown game to
-/// about 70.
+/// trait while leaving room for the rest of the game to matter.
 const MEMORY_WEIGHT: f64 = 2.0;
 
-/// Added to the denominator of the fit, in units of "top tags". Shrinks
-/// the fit of candidates described by one or two traits, where a single
-/// coincidence would otherwise read as a perfect match.
-const SHRINKAGE: f64 = 0.5;
+/// Least informative mass (`Σ w × info²`) a candidate is divided by,
+/// about four defining tags. A candidate with less is scored as if the
+/// rest were traits the user has no history with, so one coincidence or
+/// a handful of generic tags cannot read as a match.
+const MIN_FIT_MASS: f64 = 3.0;
 
-/// Steepness of the mapping from mean strength to the 0..=100 fit. With
-/// 1.8, a candidate whose traits average 0.55 (a user's core genre)
-/// scores about 88 and one averaging 0.1 about 59.
-const FIT_GAIN: f64 = 1.8;
+/// Informative mass below which a fit is flagged as resting on too
+/// little: fewer than two defining tags' worth.
+const THIN_FIT_MASS: f64 = 1.5;
 
-/// Fewest evidence games for the model to be usable. Below three, any
-/// "pattern" is one or two games.
+/// Steepness of the mapping from mean strength (above expectation, see
+/// [`EXPECTED_STRENGTH`]) to the 0..=100 fit. With 2.25 and a broad
+/// library, a candidate whose informative traits average 0.75 (a user's
+/// core genre) scores about 94, one averaging 0.4 about 75, one
+/// averaging 0.15 exactly 50 and one sharing nothing about 34.
+const FIT_GAIN: f64 = 2.25;
+
+/// Strength an informative trait is expected to have for a game this
+/// user would be indifferent to, once the library is broad. Someone who
+/// played sixty games and not one sports game has, by that, said
+/// something about sports games: traits without history then count
+/// slightly against a candidate instead of leaving it at the midpoint.
+const EXPECTED_STRENGTH: f64 = 0.15;
+
+/// Summed evidence (each game counting for at most 1.0) from which a
+/// library is broad enough for [`EXPECTED_STRENGTH`] to apply in full:
+/// ten favourites' worth. Below it the expectation shrinks in
+/// proportion, so that four played games do not turn every unfamiliar
+/// genre into a mismatch.
+const BROAD_EVIDENCE: f64 = 10.0;
+
+/// Fewest evidence games for a profile not to be called narrow. Below
+/// three, any "pattern" is one or two games.
 const MIN_EVIDENCE_GAMES: u32 = 3;
 
-/// Least summed evidence for the model to be usable: about one strong
-/// favourite's worth, spread over those games.
+/// Least summed evidence for the model to be usable: one favourite with a
+/// hundred recent hours, or several lesser ones. Each game counts for at
+/// most 1.0 here, so the test asks "is there a favourite's worth of
+/// play", not "how many hours".
 const MIN_TOTAL_EVIDENCE: f64 = 1.0;
 
 /// Strength from which a trait is reported as liked for a candidate.
@@ -189,14 +315,20 @@ const SHARED_TRAITS: usize = 4;
 const PROFILE_DEFINING_GAMES: usize = 8;
 const PROFILE_DISLIKES: usize = 15;
 const PROFILE_MIN_SCORE: f64 = 0.05;
+/// Profile score of a liked (negated: disliked) subject without history.
+const PROFILE_LIKE_SCORE: f64 = 0.6;
 
 /// Evidence a game played for `minutes` provides, before recency.
-fn playtime_evidence(minutes: u32) -> f64 {
+pub fn playtime_evidence(minutes: u32) -> f64 {
     if minutes < MIN_SIGNAL_MINUTES {
         return 0.0;
     }
-    let hours = f64::from(minutes) / 60.0;
-    (hours.ln_1p() / STRONG_SIGNAL_HOURS.ln_1p()).min(MAX_PLAYTIME_EVIDENCE)
+    let share = f64::from(minutes) / 60.0 / STRONG_SIGNAL_HOURS;
+    if share <= 1.0 {
+        share.powf(PLAYTIME_EXPONENT)
+    } else {
+        (1.0 + share.ln()).min(MAX_PLAYTIME_EVIDENCE)
+    }
 }
 
 /// How much a game still says about current taste, 0.35..=1.0.
@@ -211,16 +343,26 @@ fn recency(game: &OwnedGame, now: UnixSeconds) -> f64 {
     RECENCY_FLOOR + (1.0 - RECENCY_FLOOR) * 0.5_f64.powf(years / RECENCY_HALF_LIFE_YEARS)
 }
 
-/// How much a trait tells games apart, 0.3..=1.0.
-fn informativeness(key: &str, games_with_trait: u32, evidence_games: u32) -> f64 {
-    let prior = if GENERIC_TRAITS.contains(&key) {
-        GENERIC_PRIOR_SHARE
-    } else {
-        PRIOR_SHARE
+/// How much a trait tells games apart, 0.05..=1.0, from how common it is
+/// in the store catalogue. Independent of the user's library, so that a
+/// library of nothing but strategy games does not make "Grand Strategy"
+/// look generic, and so that a fit does not depend on which other games
+/// happen to be in hand.
+pub fn informativeness(key: &str) -> f64 {
+    let Some((_, share)) = CATALOGUE_SHARE.iter().find(|(name, _)| *name == key) else {
+        return 1.0;
     };
-    let share = (f64::from(games_with_trait) + PRIOR_GAMES * prior)
-        / (f64::from(evidence_games) + PRIOR_GAMES);
-    1.0 - GENERIC_DAMPING * share * share
+    ((1.0 / share).ln() / (1.0 / RARE_SHARE).ln()).clamp(MIN_INFO, 1.0)
+}
+
+/// `strength_t` before penalties, from `S_t` and the reference `S_ref`.
+fn relative_strength(weighted: f64, reference: f64) -> f64 {
+    if weighted <= 0.0 {
+        return 0.0;
+    }
+    let scaled = (1.0 + REFERENCE_SHARE) * weighted
+        / (weighted + REFERENCE_SHARE * reference + STRENGTH_DAMPING);
+    scaled.min(1.0)
 }
 
 fn sentiment_value(sentiment: Sentiment) -> f64 {
@@ -232,7 +374,7 @@ fn sentiment_value(sentiment: Sentiment) -> f64 {
     }
 }
 
-/// Order in which equally specific memories win: the most restrictive.
+/// Order in which memories govern a trait: the most restrictive first.
 fn severity(sentiment: Sentiment) -> u8 {
     match sentiment {
         Sentiment::Avoid => 3,
@@ -272,6 +414,48 @@ struct GameEvidence {
     vector: TraitVector,
 }
 
+impl GameEvidence {
+    /// What this game adds to `S_t` of the trait `key`.
+    fn contribution(&self, key: &str) -> f64 {
+        self.traits
+            .iter()
+            .find(|t| t.key == key)
+            .map_or(0.0, |t| self.evidence * t.weight * t.weight)
+    }
+}
+
+/// `S_ref`: the largest raw strength times squared informativeness of
+/// any trait, optionally with one game's contribution removed. The
+/// squared informativeness is the weight a trait has in a fit, so the
+/// reference is the trait that matters most there: a user's defining
+/// genre, not a tag that half the catalogue carries.
+fn reference_strength(traits: &BTreeMap<String, TraitStat>, without: Option<&GameEvidence>) -> f64 {
+    traits
+        .iter()
+        .map(|(key, stat)| {
+            let own = without.map_or(0.0, |game| game.contribution(key));
+            (stat.weighted - own).max(0.0) * stat.info * stat.info
+        })
+        .fold(0.0, f64::max)
+}
+
+/// An app's traits as a weighted set: weight times informativeness.
+fn vector_of(traits: &[AppTrait]) -> TraitVector {
+    let mut entries: Vec<(String, String, f64)> = traits
+        .iter()
+        .filter(|t| t.weight > 0.0)
+        .map(|t| {
+            (
+                t.key.clone(),
+                t.name.clone(),
+                t.weight * informativeness(&t.key),
+            )
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    TraitVector { entries }
+}
+
 /// What play history says about one trait.
 #[derive(Debug, Clone)]
 struct TraitStat {
@@ -305,9 +489,15 @@ impl TraitStat {
             penalty: 0.0,
             penalty_memory: None,
             boosted_by: Vec::new(),
-            info: 1.0,
+            info: informativeness(&source.key),
             strength: 0.0,
         }
+    }
+
+    /// The trait's strength given a raw strength `weighted` and the
+    /// reference, after penalties.
+    fn strength_from(&self, weighted: f64, reference: f64) -> f64 {
+        (relative_strength(weighted, reference) - self.penalty).clamp(-1.0, 1.0)
     }
 
     /// The trait's standing in the profile: positive strength scaled by
@@ -417,6 +607,11 @@ pub struct FitScore {
     /// False when the candidate has no usable traits, so the score is the
     /// neutral default rather than a judgement.
     pub known: bool,
+    /// True when the score rests on too little: the candidate has less
+    /// than two defining tags' worth of informative traits and no taste
+    /// memory matched it. Such a score is close to neutral by design and
+    /// must not be presented as a judgement of fit.
+    pub thin: bool,
     /// Traits that raised the score, strongest first.
     pub liked_traits: Vec<String>,
     /// Traits that lowered the score, strongest first.
@@ -435,7 +630,10 @@ pub struct TasteModel {
     now: UnixSeconds,
     games: Vec<GameEvidence>,
     traits: BTreeMap<String, TraitStat>,
-    /// Sorted so the first matching rule is the one that wins.
+    /// `S_ref`: the raw strength of the user's strongest specific trait.
+    reference: f64,
+    /// Most restrictive first, so the first rule that governs a trait is
+    /// the one that wins. One rule per subject.
     rules: Vec<TasteRule>,
     feedback: BTreeMap<AppId, Feedback>,
     evidence_games: u32,
@@ -466,13 +664,10 @@ impl TasteModel {
         let mut games = collect_games(owned, &metadata, &feedback, now);
         let evidence_games = games.iter().filter(|g| g.evidence > 0.0).count() as u32;
         let mut traits = accumulate(&games, &feedback);
-        for (key, stat) in &mut traits {
-            stat.info = informativeness(key, stat.games, evidence_games);
-        }
-        apply_dislikes(&mut traits, &games, &feedback, evidence_games);
+        apply_dislikes(&mut traits, &games, &feedback);
+        let reference = reference_strength(&traits, None);
         for stat in traits.values_mut() {
-            let raw = stat.weighted / (stat.weighted + STRENGTH_HALF_POINT);
-            stat.strength = (raw - stat.penalty).clamp(-1.0, 1.0);
+            stat.strength = stat.strength_from(stat.weighted, reference);
             stat.examples
                 .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             stat.examples.truncate(3);
@@ -489,24 +684,35 @@ impl TasteModel {
             covered_minutes: covered().map(|g| u64::from(g.playtime_minutes)).sum(),
             games: Vec::new(),
             traits,
+            reference,
             rules,
             feedback,
             evidence_games,
         };
         for game in &mut games {
-            game.vector = model.vector_of(&game.traits);
+            game.vector = vector_of(&game.traits);
         }
         model.games = games;
         model
     }
 
-    /// True when play history is rich enough to judge candidates by.
+    /// True when play history is rich enough to judge candidates by: a
+    /// favourite's worth of play in total (see [`MIN_TOTAL_EVIDENCE`]).
     ///
-    /// A private, empty or two-game library is not. Memories still apply
+    /// A private or empty library is not, nor is one game played for an
+    /// afternoon. Thousands of hours in a single game are: that profile is
+    /// usable but [narrow](TasteModel::is_narrow). Memories still apply
     /// to scores from an unusable model, but callers should not present
     /// those scores as knowledge of the user's taste.
     pub fn is_usable(&self) -> bool {
-        self.evidence_games >= MIN_EVIDENCE_GAMES && self.total_evidence >= MIN_TOTAL_EVIDENCE
+        self.total_evidence >= MIN_TOTAL_EVIDENCE
+    }
+
+    /// True when a usable profile rests on one or two games only. The
+    /// fit is then real but one-sided, and callers should say so rather
+    /// than call the library too small.
+    pub fn is_narrow(&self) -> bool {
+        self.is_usable() && self.evidence_games < MIN_EVIDENCE_GAMES
     }
 
     /// Number of games that count as evidence.
@@ -523,45 +729,105 @@ impl TasteModel {
 
     /// The app's traits as a weighted set, for [`TraitVector::similarity`].
     pub fn vector(&self, app: &StoreApp) -> TraitVector {
-        self.vector_of(&extract(app))
+        vector_of(&extract(app))
     }
 
-    fn vector_of(&self, traits: &[AppTrait]) -> TraitVector {
-        let mut entries: Vec<(String, String, f64)> = traits
+    /// The taste memories in force for something with these trait names:
+    /// every rule that matches one of them, minus the rules overridden by
+    /// a narrower matching rule. Indexes into `rules`, in winning order.
+    ///
+    /// A rule is overridden only by nesting: "horror" gives way to
+    /// "survival horror" on a game that has both, because the narrower
+    /// subject is the more deliberate statement about exactly that kind
+    /// of game. Subjects that merely happen to be longer never override
+    /// anything: "online" does not weaken an avoided "co-op".
+    fn rules_in_force<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> Vec<usize> {
+        let mut matched = vec![false; self.rules.len()];
+        for name in names {
+            for (index, rule) in self.rules.iter().enumerate() {
+                matched[index] = matched[index] || rule.matcher.matches(name);
+            }
+        }
+        let narrower_matched = |broad: &TasteRule| {
+            self.rules.iter().zip(&matched).any(|(narrow, hit)| {
+                *hit && narrow.matcher.canonical() != broad.matcher.canonical()
+                    && broad.matcher.matches(&narrow.subject)
+            })
+        };
+        (0..self.rules.len())
+            .filter(|&index| matched[index] && !narrower_matched(&self.rules[index]))
+            .collect()
+    }
+
+    /// The memory that governs one trait name among the rules in force.
+    fn governing(&self, name: &str, in_force: &[usize]) -> Option<usize> {
+        in_force
             .iter()
-            .filter(|t| t.weight > 0.0)
-            .map(|t| (t.key.clone(), t.name.clone(), t.weight * self.info(&t.key)))
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        TraitVector { entries }
+            .copied()
+            .find(|&index| self.rules[index].matcher.matches(name))
     }
 
-    fn info(&self, key: &str) -> f64 {
-        self.traits
-            .get(key)
-            .map_or_else(|| informativeness(key, 0, self.evidence_games), |s| s.info)
+    /// True when some taste memory matches the name at all, in force or
+    /// overridden. Such a trait is never scored from play history.
+    fn is_remembered(&self, name: &str) -> bool {
+        self.rules.iter().any(|rule| rule.matcher.matches(name))
     }
 
-    /// Index of the taste memory that governs a trait name, if any: the
-    /// most specific matching subject, then the most restrictive
-    /// sentiment, then the most recently updated.
-    fn winning_rule(&self, name: &str) -> Option<usize> {
-        self.rules
-            .iter()
-            .position(|rule| rule.matcher.matches(name))
+    /// The memory that governs a trait seen on its own, for the profile.
+    fn rule_for_trait(&self, name: &str) -> Option<usize> {
+        self.governing(name, &self.rules_in_force([name]))
     }
 
     /// Scores how well a candidate fits the user's taste.
+    ///
+    /// When the candidate is itself one of the played games, its own
+    /// contribution is left out: a game is never evidence for itself.
     pub fn score(&self, app: &StoreApp) -> FitScore {
-        let mut tally = FitTally::default();
-        for candidate in extract(app) {
-            match self.winning_rule(&candidate.name) {
-                Some(rule) => tally.add_matched(rule, &candidate, self),
-                None if candidate.weight > 0.0 => tally.add_observed(&candidate, self),
+        let traits = extract(app);
+        let in_force = self.rules_in_force(traits.iter().map(|t| t.name.as_str()));
+        let own = self
+            .games
+            .iter()
+            .find(|g| g.game.app_id == app.app_id && g.evidence > 0.0);
+        let reference = match own {
+            Some(own) => reference_strength(&self.traits, Some(own)),
+            None => self.reference,
+        };
+        // Leaving the candidate out applies to the breadth as well.
+        let breadth = self.total_evidence - own.map_or(0.0, |own| own.evidence.min(1.0));
+        let mut tally = FitTally {
+            expected: EXPECTED_STRENGTH * (breadth / BROAD_EVIDENCE).clamp(0.0, 1.0),
+            ..FitTally::default()
+        };
+        for candidate in &traits {
+            let strength = self.strength_without(&candidate.key, own, reference);
+            // Nearly every candidate is by a developer the user has
+            // never played: that is no evidence either way. A developer
+            // counts only when there is history with it.
+            let unknown_developer = candidate.kind == TraitKind::Developer && strength == 0.0;
+            match self.governing(&candidate.name, &in_force) {
+                Some(rule) => tally.add_matched(rule, candidate, strength),
+                None if candidate.weight > 0.0
+                    && !unknown_developer
+                    && !self.is_remembered(&candidate.name) =>
+                {
+                    tally.add_observed(candidate, strength, self.traits.get(&candidate.key));
+                }
                 None => {}
             }
         }
         tally.finish(app, self)
+    }
+
+    /// Strength of a trait with the evidence of `own` removed.
+    fn strength_without(&self, key: &str, own: Option<&GameEvidence>, reference: f64) -> f64 {
+        let Some(stat) = self.traits.get(key) else {
+            return 0.0;
+        };
+        match own {
+            None => stat.strength,
+            Some(own) => stat.strength_from(stat.weighted - own.contribution(key), reference),
+        }
     }
 
     /// The played games most like the candidate, best first.
@@ -667,7 +933,7 @@ impl TasteModel {
         }
         let remembered = likes.len();
         for stat in self.traits.values() {
-            if self.winning_rule(&stat.name).is_some() {
+            if self.is_remembered(&stat.name) {
                 continue;
             }
             let entry = history_affinity(stat);
@@ -700,16 +966,20 @@ impl TasteModel {
         let governed = self
             .traits
             .values()
-            .filter(|stat| stat.games > 0 && self.winning_rule(&stat.name) == Some(index))
+            .filter(|stat| stat.games > 0 && self.rule_for_trait(&stat.name) == Some(index))
             .max_by(|a, b| {
                 a.weighted
                     .total_cmp(&b.weighted)
                     .then_with(|| b.name.cmp(&a.name))
             });
         let history = governed.map_or(0.0, TraitStat::affinity);
+        // The profile shows stated preferences on its own fixed scale
+        // (−1, −0.6, 0.6, 1); the values used inside a fit differ.
         let score = match rule.sentiment {
-            Sentiment::Like => LIKE_VALUE.max(history),
-            other => sentiment_value(other),
+            Sentiment::Love => 1.0,
+            Sentiment::Like => PROFILE_LIKE_SCORE.max(history),
+            Sentiment::Dislike => -PROFILE_LIKE_SCORE,
+            Sentiment::Avoid => -1.0,
         };
         let mut entry = governed.map_or_else(
             || TraitAffinity {
@@ -768,6 +1038,8 @@ impl TasteModel {
 /// Running sums of one candidate's fit.
 #[derive(Default)]
 struct FitTally {
+    /// Strength a trait scored from history is measured against.
+    expected: f64,
     numerator: f64,
     denominator: f64,
     /// `(contribution, name, memories)` of traits scored from history.
@@ -780,12 +1052,16 @@ struct FitTally {
 }
 
 impl FitTally {
-    fn add_observed(&mut self, candidate: &AppTrait, model: &TasteModel) {
-        let stat = model.traits.get(&candidate.key);
-        let strength = stat.map_or(0.0, |s| s.strength);
-        let weight = candidate.weight * model.info(&candidate.key);
-        self.numerator += weight * strength;
+    fn add_observed(&mut self, candidate: &AppTrait, strength: f64, stat: Option<&TraitStat>) {
+        let info = informativeness(&candidate.key);
+        let weight = candidate.weight * info * info;
+        self.numerator += weight * (strength - self.expected);
         self.denominator += weight;
+        // Generic traits count (a little) but are never given as a reason:
+        // "shares Indie, Singleplayer" explains nothing.
+        if info < SPECIFIC_INFO {
+            return;
+        }
         let memories = match stat {
             Some(s) if strength >= LIKED_TRAIT_MIN => s.boosted_by.clone(),
             Some(s) if strength <= DISLIKED_TRAIT_MAX => s.penalty_memory.iter().cloned().collect(),
@@ -795,8 +1071,7 @@ impl FitTally {
             .push((weight * strength, candidate.name.clone(), memories));
     }
 
-    fn add_matched(&mut self, rule: usize, candidate: &AppTrait, model: &TasteModel) {
-        let strength = model.traits.get(&candidate.key).map_or(0.0, |s| s.strength);
+    fn add_matched(&mut self, rule: usize, candidate: &AppTrait, strength: f64) {
         let entry = self
             .matched
             .entry(rule)
@@ -812,6 +1087,7 @@ impl FitTally {
             score: 50,
             unblocked_score: 50,
             known: false,
+            thin: false,
             liked_traits: Vec::new(),
             disliked_traits: Vec::new(),
             memory_ids: Vec::new(),
@@ -855,6 +1131,7 @@ impl FitTally {
         fit.memory_ids.dedup();
 
         fit.known = self.denominator > 0.0;
+        fit.thin = fit.known && fit.memory_effects.is_empty() && self.denominator < THIN_FIT_MASS;
         if fit.known {
             fit.score = fit_score(self.numerator, self.denominator);
             fit.unblocked_score = fit_score(
@@ -886,7 +1163,7 @@ impl FitTally {
 
 /// Maps the weighted sums of a candidate onto the 0..=100 fit scale.
 fn fit_score(numerator: f64, denominator: f64) -> u8 {
-    let mean = numerator / (denominator.max(0.0) + SHRINKAGE);
+    let mean = numerator / denominator.max(MIN_FIT_MASS);
     text::score(50.0 + 50.0 * (FIT_GAIN * mean).tanh())
 }
 
@@ -945,11 +1222,17 @@ fn compile_memories(
             _ => {}
         }
     }
+    // Several live memories may name the same subject (a temporary one
+    // shadowing a lasting one): only the most recently updated counts.
+    // `rules` is oldest first here, so the last of each subject is kept.
+    let mut latest: BTreeMap<String, TasteRule> = BTreeMap::new();
+    for rule in rules {
+        latest.insert(rule.matcher.canonical().to_owned(), rule);
+    }
+    let mut rules: Vec<TasteRule> = latest.into_values().collect();
     rules.sort_by(|a, b| {
-        b.matcher
-            .specificity()
-            .cmp(&a.matcher.specificity())
-            .then_with(|| severity(b.sentiment).cmp(&severity(a.sentiment)))
+        severity(b.sentiment)
+            .cmp(&severity(a.sentiment))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.memory_id.cmp(&b.memory_id))
     });
@@ -1037,7 +1320,7 @@ fn accumulate(
             let stat = traits
                 .entry(source.key.clone())
                 .or_insert_with(|| TraitStat::new(source));
-            stat.weighted += game.evidence * source.weight;
+            stat.weighted += game.evidence * source.weight * source.weight;
             stat.evidence += game.evidence;
             stat.games += 1;
             stat.minutes += u64::from(game.game.playtime_minutes);
@@ -1054,7 +1337,6 @@ fn apply_dislikes(
     traits: &mut BTreeMap<String, TraitStat>,
     games: &[GameEvidence],
     feedback: &BTreeMap<AppId, Feedback>,
-    evidence_games: u32,
 ) {
     for game in games.iter().filter(|g| g.is_game) {
         let Some(disliked) = feedback
@@ -1068,11 +1350,9 @@ fn apply_dislikes(
             .iter()
             .filter(|t| t.kind == TraitKind::Tag && t.weight > 0.0);
         for tag in tags {
-            let stat = traits.entry(tag.key.clone()).or_insert_with(|| {
-                let mut stat = TraitStat::new(tag);
-                stat.info = informativeness(&tag.key, 0, evidence_games);
-                stat
-            });
+            let stat = traits
+                .entry(tag.key.clone())
+                .or_insert_with(|| TraitStat::new(tag));
             let unprotected = (1.0 - stat.evidence / PROTECTING_EVIDENCE).max(0.0);
             let penalty = DISLIKED_GAME_PENALTY * tag.weight * stat.info * unprotected;
             if penalty > 0.0 {
@@ -1227,18 +1507,28 @@ mod tests {
     }
 
     #[test]
-    fn playtime_has_diminishing_returns() {
+    fn playtime_spans_a_wide_scale_and_is_bounded() {
         assert_eq!(playtime_evidence(0), 0.0);
-        assert_eq!(playtime_evidence(29), 0.0, "under 30 minutes is no signal");
+        assert_eq!(playtime_evidence(119), 0.0, "under two hours is backlog");
         let two_hours = playtime_evidence(120);
-        assert!(two_hours > 0.2 && two_hours < 0.3, "{two_hours}");
+        assert!(two_hours > 0.0 && two_hours < 0.1, "{two_hours}");
         assert!((playtime_evidence(100 * 60) - 1.0).abs() < 1e-9);
-        assert_eq!(playtime_evidence(5_000 * 60), MAX_PLAYTIME_EVIDENCE);
-        // Doubling hours adds less each time.
-        let step1 = playtime_evidence(20 * 60) - playtime_evidence(10 * 60);
-        let step2 = playtime_evidence(40 * 60) - playtime_evidence(20 * 60);
-        assert!(step1 > 0.0 && (step1 - step2).abs() < 0.02);
-        assert!(playtime_evidence(200 * 60) - playtime_evidence(100 * 60) < 0.2);
+        // Hundreds of hours dominate a dozen: 400 h count more than ten
+        // times as much as 12 h, and 4,000 h about twice as much again.
+        let dozen = playtime_evidence(12 * 60);
+        let hundreds = playtime_evidence(400 * 60);
+        let thousands = playtime_evidence(4_000 * 60);
+        assert!(hundreds > 10.0 * dozen, "{hundreds} {dozen}");
+        assert!(thousands > 1.8 * hundreds && thousands < 2.2 * hundreds);
+        assert_eq!(playtime_evidence(u32::MAX), MAX_PLAYTIME_EVIDENCE);
+        // Monotonic, without a jump where the curve changes at 100 hours.
+        let mut previous = 0.0;
+        for minutes in (0..=600 * 60).step_by(30) {
+            let evidence = playtime_evidence(minutes);
+            assert!(evidence >= previous, "{minutes}");
+            assert!(evidence - previous < 0.1, "{minutes}");
+            previous = evidence;
+        }
     }
 
     #[test]
@@ -1259,10 +1549,167 @@ mod tests {
     }
 
     #[test]
-    fn generic_trait_keys_are_canonical() {
-        for key in GENERIC_TRAITS {
+    fn catalogue_share_keys_are_canonical_and_shares_are_sane() {
+        for (index, (key, share)) in CATALOGUE_SHARE.iter().enumerate() {
             assert_eq!(&crate::traits::canonical(key), key);
+            assert!(*share > RARE_SHARE && *share < 1.0, "{key}");
+            assert!(
+                CATALOGUE_SHARE[..index]
+                    .iter()
+                    .all(|(other, _)| other != key),
+                "{key} is listed twice"
+            );
         }
+    }
+
+    #[test]
+    fn informativeness_follows_catalogue_rarity() {
+        // As the store spells them, through the same canonical form.
+        let info = |name: &str| informativeness(&crate::traits::canonical(name));
+        assert_eq!(info("Grand Strategy"), 1.0);
+        assert_eq!(info("Some Studio"), 1.0);
+        assert!(info("Indie") < 0.15 && info("Singleplayer") < 0.2);
+        assert!(info("Single-player") < 0.2, "the store feature too");
+        assert!(info("Action") < 0.3 && info("Casual") < 0.3);
+        assert!(info("Strategy") >= SPECIFIC_INFO && info("Strategy") < 0.5);
+        assert!(info("Pixel Graphics") > 0.5 && info("Pixel Graphics") < 0.7);
+        assert!(info("Difficult") > 0.75);
+        assert!(info("Indie") < info("Action") && info("Action") < info("RPG"));
+        assert!(info("RPG") < info("Horror") && info("Horror") < info("Souls-like"));
+    }
+
+    #[test]
+    fn generic_tags_neither_carry_nor_dilute_a_fit() {
+        const GENERIC: &[&str] = &["Action", "Indie", "Adventure", "Singleplayer", "Casual"];
+        // A souls fan whose games also carry the usual generic tags.
+        let tags: Vec<&str> = SOULS.iter().chain(GENERIC).copied().collect();
+        let (games, mut apps) = souls_fan();
+        for app in &mut apps {
+            app.tags = tags.iter().map(|t| (*t).to_owned()).collect();
+        }
+        let model = TasteModel::build(&games, &apps, &[], NOW);
+        // Shovelware that shares every generic tag and nothing else.
+        let shovelware = model.score(&store_app(60, "Asset Flip", GENERIC));
+        assert!(shovelware.known && shovelware.thin);
+        assert!(
+            (48..=56).contains(&shovelware.score),
+            "{}",
+            shovelware.score
+        );
+        assert!(shovelware.liked_traits.is_empty(), "nothing to point to");
+        // A true genre match, with or without the generic tail.
+        let bare = model.score(&store_app(61, "Ember", &SOULS[..4]));
+        let tailed = model.score(&store_app(62, "Ember II", &tags));
+        assert!(!bare.thin && !tailed.thin);
+        assert!(
+            bare.score >= 90 && tailed.score >= 90,
+            "{} {}",
+            bare.score,
+            tailed.score
+        );
+        assert!(
+            bare.score.abs_diff(tailed.score) <= 3,
+            "the tail dilutes nothing"
+        );
+        assert!(bare.score >= shovelware.score + 35);
+        // A specific genre the user has no history with, with the same
+        // generic tail, is not lifted by the tail either.
+        let other: Vec<&str> = ["Tower Defense", "Hidden Object"]
+            .iter()
+            .chain(GENERIC)
+            .copied()
+            .collect();
+        let unrelated = model.score(&store_app(63, "Filler", &other));
+        // Just under the midpoint: with four played games, never having
+        // played a genre says little, but not nothing.
+        assert!((44..=50).contains(&unrelated.score), "{}", unrelated.score);
+        assert!(
+            !unrelated
+                .liked_traits
+                .iter()
+                .any(|t| GENERIC.contains(&t.as_str()))
+        );
+    }
+
+    #[test]
+    fn a_candidate_needs_evidence_on_several_informative_traits() {
+        let (games, apps) = souls_fan();
+        let model = TasteModel::build(&games, &apps, &[], NOW);
+        let one_tag = model.score(&store_app(60, "Coincidence", &["Souls-like"]));
+        let full = model.score(&store_app(61, "Ember", SOULS));
+        assert!(one_tag.thin, "one shared tag is thin evidence");
+        assert!(one_tag.score < 80 && one_tag.score + 10 <= full.score);
+        assert!(!full.thin);
+    }
+
+    #[test]
+    fn strength_follows_where_the_hours_went() {
+        // 600 hours of grand strategy, a dozen hours each of two others.
+        let games = vec![
+            played(1, "Empire", 400, 0),
+            played(2, "Crown", 200, 0),
+            played(3, "Sprint", 12, 0),
+            played(4, "Maze", 12, 0),
+        ];
+        let apps = vec![
+            store_app(1, "Empire", &["Grand Strategy", "Historical"]),
+            store_app(2, "Crown", &["Grand Strategy", "Medieval"]),
+            store_app(3, "Sprint", &["Racing", "Arcade"]),
+            store_app(4, "Maze", &["Tower Defense", "Casual"]),
+        ];
+        let model = TasteModel::build(&games, &apps, &[], NOW);
+        assert!(strength(&model, "grandstrategy") > 0.9);
+        assert!(strength(&model, "racing") < 0.15);
+        assert!(strength(&model, "towerdefense") < 0.15);
+        let profile = model.profile(library::stats(&games), true, 10);
+        assert_eq!(profile.likes[0].name, "Grand Strategy");
+        assert!(profile.likes[0].score > 0.9);
+        let racing = profile.likes.iter().find(|l| l.name == "Racing");
+        assert!(racing.is_none_or(|l| l.score < 0.15), "{racing:?}");
+        // A new grand strategy game is a strong match; a tower defense
+        // game the user tried for an evening is not.
+        let strategy = model.score(&store_app(
+            60,
+            "Throne",
+            &["Grand Strategy", "Medieval", "Historical"],
+        ));
+        let filler = model.score(&store_app(
+            61,
+            "Lanes",
+            &["Tower Defense", "Casual", "Strategy"],
+        ));
+        assert!(strategy.score >= 85, "{}", strategy.score);
+        assert!(filler.score <= 60, "{}", filler.score);
+    }
+
+    #[test]
+    fn a_game_is_never_evidence_for_itself() {
+        let (mut games, mut apps) = souls_fan();
+        games.push(played(9, "Acre", 300, 0));
+        apps.push(store_app(9, "Acre", FARM));
+        let with = TasteModel::build(&games, &apps, &[], NOW);
+        let without = TasteModel::build(&games[..4], &apps[..4], &[], NOW);
+        // 300 hours in the one farming game do not make it fit itself.
+        let own = with.score(&apps[4]);
+        assert_eq!(own.score, without.score(&apps[4]).score);
+        assert!(own.score <= 55, "{}", own.score);
+        assert!(own.liked_traits.is_empty());
+        // The same holds for one of several: scoring Ash uses the other
+        // three souls-likes only.
+        let three = TasteModel::build(&games[1..4], &apps[1..4], &[], NOW);
+        assert_eq!(without.score(&apps[0]).score, three.score(&apps[0]).score);
+        // A game played for under two hours is backlog, not evidence.
+        let mut barely = games[..4].to_vec();
+        barely.push(owned(20, "Tried", 110));
+        let mut barely_apps = apps[..4].to_vec();
+        barely_apps.push(store_app(20, "Tried", FARM));
+        let model = TasteModel::build(&barely, &barely_apps, &[], NOW);
+        assert_eq!(model.evidence_games(), 4);
+        assert_eq!(strength(&model, "farmingsim"), 0.0);
+        assert_eq!(
+            model.score(&barely_apps[4]).score,
+            without.score(&barely_apps[4]).score
+        );
     }
 
     #[test]
@@ -1276,16 +1723,19 @@ mod tests {
 
     #[test]
     fn breadth_beats_a_single_outlier() {
-        // 800 hours in one game against the same 800 hours over eight games.
-        let outlier = vec![played(1, "One", 800, 0)];
-        let outlier_apps = vec![store_app(1, "One", &["Roguelike"])];
-        let broad: Vec<OwnedGame> = (1..=8).map(|i| played(i, "Many", 100, 0)).collect();
-        let broad_apps: Vec<StoreApp> = (1..=8)
-            .map(|i| store_app(i, "Many", &["Roguelike"]))
-            .collect();
-        let single = TasteModel::build(&outlier, &outlier_apps, &[], NOW);
-        let many = TasteModel::build(&broad, &broad_apps, &[], NOW);
-        assert!(strength(&many, "roguelike") > strength(&single, "roguelike") + 0.3);
+        // 800 hours in one game against the same 800 hours over eight
+        // games, in one library. Strength is relative to the strongest
+        // trait, so the comparison is made inside one model.
+        let mut games = vec![played(1, "One", 800, 0)];
+        let mut apps = vec![store_app(1, "One", &["Roguelike"])];
+        for id in 2..=9 {
+            games.push(played(id, "Many", 100, 0));
+            apps.push(store_app(id, "Many", &["Tactics"]));
+        }
+        let model = TasteModel::build(&games, &apps, &[], NOW);
+        let (broad, single) = (&model.traits["tactic"], &model.traits["roguelike"]);
+        assert!(broad.weighted > 2.0 * single.weighted);
+        assert!(broad.strength > single.strength + 0.2);
     }
 
     #[test]
@@ -1300,7 +1750,7 @@ mod tests {
     }
 
     #[test]
-    fn traits_on_most_of_the_library_are_damped() {
+    fn traits_on_most_of_the_catalogue_are_damped() {
         // Twenty games all tagged Singleplayer; five of them are Roguelikes.
         let games: Vec<OwnedGame> = (1..=20).map(|i| played(i, "g", 40, 0)).collect();
         let apps: Vec<StoreApp> = (1..=20)
@@ -1368,8 +1818,25 @@ mod tests {
         assert!(!empty.is_usable());
         assert_eq!(empty.score(&store_app(1, "x", SOULS)).score, 50);
 
+        // One game played for fifty hours is too thin to judge by.
         let (games, apps) = souls_fan();
-        assert!(!TasteModel::build(&games[..2], &apps, &[], NOW).is_usable());
+        let mut one = games[..1].to_vec();
+        one[0].playtime_minutes = 50 * 60;
+        let thin = TasteModel::build(&one, &apps, &[], NOW);
+        assert!(!thin.is_usable() && !thin.is_narrow());
+
+        // Two well-played games are a usable but narrow profile. (They
+        // used to count as unusable; a profile that rests on real play is
+        // now used and described as narrow instead of being discarded.)
+        let two = TasteModel::build(&games[..2], &apps, &[], NOW);
+        assert!(two.is_usable() && two.is_narrow());
+        assert!(!TasteModel::build(&games, &apps, &[], NOW).is_narrow());
+
+        // Thousands of hours in a single game: usable, and narrow.
+        let mut addict = games[..1].to_vec();
+        addict[0].playtime_minutes = 4_000 * 60;
+        let model = TasteModel::build(&addict, &apps, &[], NOW);
+        assert!(model.is_usable() && model.is_narrow());
 
         // Twenty games idled for twenty minutes each are no evidence.
         let idle: Vec<OwnedGame> = (1..=20).map(|i| owned(i, "idle", 20)).collect();
@@ -1487,7 +1954,7 @@ mod tests {
     }
 
     #[test]
-    fn the_more_specific_memory_wins() {
+    fn a_narrower_nested_memory_replaces_the_broader_one() {
         let memories = [
             taste("broad", "horror", Sentiment::Avoid),
             taste("narrow", "survival horror", Sentiment::Love),
@@ -1496,10 +1963,141 @@ mod tests {
         let narrow = model.score(&store_app(1, "Dread", &["Survival Horror", "Crafting"]));
         assert!(narrow.blocked.is_none());
         assert!(narrow.score > 60);
-        let both = model.score(&store_app(2, "Fear", &["Horror", "Survival Horror"]));
+        assert_eq!(narrow.memory_ids, [MemoryId("narrow".into())]);
+        // A survival horror game usually carries the plain "Horror" tag
+        // too. The narrower statement is about exactly this kind of game,
+        // so it decides. (Before, the broad avoid still blocked here,
+        // which made "I avoid horror but love survival horror"
+        // unusable for nearly every survival horror game.)
+        let both = model.score(&store_app(
+            2,
+            "Fear",
+            &["Horror", "Survival Horror", "Gore"],
+        ));
+        assert!(both.blocked.is_none());
+        assert_eq!(both.memory_ids, [MemoryId("narrow".into())]);
+        assert_eq!(both.liked_traits, ["Survival Horror"]);
+        assert!(both.disliked_traits.is_empty());
+        // Any other horror game is still blocked.
+        for tags in [
+            &["Horror", "Crafting"][..],
+            &["Psychological Horror", "Survival"],
+        ] {
+            let fit = model.score(&store_app(3, "Dark", tags));
+            assert_eq!(
+                fit.blocked.map(|b| b.memory_id),
+                Some(MemoryId("broad".into())),
+                "{tags:?}"
+            );
+        }
+        // The other way round: a narrower avoid inside a broader love.
+        let memories = [
+            taste("broad", "horror", Sentiment::Love),
+            taste("narrow", "survival horror", Sentiment::Avoid),
+        ];
+        let model = TasteModel::build(&[], &[], &memories, NOW);
+        let fit = model.score(&store_app(2, "Fear", &["Horror", "Survival Horror"]));
         assert_eq!(
-            both.blocked.map(|b| b.memory_id),
-            Some(MemoryId("broad".into()))
+            fit.blocked.map(|b| b.memory_id),
+            Some(MemoryId("narrow".into()))
+        );
+        let plain = model.score(&store_app(3, "Dark", &["Horror", "Gore"]));
+        assert!(plain.blocked.is_none() && plain.score > 60);
+    }
+
+    #[test]
+    fn an_avoid_is_never_bypassed_by_an_unrelated_longer_subject() {
+        // "online" and "co-op" both match "Online Co-op"; neither is
+        // nested in the other, so the avoid stands whatever its length.
+        for (liked, sentiment) in [
+            ("online", Sentiment::Like),
+            ("online", Sentiment::Love),
+            ("multiplayer online", Sentiment::Love),
+        ] {
+            let memories = [
+                taste("avoid", "co-op", Sentiment::Avoid),
+                taste("like", liked, sentiment),
+            ];
+            let model = TasteModel::build(&[], &[], &memories, NOW);
+            let mut app = store_app(1, "Squad", &["Shooter", "Multiplayer Online Co-op"]);
+            app.features = vec!["Online Co-op".into()];
+            let fit = model.score(&app);
+            assert_eq!(
+                fit.blocked.map(|b| b.memory_id),
+                Some(MemoryId("avoid".into())),
+                "{liked}"
+            );
+            assert!(fit.score < 50, "{liked}: {}", fit.score);
+        }
+        // A long avoided subject against a short loved one, same trait.
+        let memories = [
+            taste("avoid", "horror", Sentiment::Avoid),
+            taste("love", "survival", Sentiment::Love),
+        ];
+        let model = TasteModel::build(&[], &[], &memories, NOW);
+        let fit = model.score(&store_app(1, "Dread", &["Survival Horror"]));
+        assert_eq!(
+            fit.blocked.map(|b| b.memory_id),
+            Some(MemoryId("avoid".into()))
+        );
+    }
+
+    #[test]
+    fn a_dislike_is_not_turned_into_a_reason_by_an_unrelated_like() {
+        let memories = [
+            taste("dislike", "co-op", Sentiment::Dislike),
+            taste("like", "online", Sentiment::Love),
+        ];
+        let model = TasteModel::build(&[], &[], &memories, NOW);
+        let fit = model.score(&store_app(1, "Squad", &["Online Co-op", "Shooter"]));
+        assert_eq!(fit.disliked_traits, ["Online Co-op"]);
+        assert!(fit.liked_traits.is_empty());
+        assert!(fit.score < 50, "{}", fit.score);
+        assert_eq!(fit.memory_effects.len(), 1);
+        assert_eq!(fit.memory_effects[0].sentiment, Sentiment::Dislike);
+        // On a game where only the liked subject matches, it counts.
+        let online = model.score(&store_app(2, "Arena", &["Online PvP", "Shooter"]));
+        assert_eq!(online.liked_traits, ["Online PvP"]);
+    }
+
+    #[test]
+    fn of_several_live_memories_on_one_subject_the_newest_counts() {
+        let (games, apps) = souls_fan();
+        let ember = store_app(50, "Ember", SOULS);
+        let lasting = taste("lasting", "Souls-like", Sentiment::Love);
+        let mut temporary = taste("temporary", "souls like", Sentiment::Avoid);
+        temporary.created_at = NOW - 50;
+        temporary.updated_at = NOW - 50;
+        temporary.expires_at = Some(NOW + 1_000);
+        let memories = [lasting.clone(), temporary.clone()];
+        // While the temporary memory lives, it shadows the lasting one.
+        let model = TasteModel::build(&games, &apps, &memories, NOW);
+        let fit = model.score(&ember);
+        assert_eq!(
+            fit.blocked.as_ref().map(|b| &b.memory_id),
+            Some(&MemoryId("temporary".into()))
+        );
+        assert_eq!(fit.memory_ids, [MemoryId("temporary".into())]);
+        assert_eq!(
+            model
+                .profile(library::stats(&games), true, 10)
+                .memories_applied,
+            [MemoryId("temporary".into())]
+        );
+        // Once it has expired, the lasting one applies again.
+        let later = TasteModel::build(&games, &apps, &memories, NOW + 1_000);
+        let fit = later.score(&ember);
+        assert!(fit.blocked.is_none());
+        assert_eq!(fit.memory_ids, [MemoryId("lasting".into())]);
+        // Feedback on one game: the newest verdict counts too.
+        let mut old = feedback("old", 50, GameVerdict::NotInterested);
+        old.updated_at = NOW - 500;
+        let new = feedback("new", 50, GameVerdict::Liked);
+        let model = TasteModel::build(&games, &apps, &[new, old], NOW);
+        assert!(model.score(&ember).blocked.is_none());
+        assert_eq!(
+            model.feedback(AppId(50)).unwrap().1,
+            &MemoryId("new".into())
         );
     }
 

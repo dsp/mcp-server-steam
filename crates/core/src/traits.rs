@@ -150,12 +150,6 @@ impl SubjectMatcher {
         &self.canonical
     }
 
-    /// How specific the subject is; longer subjects name narrower traits.
-    /// Used to decide which of two matching memories wins.
-    pub fn specificity(&self) -> usize {
-        self.canonical.chars().count()
-    }
-
     /// True when the subject equals a run of whole words of `name`.
     pub fn matches(&self, name: &str) -> bool {
         if self.canonical.is_empty() {

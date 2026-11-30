@@ -271,6 +271,20 @@ enum Hidden {
     ZeroWidth,
 }
 
+/// Joins emoji into one glyph when it stands between two of them.
+const ZERO_WIDTH_JOINER: char = '\u{200D}';
+
+/// Variation selector 16: asks for the colourful form of the symbol
+/// before it.
+const EMOJI_STYLE: char = '\u{FE0F}';
+
+/// True for the symbols emoji sequences are built from: the pictograph
+/// blocks (including skin tones and regional indicators) and the older
+/// dingbats and miscellaneous symbols.
+fn is_pictograph(c: char) -> bool {
+    matches!(c, '\u{1F000}'..='\u{1FAFF}' | '\u{2600}'..='\u{27BF}' | '\u{2B00}'..='\u{2BFF}')
+}
+
 /// Classifies the characters that never belong in stored text as written.
 fn hidden(c: char) -> Option<Hidden> {
     match c {
@@ -305,9 +319,11 @@ fn hidden(c: char) -> Option<Hidden> {
 ///   they have no use in a preference statement and are how hidden
 ///   instructions are smuggled into stored text.
 /// - Zero-width and other invisible format characters are **removed**.
-///   They occur innocently (emoji sequences, text pasted from a web
-///   page), so the text is kept and only loses what nobody can see. An
-///   emoji joined by zero-width joiners falls apart into its parts.
+///   They occur innocently (text pasted from a web page), so the text is
+///   kept and only loses what nobody can see. The one exception is what
+///   an emoji is made of: a zero-width joiner between two pictographs
+///   and the emoji variation selector after one are kept, because there
+///   they change what is seen ("family" instead of three faces).
 /// - Control characters are rejected, except that a tab becomes a space
 ///   and, in multi-line text, line breaks of any kind become `\n`.
 /// - Whitespace is normalised: every other whitespace character becomes a
@@ -323,13 +339,30 @@ fn clean(raw: &str, what: &str, multiline: bool) -> Result<String, crate::Error>
         )))
     };
     let mut visible = String::with_capacity(raw.len());
-    for c in raw.chars() {
+    let mut previous: Option<char> = None;
+    let mut rest = raw.chars().peekable();
+    while let Some(c) = rest.next() {
         match hidden(c) {
             Some(Hidden::Tag) => return invalid("invisible Unicode tag characters"),
             Some(Hidden::Bidi) => return invalid("bidirectional override characters"),
-            Some(Hidden::ZeroWidth) => continue,
+            Some(Hidden::ZeroWidth) => {
+                let after_emoji = previous.is_some_and(|p| is_pictograph(p) || p == EMOJI_STYLE);
+                let part_of_emoji = match c {
+                    ZERO_WIDTH_JOINER => {
+                        after_emoji && rest.peek().is_some_and(|next| is_pictograph(*next))
+                    }
+                    EMOJI_STYLE => previous.is_some_and(is_pictograph),
+                    _ => false,
+                };
+                if part_of_emoji {
+                    visible.push(c);
+                    previous = Some(c);
+                }
+                continue;
+            }
             None => {}
         }
+        previous = Some(c);
         let line_break = matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}');
         if line_break && multiline {
             visible.push('\n');
@@ -453,6 +486,8 @@ pub fn validate_rule(rule: Rule) -> Result<Rule, crate::Error> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -592,12 +627,15 @@ mod tests {
         // Text made of nothing visible is empty.
         assert!(validate_text("\u{200B}\u{FEFF}\u{2060}").is_err());
         assert!(validate_rule(taste("\u{200B}\u{200D}")).is_err());
-        // An emoji sequence survives as its parts.
+        // What an emoji is made of stays: there the joiner is seen.
+        let family = "co-op with \u{1F468}\u{200D}\u{1F467} and \u{1F3F3}\u{FE0F}\u{200D}\u{1F308}";
+        assert_eq!(validate_text(family).ok().as_deref(), Some(family));
+        // A joiner or selector with a letter on either side is not.
         assert_eq!(
-            validate_text("co-op with \u{1F468}\u{200D}\u{1F467}")
+            validate_text("a\u{200D}\u{1F467} \u{1F467}\u{200D}b c\u{FE0F} \u{200D}\u{200D}")
                 .ok()
                 .as_deref(),
-            Some("co-op with \u{1F468}\u{1F467}")
+            Some("a\u{1F467} \u{1F467}b c")
         );
     }
 

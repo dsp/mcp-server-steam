@@ -307,6 +307,23 @@ impl PriceHistoryProvider for FakeSteam {
 /// A [`MemoryStore`] kept in process memory. It implements the same
 /// replacement and limit rules as the SQLite store, so it doubles as the
 /// reference behaviour for that store's tests.
+///
+/// # What saving replaces
+///
+/// Memories with the same key (the rule's dedup key, or the same text
+/// for a note) are about the same thing:
+///
+/// - a **lasting** memory (no expiry) replaces every older memory with
+///   its key, lasting or temporary;
+/// - a **temporary** memory (with an expiry) never replaces a lasting
+///   one: it is stored alongside and shadows it while it lives, because
+///   the engine lets the most recently updated live memory win. It
+///   replaces older temporary memories with its key, except one that
+///   expires later than it does, which also stays.
+///
+/// [`SavedMemory::replaced`] names a memory that was really removed: the
+/// lasting one when a lasting memory removed several, otherwise the most
+/// recently updated.
 pub struct InMemoryMemoryStore<C = FixedClock> {
     clock: C,
     next_id: AtomicU64,
@@ -377,12 +394,31 @@ impl<C: Clock> MemoryStore for InMemoryMemoryStore<C> {
         let list = all.entry(user).or_default();
 
         let key = new.rule.as_ref().map(|r| r.dedup_key());
-        let replaced_at = list.iter().position(|m| match (&key, &m.rule) {
+        let same_key = |m: &Memory| match (&key, &m.rule) {
             (Some(key), Some(rule)) => &rule.dedup_key() == key,
             (None, None) => m.text.eq_ignore_ascii_case(&text),
             _ => false,
+        };
+        // What the new memory makes obsolete; see the type's documentation.
+        let obsolete = |m: &Memory| match (new.expires_at, m.expires_at) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(new_expiry), Some(old_expiry)) => old_expiry <= new_expiry,
+        };
+        let (mut removed, kept): (Vec<Memory>, Vec<Memory>) = std::mem::take(list)
+            .into_iter()
+            .partition(|m| same_key(m) && obsolete(m));
+        *list = kept;
+        removed.sort_by(|a, b| {
+            // The lasting predecessor last (it is the one reported), then
+            // the most recently updated.
+            b.expires_at
+                .is_some()
+                .cmp(&a.expires_at.is_some())
+                .then_with(|| a.updated_at.cmp(&b.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
         });
-        let replaced = replaced_at.map(|i| list.remove(i));
+        let replaced = removed.pop();
         if replaced.is_none() && list.len() >= MAX_MEMORIES_PER_USER {
             return Err(Error::InvalidInput(format!(
                 "memory limit of {MAX_MEMORIES_PER_USER} reached; forget some first"
@@ -430,10 +466,14 @@ impl<C: Clock> MemoryStore for InMemoryMemoryStore<C> {
             updated.expires_at = expires_at;
         }
         if let Some(key) = updated.rule.as_ref().map(|r| r.dedup_key()) {
-            let clash = list
-                .iter()
-                .enumerate()
-                .any(|(i, m)| i != index && m.rule.as_ref().is_some_and(|r| r.dedup_key() == key));
+            // A temporary memory may sit next to a lasting one with the
+            // same key; two of the same kind may not.
+            let lasting = updated.expires_at.is_none();
+            let clash = list.iter().enumerate().any(|(i, m)| {
+                i != index
+                    && m.expires_at.is_none() == lasting
+                    && m.rule.as_ref().is_some_and(|r| r.dedup_key() == key)
+            });
             if clash {
                 return Err(Error::InvalidInput(
                     "another memory already covers this subject; update or forget that one".into(),
@@ -585,6 +625,8 @@ impl<C: Clock> KeyValueCache for InMemoryCache<C> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
     use crate::memory::{MemorySource, Rule, Sentiment};
 
@@ -634,6 +676,89 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(all.len(), 1);
+    }
+
+    fn taste(subject: &str, sentiment: Sentiment, expires_at: Option<UnixSeconds>) -> NewMemory {
+        NewMemory {
+            text: format!("{sentiment:?} {subject}"),
+            rule: Some(Rule::Taste {
+                subject: subject.to_owned(),
+                sentiment,
+            }),
+            source: MemorySource::Conversation,
+            expires_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_temporary_memory_shadows_a_lasting_one_instead_of_replacing_it() {
+        let store = InMemoryMemoryStore::default();
+        let user = test_user();
+        let now = 1_800_000_000;
+        let lasting = store
+            .save(user, taste("horror", Sentiment::Love, None))
+            .await
+            .unwrap();
+        let temporary = store
+            .save(user, taste("Horror", Sentiment::Avoid, Some(now + 100)))
+            .await
+            .unwrap();
+        assert_eq!(temporary.replaced, None, "nothing was removed");
+        let all = store.list(user, &MemoryFilter::default()).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|m| m.id == lasting.memory.id));
+
+        // A newer temporary one replaces the older temporary one only.
+        let newer = store
+            .save(user, taste("horror", Sentiment::Dislike, Some(now + 200)))
+            .await
+            .unwrap();
+        assert_eq!(
+            newer.replaced.map(|m| m.id),
+            Some(temporary.memory.id.clone())
+        );
+        // One that would expire earlier leaves the later-expiring one be.
+        let shorter = store
+            .save(user, taste("horror", Sentiment::Like, Some(now + 50)))
+            .await
+            .unwrap();
+        assert_eq!(shorter.replaced, None);
+        assert_eq!(
+            store
+                .list(user, &MemoryFilter::default())
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        // Either of a pair can still be edited.
+        let patch = MemoryPatch {
+            text: Some("edited".to_owned()),
+            rule: None,
+            expires_at: None,
+        };
+        assert!(
+            store
+                .update(user, &lasting.memory.id, patch)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // A new lasting memory replaces them all, and reports one that
+        // was really removed.
+        let fresh = store
+            .save(user, taste("horror", Sentiment::Like, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh.replaced.map(|m| m.id),
+            Some(lasting.memory.id),
+            "the lasting predecessor"
+        );
+        let all = store.list(user, &MemoryFilter::default()).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, fresh.memory.id);
     }
 
     #[tokio::test]

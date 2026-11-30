@@ -85,6 +85,7 @@ type Failure = Box<dyn Fn() -> Error + Send + Sync>;
 #[derive(Default)]
 struct Script {
     failure: Option<Failure>,
+    analysis_failure: Option<Failure>,
     delay: Option<Duration>,
     full_analysis_delay: Option<Duration>,
     taste_profile: Option<TasteProfile>,
@@ -116,9 +117,18 @@ impl StubAdvisor {
         self.script().failure = Some(Box::new(make));
     }
 
+    /// Makes every later taste analysis fail with the error `make` builds,
+    /// while every other call still succeeds: the library can be read, the
+    /// analysis of it goes wrong.
+    pub fn fail_analysis_with(&self, make: impl Fn() -> Error + Send + Sync + 'static) {
+        self.script().analysis_failure = Some(Box::new(make));
+    }
+
     /// Makes later calls succeed again.
     pub fn succeed(&self) {
-        self.script().failure = None;
+        let mut script = self.script();
+        script.failure = None;
+        script.analysis_failure = None;
     }
 
     /// Makes every later call wait this long before answering, to exercise
@@ -225,6 +235,10 @@ impl Advisor for StubAdvisor {
         progress: &dyn ProgressSink,
     ) -> Result<TasteProfile> {
         let failure = self.arrive(user, StubCall::TasteProfile(depth)).await;
+        let failure = failure.or_else(|| {
+            let script = self.script();
+            script.analysis_failure.as_ref().map(|make| make())
+        });
         if failure.is_some() {
             return self.leave(failure).map(|()| fixtures::taste_profile());
         }

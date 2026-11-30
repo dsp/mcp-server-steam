@@ -22,8 +22,19 @@ const PRIVACY_FIX: &str = "Steam > Profile > Edit Profile > Privacy Settings > s
 /// error page must not flood the model's context.
 const MAX_DETAIL_CHARS: usize = 200;
 
+/// Text another service sent, as an error message may repeat it.
 fn detail(text: &str) -> String {
-    let one_line = crate::render::clean(text);
+    cut(crate::render::clean(text))
+}
+
+/// A sentence this server or its domain composed (what is wrong with the
+/// arguments, what was not found). Its quotes are the server's own, around
+/// values that were sanitised where they were put in, so they stay.
+fn ours(text: &str) -> String {
+    cut(crate::render::one_line(text, MAX_DETAIL_CHARS + 1))
+}
+
+fn cut(one_line: String) -> String {
     if one_line.chars().count() <= MAX_DETAIL_CHARS {
         one_line
     } else {
@@ -44,11 +55,11 @@ pub fn tool_message(error: &Error) -> String {
         Error::NotFound(what) => format!(
             "Not found: {}. Check the id or spelling; search_games finds app ids and \
              list_memories lists memory ids.",
-            detail(what)
+            ours(what)
         ),
         Error::InvalidInput(what) => format!(
             "Invalid input: {}. Correct the arguments and call again.",
-            detail(what)
+            ours(what)
         ),
         Error::NotConfigured(what) => format!(
             "This server is missing configuration: {}. Tell the user what is missing; calling \
@@ -102,11 +113,113 @@ pub fn no_user_message() -> String {
 }
 
 /// The text of the error result for arguments that do not match the schema.
-pub fn invalid_arguments_message(tool: &str, problem: &dyn std::fmt::Display) -> String {
+///
+/// `path` is where in the arguments the problem is (`limit`,
+/// `rule.percent`, `games[1]`), empty for the arguments as a whole, and
+/// `problem` is the parser's sentence. The message names the parameter and
+/// says what was expected in JSON's words, not in those of the
+/// implementation: a model corrects "`limit`: expected a whole number", not
+/// "expected u32".
+pub fn invalid_arguments_message(tool: &str, path: &str, problem: &str) -> String {
+    let problem = plain_words(problem);
+    let located = if path.is_empty() || path == "." {
+        problem
+    } else {
+        format!("`{path}`: {problem}")
+    };
     format!(
         "Invalid arguments for {tool}: {}. Check the tool's input schema and call again.",
-        detail(&problem.to_string())
+        ours(&located)
     )
+}
+
+/// The parser's sentence in JSON's words. The parser says "invalid type:
+/// map, expected a sequence"; what a model can correct is "expected an
+/// array, got an object".
+pub(crate) fn plain_words(problem: &str) -> String {
+    // "<prefix><found>, expected <wanted>". What was expected is this
+    // server's own wording and holds no ", expected " of its own, so the
+    // last one is the boundary even when the value found is a string that
+    // holds one.
+    let parts = |prefix: &str| problem.strip_prefix(prefix)?.rsplit_once(", expected ");
+    if let Some((found, wanted)) = parts("invalid type: ") {
+        return format!(
+            "expected {}, got {}",
+            wanted_kind(wanted),
+            found_kind(found)
+        );
+    }
+    if let Some((found, wanted)) = parts("invalid value: ") {
+        return format!(
+            "expected {}, got {}",
+            wanted_kind(wanted),
+            found_value(found)
+        );
+    }
+    if let Some(rest) = problem.strip_prefix("unknown variant ") {
+        return format!("unknown value {rest}");
+    }
+    if let Some(rest) = problem.strip_prefix("unknown field ") {
+        let rest = rest.replace(", there are no fields", "; none are taken here");
+        return format!("unknown parameter {rest}");
+    }
+    if let Some(rest) = problem.strip_prefix("missing field ") {
+        return format!("missing required parameter {rest}");
+    }
+    problem.to_owned()
+}
+
+/// What the parser expected, where it names a Rust type instead of
+/// describing the value.
+fn wanted_kind(wanted: &str) -> &str {
+    match wanted {
+        "a sequence" => "an array",
+        "a map" => "an object",
+        "string or map" => "one of the listed strings",
+        "unit" | "option" => "null",
+        "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => {
+            "a whole number"
+        }
+        "f32" | "f64" => "a number",
+        _ if wanted.starts_with("struct ") => "an object",
+        _ if wanted.starts_with("enum ") => "one of the listed values",
+        _ => wanted,
+    }
+}
+
+/// The JSON type of the value the parser found, without the value.
+fn found_kind(found: &str) -> &str {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| found.starts_with(prefix));
+    if starts(&["boolean"]) {
+        "a boolean"
+    } else if starts(&["integer", "floating point", "number"]) {
+        "a number"
+    } else if starts(&["string", "character"]) {
+        "a string"
+    } else if starts(&["null", "unit", "Option"]) {
+        "null"
+    } else if starts(&["sequence", "array"]) {
+        "an array"
+    } else if starts(&["map", "object"]) {
+        "an object"
+    } else {
+        found
+    }
+}
+
+/// The value the parser found, without the parser's name for its type.
+fn found_value(found: &str) -> &str {
+    ["integer ", "floating point ", "boolean ", "string "]
+        .iter()
+        .find_map(|prefix| found.strip_prefix(prefix))
+        .map_or(found, |value| value.trim_matches('`'))
+}
+
+/// A URI as an error message may repeat it: the caller's text, so one
+/// line, printable and short.
+pub(crate) fn shown_uri(uri: &str) -> String {
+    const MAX_URI_CHARS: usize = 200;
+    crate::render::sanitize(uri, MAX_URI_CHARS)
 }
 
 /// The JSON-RPC error for a failed resource read.
@@ -114,6 +227,7 @@ pub fn invalid_arguments_message(tool: &str, problem: &dyn std::fmt::Display) ->
 /// `resource_not_found` is `-32002` in rmcp's model; the SDK rewrites it to
 /// `-32602` for 2026-07-28 peers, as that revision requires.
 pub fn resource_error(error: &Error, uri: &str) -> ErrorData {
+    let uri = shown_uri(uri);
     let data = Some(serde_json::json!({ "uri": uri }));
     match error {
         Error::NotFound(_) => {

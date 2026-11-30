@@ -468,7 +468,14 @@ async fn without_a_key_nothing_is_sent() {
     ];
     for outcome in outcomes {
         let err = outcome.expect("fails without a key");
-        assert!(matches!(err, Error::NotConfigured(_)), "{err:?}");
+        assert!(err.is_missing_steam_api_key(), "{err:?}");
+        // The failure says how to fix it.
+        let text = err.to_string();
+        assert!(text.contains("STEAM_API_KEY"), "{text}");
+        assert!(
+            text.contains("https://steamcommunity.com/dev/apikey"),
+            "{text}"
+        );
     }
     assert!(
         server

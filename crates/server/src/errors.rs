@@ -18,6 +18,11 @@ use crate::identity::NoUser;
 const PRIVACY_FIX: &str = "Steam > Profile > Edit Profile > Privacy Settings > set \"Game details\" \
                            to Public";
 
+/// What still works on a server without a Steam Web API key, so that the
+/// model does not give up on the store questions too.
+const STORE_TOOLS_NEED_NO_KEY: &str = " The store tools work without the key: search_games, \
+                                       get_game, get_buy_advice, find_deals and recommend_games.";
+
 /// Upstream messages are diagnostic detail, not content; a runaway HTML
 /// error page must not flood the model's context.
 const MAX_DETAIL_CHARS: usize = 200;
@@ -61,11 +66,17 @@ pub fn tool_message(error: &Error) -> String {
             "Invalid input: {}. Correct the arguments and call again.",
             ours(what)
         ),
-        Error::NotConfigured(what) => format!(
-            "This server is missing configuration: {}. Tell the user what is missing; calling \
-             again will not help until the operator sets it.",
-            detail(what)
-        ),
+        Error::NotConfigured(what) => {
+            let mut message = format!(
+                "This server is missing configuration: {}. Tell the user what is missing; calling \
+                 again will not help until the operator sets it.",
+                detail(what)
+            );
+            if error.is_missing_steam_api_key() {
+                message.push_str(STORE_TOOLS_NEED_NO_KEY);
+            }
+            message
+        }
         Error::Unauthorized(what) => format!(
             "The upstream service rejected this server's credentials ({}). The operator has to \
              check the configured API keys (STEAM_API_KEY, ITAD_API_KEY); calling again will not \
@@ -248,6 +259,25 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// The one configuration error a first-time user meets: it has to
+    /// name the variable, say where a key comes from, and arrive whole.
+    #[test]
+    fn a_missing_steam_key_names_the_variable_and_where_to_get_a_key() {
+        let message = tool_message(&Error::no_steam_api_key());
+        assert_eq!(
+            message,
+            "This server is missing configuration: no Steam Web API key is set, so the library, \
+             play history and wishlist cannot be read; set STEAM_API_KEY to a key from \
+             https://steamcommunity.com/dev/apikey and restart the server. Tell the user what is \
+             missing; calling again will not help until the operator sets it. The store tools \
+             work without the key: search_games, get_game, get_buy_advice, find_deals and \
+             recommend_games."
+        );
+        // Another missing setting does not promise the store tools.
+        let other = tool_message(&Error::NotConfigured("ITAD_API_KEY is not set".into()));
+        assert!(!other.contains("store tools"), "{other}");
+    }
 
     #[test]
     fn every_variant_says_what_to_do_next() {

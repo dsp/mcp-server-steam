@@ -43,7 +43,7 @@
 //! | [`Error::Upstream`] with a status | Steam answered with a failure or with something unusable |
 //! | [`Error::RateLimited`] | Steam said 429, or this server's own queue was too long ([`crate::http::throttled_by_own_queue`]) |
 //! | [`Error::Unauthorized`] | Steam rejected the API key |
-//! | [`Error::NotConfigured`] | there is no API key |
+//! | [`Error::NotConfigured`] | there is no API key ([`Error::no_steam_api_key`], which names the setting) |
 //! | [`Error::InvalidInput`] | the argument can never work |
 
 use std::collections::HashMap;
@@ -279,12 +279,7 @@ impl SteamWebApi {
     }
 
     fn get(&self, path: &str) -> Result<Request> {
-        let key = self.key.as_ref().ok_or_else(|| {
-            Error::NotConfigured(
-                "no Steam Web API key is configured, so Steam account data cannot be read"
-                    .to_owned(),
-            )
-        })?;
+        let key = self.key.as_ref().ok_or_else(Error::no_steam_api_key)?;
         Ok(Request::get(path).key_header(KEY_HEADER, Some(key)))
     }
 

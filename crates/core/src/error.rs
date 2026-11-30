@@ -25,7 +25,9 @@ pub enum Error {
     InvalidInput(String),
 
     /// A capability needs configuration that is absent (for example no
-    /// `STEAM_API_KEY`, or no IsThereAnyDeal key for price history).
+    /// `STEAM_API_KEY`, or no IsThereAnyDeal key for price history). The
+    /// text says what is missing and, where there is one, the setting
+    /// that provides it.
     #[error("not configured: {0}")]
     NotConfigured(String),
 
@@ -57,9 +59,44 @@ pub enum Error {
     Cancelled,
 }
 
+/// What is missing on a server without a Steam Web API key, and how to
+/// fix it. The text is read by the user, so it names the setting and
+/// where a key comes from.
+pub const NO_STEAM_API_KEY: &str = "no Steam Web API key is set, so the library, play history and wishlist cannot be read; set STEAM_API_KEY to a key from https://steamcommunity.com/dev/apikey and restart the server";
+
 impl Error {
+    /// What every lookup of account data fails with on a server without
+    /// a Steam Web API key (see [`NO_STEAM_API_KEY`]).
+    pub fn no_steam_api_key() -> Error {
+        Error::NotConfigured(NO_STEAM_API_KEY.to_owned())
+    }
+
+    /// True for [`Error::no_steam_api_key`].
+    pub fn is_missing_steam_api_key(&self) -> bool {
+        matches!(self, Error::NotConfigured(what) if what == NO_STEAM_API_KEY)
+    }
+
     /// True when retrying the same call later may succeed.
     pub fn is_transient(&self) -> bool {
         matches!(self, Error::RateLimited { .. } | Error::Upstream { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_steam_key_names_the_setting_and_where_to_get_a_key() {
+        let error = Error::no_steam_api_key();
+        assert!(error.is_missing_steam_api_key());
+        let text = error.to_string();
+        assert!(text.contains("STEAM_API_KEY"), "{text}");
+        assert!(
+            text.contains("https://steamcommunity.com/dev/apikey"),
+            "{text}"
+        );
+        assert!(!Error::NotConfigured("ITAD_API_KEY".into()).is_missing_steam_api_key());
+        assert!(!error.is_transient());
     }
 }

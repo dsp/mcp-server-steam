@@ -214,6 +214,7 @@ pub async fn build_services_with(config: &Config, overrides: Overrides) -> anyho
         clock.clone(),
         AdvisorConfig {
             default_region: config.region.clone(),
+            region_is_explicit: config.region_explicit,
             ..AdvisorConfig::default()
         },
     ));

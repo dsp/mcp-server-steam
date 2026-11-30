@@ -48,6 +48,24 @@ pub(crate) fn list<S: AsRef<str>>(names: &[S]) -> String {
         .join(", ")
 }
 
+/// A quantity with its unit, pluralised: "1 hour", "1.5 hours", "75 days".
+///
+/// Every sentence that names a count goes through this, so that nothing
+/// reads "1 hours".
+pub(crate) fn plural(value: f64, unit: &str) -> String {
+    if value == 1.0 {
+        format!("1 {unit}")
+    } else {
+        format!("{value} {unit}s")
+    }
+}
+
+/// Playtime for a sentence: "1 hour", "1.7 hours", "4,000 hours" is not
+/// attempted; fractional hours keep their one decimal.
+pub(crate) fn hours(value: f64) -> String {
+    plural(value, "hour")
+}
+
 /// Describes a span of time in the largest unit that reads naturally.
 pub(crate) fn span(seconds: i64) -> String {
     let days = seconds.max(0) / DAY;

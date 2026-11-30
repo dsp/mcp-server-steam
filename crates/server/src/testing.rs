@@ -774,9 +774,13 @@ pub mod fixtures {
                 priority: 1,
                 added_at: Some(day(2024, 6, 1)),
                 taste_score: Some(77),
+                blocked_reason: None,
+                cautions: Vec::new(),
+                memory_ids: Vec::new(),
             }],
             total: 42,
             on_sale: 5,
+            degraded: false,
             caveats: strings(&["Prices are for region DE."]),
         }
     }
@@ -790,8 +794,12 @@ pub mod fixtures {
                 at_historic_low: true,
                 seen_on: Some(StoreList::Specials),
                 reasons: strings(&["Half price", "Matches Action Roguelike"]),
+                cautions: Vec::new(),
+                memory_ids: Vec::new(),
             }],
+            excluded: Vec::new(),
             notes: memories().into_iter().filter(|m| m.id.0 == "m_5").collect(),
+            degraded: false,
             caveats: Vec::new(),
         }
     }
@@ -818,6 +826,7 @@ pub mod fixtures {
             }],
             notes: memories().into_iter().filter(|m| m.id.0 == "m_5").collect(),
             coverage: coverage(),
+            degraded: false,
             caveats: strings(&["Wishlist is private, so it was not searched."]),
         }
     }

@@ -26,12 +26,12 @@ use futures_util::stream::{self, StreamExt};
 
 use crate::advice::{AdviceInput, LibraryAccess, PriceHistoryStatus, advise};
 use crate::advisor::{Advisor, AnalysisDepth, NoProgress, ProgressSink};
-use crate::deals::{DealInput, deals, history_candidates, wishlist_view};
+use crate::deals::{DealInput, WishlistInput, deals, history_candidates, wishlist_view};
 use crate::ids::{AppId, SteamId};
-use crate::library::{self, by_name_then_id, is_backlog};
+use crate::library::{self, by_name_then_id};
 use crate::memory::{
     GameVerdict, Memory, MemoryFilter, MemoryId, MemoryPatch, NewMemory, RecommendationLogEntry,
-    RecommendationOutcome, Rule, SavedMemory, validate_rule, validate_text,
+    RecommendationOutcome, Rule, SavedMemory, sanitize_name, validate_rule, validate_text,
 };
 use crate::model::{
     AppKind, FeaturedLists, OwnedGame, Platforms, PriceHistory, Region, SearchHit, StoreApp,
@@ -44,7 +44,8 @@ use crate::output::{
 };
 use crate::ports::{Catalog, Clock, MemoryStore, PlayerData, PriceHistoryProvider};
 use crate::recommend::{
-    DISMISSED_WINDOW_SECONDS, RecommendInput, plan_candidates, recommend, review_share,
+    DISMISSED_WINDOW_SECONDS, PlanInput, RecommendInput, backlog_sample, plan_candidates,
+    recommend, review_share, wants_store, wants_wishlist,
 };
 use crate::taste::TasteModel;
 use crate::text::percent;
@@ -52,7 +53,7 @@ use crate::{Error, Result};
 
 /// Most games one `buy_advice` call may ask about. Each costs a price
 /// history lookup, and an answer about more games stops being advice.
-pub const MAX_ADVICE_APPS: usize = 10;
+pub const MAX_ADVICE_APPS: usize = 5;
 
 /// Most search results returned, whatever the caller asks for.
 pub const MAX_SEARCH_RESULTS: usize = 25;
@@ -72,8 +73,18 @@ const LOADING_MESSAGE: &str = "Loading store data";
 /// Tunables of [`SteamAdvisor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdvisorConfig {
-    /// Region used when the player's profile does not state a country.
+    /// The store region. When [`AdvisorConfig::region_is_explicit`] is
+    /// set it is used as it is; otherwise it is the fallback for players
+    /// whose profile does not state a country.
     pub default_region: Region,
+    /// True when the operator chose `default_region` deliberately (a
+    /// `--country` flag or its environment variable). An explicit region
+    /// wins over the country on the player's Steam profile, so that
+    /// prices are in the currency the operator asked for. Leave it false
+    /// when the region is merely a built-in default, and in hosted
+    /// multi-user mode, where each player's profile country is the right
+    /// choice.
+    pub region_is_explicit: bool,
     /// How many of the most played games a quick analysis looks at. The
     /// top 150 hold nearly all the hours of a typical library, and the
     /// rest add lookups without changing the profile.
@@ -95,6 +106,7 @@ impl Default for AdvisorConfig {
     fn default() -> Self {
         AdvisorConfig {
             default_region: Region::default(),
+            region_is_explicit: false,
             quick_analysis_games: 150,
             candidate_cap: 240,
             backlog_scan: 100,
@@ -121,6 +133,9 @@ struct Personal {
     owned: Vec<OwnedGame>,
     library: LibraryAccess,
     wishlist: Vec<WishlistItem>,
+    /// Why the library is empty although the user may have one, when the
+    /// reason is a failure rather than privacy.
+    library_failure: Option<Error>,
     /// Why the wishlist is empty although the user may have one.
     wishlist_failure: Option<Error>,
     memories: Vec<Memory>,
@@ -157,9 +172,44 @@ struct Fetched {
 impl Fetched {
     fn caveat(&self) -> Option<String> {
         self.failure.as_ref().map(|error| {
-            format!("Store data could not be loaded for some games ({error}); the answer is based on the rest.")
+            format!(
+                "Store pages could not be loaded for some games ({}); the answer is based on the rest.",
+                outage(error)
+            )
         })
     }
+
+    /// The failure, when it left nothing at all to work with.
+    fn total_failure(&mut self) -> Option<Error> {
+        if self.apps.is_empty() {
+            self.failure.take()
+        } else {
+            None
+        }
+    }
+}
+
+/// Why a source could not be loaded, in plain words. Caveats are read to
+/// the user, so they never carry transport details (URLs, DNS or TLS
+/// errors); those go to the log.
+fn outage(error: &Error) -> &'static str {
+    match error {
+        Error::RateLimited { .. } => "the service is limiting requests right now",
+        Error::Unauthorized(_) => "the configured credentials were rejected",
+        Error::NotConfigured(_) => "it is not configured on this server",
+        Error::Upstream { .. } => "the service did not answer properly",
+        Error::Storage(_) => "local storage failed",
+        Error::PrivateProfile => "it is private",
+        Error::NotFound(_) | Error::InvalidInput(_) | Error::Cancelled => "the request failed",
+    }
+}
+
+/// What to do when a store lookup comes back without an app. Today that
+/// means the app does not exist; every such decision goes through here so
+/// that a catalog that can tell "does not exist" from "could not be
+/// looked up" changes one place.
+fn absent_app(app: AppId) -> Error {
+    Error::NotFound(format!("app {app}"))
 }
 
 /// Separates "the data is missing" from "stop": cancellation propagates,
@@ -182,7 +232,8 @@ fn library_caveat(error: &Error) -> (LibraryAccess, String) {
         other => (
             LibraryAccess::Unavailable,
             format!(
-                "Your Steam library could not be loaded ({other}), so owned games and play history are unknown."
+                "Your Steam library could not be loaded ({}), so which games you own and what you play are unknown for this answer.",
+                outage(other)
             ),
         ),
     }
@@ -194,7 +245,8 @@ fn wishlist_caveat(error: &Error) -> String {
             "Your Steam wishlist is private, so wishlist games are not included.".to_owned()
         }
         other => format!(
-            "Your Steam wishlist could not be loaded ({other}), so wishlist games are not included."
+            "Your Steam wishlist could not be loaded ({}), so wishlist games are not included.",
+            outage(other)
         ),
     }
 }
@@ -260,23 +312,42 @@ impl SteamAdvisor {
         &self.config
     }
 
-    /// The store region for a user: the country on their profile when it
-    /// is public, with the configured language; otherwise the default.
-    async fn region(&self, user: SteamId) -> Region {
-        let country = self
-            .players
-            .player_summary(user)
-            .await
-            .ok()
-            .and_then(|summary| summary.country)
-            .and_then(|raw| country_code(&raw));
-        match country {
-            Some(country) => Region {
-                country,
-                language: self.config.default_region.language.clone(),
-            },
-            None => self.config.default_region.clone(),
+    /// The store region for a user, and a caveat when it is a fallback.
+    ///
+    /// An explicitly configured region always wins. Otherwise it is the
+    /// country on the player's profile when that is public, with the
+    /// configured language, and the default when the profile states
+    /// none. When the profile cannot be loaded the default is used and
+    /// the caveat says so; cancellation is never swallowed.
+    async fn region(&self, user: SteamId) -> Result<(Region, Option<String>)> {
+        let fallback = self.config.default_region.clone();
+        if self.config.region_is_explicit {
+            return Ok((fallback, None));
         }
+        let summary = match self.players.player_summary(user).await {
+            Ok(summary) => summary,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(error) => {
+                tracing::warn!(%error, "the player summary could not be loaded for the store region");
+                let caveat = format!(
+                    "Your Steam profile could not be loaded ({}), so prices are for the default store region {}.",
+                    outage(&error),
+                    fallback.country
+                );
+                return Ok((fallback, Some(caveat)));
+            }
+        };
+        let country = summary.country.and_then(|raw| country_code(&raw));
+        Ok(match country {
+            Some(country) => (
+                Region {
+                    country,
+                    language: fallback.language,
+                },
+                None,
+            ),
+            None => (fallback, None),
+        })
     }
 
     async fn active_memories(&self, user: SteamId) -> Result<Vec<Memory>> {
@@ -292,23 +363,35 @@ impl SteamAdvisor {
             self.players.wishlist(user),
             self.active_memories(user),
         );
+        let (region, region_caveat) = region?;
         let (owned, library_failure) = tolerate(owned)?;
         let (wishlist, wishlist_failure) = tolerate(wishlist)?;
         let mut caveats = Vec::new();
         let library = match &library_failure {
             None => LibraryAccess::Available,
             Some(error) => {
+                if !matches!(error, Error::PrivateProfile) {
+                    tracing::warn!(%error, "the Steam library could not be loaded");
+                }
                 let (access, caveat) = library_caveat(error);
                 caveats.push(caveat);
                 access
             }
         };
+        if let Some(error) = wishlist_failure
+            .as_ref()
+            .filter(|error| !matches!(error, Error::PrivateProfile))
+        {
+            tracing::warn!(%error, "the Steam wishlist could not be loaded");
+        }
         caveats.extend(wishlist_failure.as_ref().map(wishlist_caveat));
+        caveats.extend(region_caveat);
         Ok(Personal {
             region,
             owned,
             library,
             wishlist,
+            library_failure: library_failure.filter(|e| !matches!(e, Error::PrivateProfile)),
             wishlist_failure,
             memories: memories?,
             caveats,
@@ -391,16 +474,13 @@ impl SteamAdvisor {
         (ids.collect(), played.len() <= take)
     }
 
-    /// The newest backlog games, for "you already own something similar".
+    /// Backlog games to look up for "you already own something similar":
+    /// recent tries and games from series the user has played first, then
+    /// a selection of the rest that changes daily (see
+    /// [`backlog_sample`]). A large backlog is therefore sampled, not
+    /// scanned, and the sample is not simply the newest store entries.
     fn backlog_ids(&self, owned: &[OwnedGame]) -> Vec<AppId> {
-        let mut ids: Vec<AppId> = owned
-            .iter()
-            .filter(|g| is_backlog(g))
-            .map(|g| g.app_id)
-            .collect();
-        ids.sort_unstable_by(|a, b| b.cmp(a));
-        ids.truncate(self.config.backlog_scan);
-        ids
+        backlog_sample(owned, self.clock.now(), self.config.backlog_scan)
     }
 
     /// Price history for one app, with the reason when there is none.
@@ -430,15 +510,15 @@ impl SteamAdvisor {
         else {
             return Ok(rule);
         };
-        let region = self.region(user).await;
+        let (region, _) = self.region(user).await?;
         let app = self
             .catalog
             .app(app_id, &region)
             .await?
-            .ok_or_else(|| Error::NotFound(format!("app {app_id}")))?;
+            .ok_or_else(|| absent_app(app_id))?;
         Ok(Rule::GameFeedback {
             app_id,
-            name: app.name,
+            name: sanitize_name(&app.name),
             verdict,
         })
     }
@@ -446,10 +526,23 @@ impl SteamAdvisor {
     fn check_expiry(&self, expires_at: Option<UnixSeconds>) -> Result<()> {
         match expires_at {
             Some(at) if at <= self.clock.now() => Err(Error::InvalidInput(
-                "expires_at is in the past; omit it for a memory that does not expire".into(),
+                "the expiry must be in the future; leave it out for a memory that does not expire"
+                    .into(),
             )),
             _ => Ok(()),
         }
+    }
+}
+
+/// The app a rule turns down: feedback of "not interested" or "disliked".
+fn dismissed_app(rule: Option<&Rule>) -> Option<AppId> {
+    match rule {
+        Some(Rule::GameFeedback {
+            app_id,
+            verdict: GameVerdict::NotInterested | GameVerdict::Disliked,
+            ..
+        }) => Some(*app_id),
+        _ => None,
     }
 }
 
@@ -537,7 +630,7 @@ impl Advisor for SteamAdvisor {
             self.players.owned_games(user),
             self.active_memories(user),
         );
-        let (owned, memories) = (owned?, memories?);
+        let ((region, _), owned, memories) = (region?, owned?, memories?);
         let (ids, covers_all) = self.evidence_ids(&owned, &memories, depth);
         let fetched = self.fetch_apps(ids, &region, progress).await?;
         let complete = covers_all && fetched.failure.is_none();
@@ -561,7 +654,7 @@ impl Advisor for SteamAdvisor {
             )));
         }
         let limit = limit.clamp(1, MAX_SEARCH_RESULTS);
-        let region = self.region(user).await;
+        let (region, _) = self.region(user).await?;
         let (hits, owned, wishlist) = futures_util::join!(
             self.catalog.search(term, &region, limit),
             self.players.owned_games(user),
@@ -598,7 +691,7 @@ impl Advisor for SteamAdvisor {
             .catalog
             .app(app, &personal.region)
             .await?
-            .ok_or_else(|| Error::NotFound(format!("app {app}")))?;
+            .ok_or_else(|| absent_app(app))?;
         let (mut ids, _) =
             self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
         ids.extend(self.backlog_ids(&personal.owned));
@@ -666,7 +759,7 @@ impl Advisor for SteamAdvisor {
             .await?;
         let find = |id: &AppId| stores.iter().find(|store| store.app_id == *id);
         if let Some(unknown) = apps.iter().find(|id| find(id).is_none()) {
-            return Err(Error::NotFound(format!("app {unknown}")));
+            return Err(absent_app(*unknown));
         }
 
         let (mut ids, _) =
@@ -714,6 +807,7 @@ impl Advisor for SteamAdvisor {
                     items: Vec::new(),
                     total: 0,
                     on_sale: 0,
+                    degraded: false,
                     caveats: vec![
                         "Your Steam wishlist is private; make game details public in Steam's privacy settings to see it here."
                             .to_owned(),
@@ -726,11 +820,29 @@ impl Advisor for SteamAdvisor {
             self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
         let cap = self.config.candidate_cap;
         ids.extend(personal.wishlist.iter().take(cap).map(|w| w.app_id));
-        let fetched = self.fetch_apps(ids, &personal.region, &NoProgress).await?;
+        let mut fetched = self.fetch_apps(ids, &personal.region, &NoProgress).await?;
+        // The wishlist itself loaded; without a single store page there is
+        // still nothing to show.
+        if !personal.wishlist.is_empty()
+            && let Some(error) = fetched.total_failure()
+        {
+            return Err(error);
+        }
         let now = self.clock.now();
         let taste = TasteModel::build(&personal.owned, &fetched.apps, &personal.memories, now);
         let considered = &personal.wishlist[..personal.wishlist.len().min(cap)];
-        let mut view = wishlist_view(considered, &personal.owned, &fetched.apps, &taste, limit);
+        let mut view = wishlist_view(&WishlistInput {
+            wishlist: considered,
+            owned: &personal.owned,
+            apps: &fetched.apps,
+            taste: &taste,
+            memories: &personal.memories,
+            now,
+            limit,
+        });
+        // The list and its prices are worth showing without the library;
+        // the personal parts (ownership, taste fit) are then unknown.
+        view.degraded = personal.library_failure.is_some() || fetched.failure.is_some();
         view.total = personal.wishlist.len() as u32;
         if considered.len() < personal.wishlist.len() {
             view.caveats.push(format!(
@@ -744,11 +856,31 @@ impl Advisor for SteamAdvisor {
     }
 
     async fn deals(&self, user: SteamId, request: &DealRequest) -> Result<DealSet> {
-        let personal = self.personal(user).await?;
+        let mut personal = self.personal(user).await?;
+        // Without the library, deals for games the user owns could not be
+        // told apart from the rest: no answer is better than that one.
+        if let Some(error) = personal.library_failure.take() {
+            return Err(error);
+        }
         let mut caveats = personal.caveats.clone();
-        let featured = self
+        let (featured, featured_failure) = self
             .featured(&personal.region, request.include_store, &mut caveats)
             .await?;
+        let wishlist_failure = personal
+            .wishlist_failure
+            .take()
+            .filter(|error| request.include_wishlist && !matches!(error, Error::PrivateProfile));
+        let mut degraded = wishlist_failure.is_some() || featured_failure.is_some();
+        // Every source that was asked for failed: that is an error, not an
+        // empty list of deals.
+        let wishlist_down = !request.include_wishlist || wishlist_failure.is_some();
+        let store_down = !request.include_store || featured_failure.is_some();
+        if wishlist_down
+            && store_down
+            && let Some(error) = wishlist_failure.or(featured_failure)
+        {
+            return Err(error);
+        }
 
         let owned: BTreeSet<AppId> = personal.owned.iter().map(|g| g.app_id).collect();
         let wished = personal.wishlist.iter().map(|w| w.app_id);
@@ -759,8 +891,14 @@ impl Advisor for SteamAdvisor {
             .take(self.config.candidate_cap);
         let (mut ids, _) =
             self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
+        let candidates: Vec<AppId> = candidates.collect();
+        let any_candidates = !candidates.is_empty();
         ids.extend(candidates);
-        let fetched = self.fetch_apps(ids, &personal.region, &NoProgress).await?;
+        let mut fetched = self.fetch_apps(ids, &personal.region, &NoProgress).await?;
+        if any_candidates && let Some(error) = fetched.total_failure() {
+            return Err(error);
+        }
+        degraded |= fetched.failure.is_some();
         caveats.extend(fetched.caveat());
         let now = self.clock.now();
         let taste = TasteModel::build(&personal.owned, &fetched.apps, &personal.memories, now);
@@ -785,6 +923,7 @@ impl Advisor for SteamAdvisor {
         let mut set = deals(&input);
         caveats.append(&mut set.caveats);
         set.caveats = caveats;
+        set.degraded = degraded;
         Ok(set)
     }
 
@@ -800,23 +939,60 @@ impl Advisor for SteamAdvisor {
             self.memories
                 .recommendations_since(user, now.saturating_sub(DISMISSED_WINDOW_SECONDS)),
         );
-        let (personal, log) = (personal?, log?);
+        let mut personal = personal?;
+        // A library that failed to load is not an empty library. Going on
+        // would recommend games the user owns and call their taste
+        // unknown, so the outage is reported as what it is.
+        if let Some(error) = personal.library_failure.take() {
+            return Err(error);
+        }
         let mut caveats = personal.caveats.clone();
-        let featured = self.featured(&personal.region, true, &mut caveats).await?;
+        // The log only prevents repeats; losing it is worth a caveat, not
+        // the whole answer.
+        let (log, log_failure) = tolerate(log)?;
+        if let Some(error) = log_failure {
+            tracing::warn!(%error, "the recommendation log could not be read");
+            caveats.push(
+                "The record of earlier recommendations could not be read, so some of these may have been shown before."
+                    .to_owned(),
+            );
+        }
+        let store_wanted = wants_store(request);
+        let (featured, featured_failure) = self
+            .featured(&personal.region, store_wanted, &mut caveats)
+            .await?;
+        let wishlist_failure = personal
+            .wishlist_failure
+            .take()
+            .filter(|error| wants_wishlist(request) && !matches!(error, Error::PrivateProfile));
+        let mut degraded = wishlist_failure.is_some() || featured_failure.is_some();
 
-        let cap = self.config.candidate_cap;
-        let plan = plan_candidates(
-            &personal.owned,
-            &personal.wishlist,
-            &featured,
+        let plan = plan_candidates(&PlanInput {
+            owned: &personal.owned,
+            wishlist: &personal.wishlist,
+            featured: &featured,
+            memories: &personal.memories,
+            log: &log,
             request,
             now,
-            cap,
-        );
+            cap: self.config.candidate_cap,
+        });
+        // Nothing to choose from because sources failed (not because the
+        // user has nothing): an error, not an empty list.
+        if plan.ids.is_empty()
+            && let Some(error) = wishlist_failure.or(featured_failure)
+        {
+            return Err(error);
+        }
         let (mut ids, covers_all) =
             self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
+        let any_candidates = !plan.ids.is_empty();
         ids.extend(plan.ids);
-        let fetched = self.fetch_apps(ids, &personal.region, progress).await?;
+        let mut fetched = self.fetch_apps(ids, &personal.region, progress).await?;
+        if any_candidates && let Some(error) = fetched.total_failure() {
+            return Err(error);
+        }
+        degraded |= fetched.failure.is_some();
         caveats.extend(fetched.caveat());
         caveats.extend(plan.caveats);
 
@@ -843,10 +1019,23 @@ impl Advisor for SteamAdvisor {
             })
             .collect();
         if !shown.is_empty() {
-            self.memories.log_recommendations(user, &shown).await?;
+            // The answer is already computed; failing to record it must
+            // not take it away from the user.
+            match self.memories.log_recommendations(user, &shown).await {
+                Ok(()) => {}
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => {
+                    tracing::warn!(%error, "the shown recommendations could not be recorded");
+                    caveats.push(
+                        "These recommendations could not be recorded, so they may be repeated next time."
+                            .to_owned(),
+                    );
+                }
+            }
         }
         caveats.append(&mut set.caveats);
         set.caveats = caveats;
+        set.degraded = degraded;
         Ok(set)
     }
 
@@ -862,7 +1051,10 @@ impl Advisor for SteamAdvisor {
             rule,
             ..memory
         };
-        self.memories.save(user, checked).await
+        let dismissed = dismissed_app(checked.rule.as_ref());
+        let saved = self.memories.save(user, checked).await?;
+        self.note_dismissal(user, dismissed).await?;
+        Ok(saved)
     }
 
     async fn memories(&self, user: SteamId, filter: &MemoryFilter) -> Result<Vec<Memory>> {
@@ -888,7 +1080,12 @@ impl Advisor for SteamAdvisor {
             rule,
             expires_at: patch.expires_at,
         };
-        self.memories.update(user, id, checked).await
+        let dismissed = dismissed_app(checked.rule.as_ref().and_then(Option::as_ref));
+        let updated = self.memories.update(user, id, checked).await?;
+        if updated.is_some() {
+            self.note_dismissal(user, dismissed).await?;
+        }
+        Ok(updated)
     }
 
     async fn forget(&self, user: SteamId, id: &MemoryId) -> Result<Option<Memory>> {
@@ -909,17 +1106,50 @@ impl SteamAdvisor {
         region: &Region,
         wanted: bool,
         caveats: &mut Vec<String>,
-    ) -> Result<FeaturedLists> {
+    ) -> Result<(FeaturedLists, Option<Error>)> {
         if !wanted {
-            return Ok(FeaturedLists::default());
+            return Ok((FeaturedLists::default(), None));
         }
         let (featured, failure) = tolerate(self.catalog.featured(region).await)?;
-        caveats.extend(failure.map(|error| {
-            format!(
-                "The store's featured lists could not be loaded ({error}), so store games are not included."
-            )
-        }));
-        Ok(featured)
+        if let Some(error) = &failure {
+            tracing::warn!(%error, "the store's featured lists could not be loaded");
+            caveats.push(format!(
+                "The store's featured lists could not be loaded ({}), so store games are not included.",
+                outage(error)
+            ));
+        }
+        Ok((featured, failure))
+    }
+
+    /// Records that the user turned down a game we had recommended, so it
+    /// stays away for the dismissal window even if the memory is later
+    /// forgotten. Only games that were actually shown are recorded. The
+    /// memory is already saved at this point, so a log failure is logged
+    /// and otherwise ignored; cancellation still propagates.
+    async fn note_dismissal(&self, user: SteamId, app: Option<AppId>) -> Result<()> {
+        let Some(app) = app else {
+            return Ok(());
+        };
+        let now = self.clock.now();
+        let since = now.saturating_sub(DISMISSED_WINDOW_SECONDS);
+        let (log, failure) = tolerate(self.memories.recommendations_since(user, since).await)?;
+        let was_shown = log
+            .iter()
+            .any(|entry| entry.app_id == app && entry.outcome == RecommendationOutcome::Shown);
+        let mut failure = failure;
+        if was_shown {
+            let entry = RecommendationLogEntry {
+                app_id: app,
+                at: now,
+                outcome: RecommendationOutcome::Dismissed,
+            };
+            let (_, failed) = tolerate(self.memories.log_recommendations(user, &[entry]).await)?;
+            failure = failure.or(failed);
+        }
+        if let Some(error) = failure {
+            tracing::warn!(%error, %app, "a dismissed recommendation could not be recorded");
+        }
+        Ok(())
     }
 
     /// Price history of the deals worth checking, fetched concurrently.

@@ -1,8 +1,8 @@
 //! Constraint memories compiled into a checker.
 //!
 //! `Budget`, `MinDiscount`, `Platform` and `MinReviewScore` memories are
-//! hard rules: a candidate either satisfies them or is excluded, and the
-//! exclusion names the memory responsible.
+//! hard rules: a candidate that demonstrably breaks one is excluded, and
+//! the exclusion names the memory responsible.
 //!
 //! What each rule applies to:
 //!
@@ -12,16 +12,29 @@
 //! - **Platform** and **minimum review score** are about the game itself,
 //!   so they also apply to owned games ("what should I play on my Deck").
 //!
-//! How unknowns are handled:
+//! # Missing data is unknown, never negative
 //!
-//! - A budget in another currency than the store region's cannot be
-//!   compared. No exchange rate is guessed: the rule is skipped and a
-//!   caveat says so.
-//! - A game without reviews passes a minimum review score: nothing is
-//!   known against it.
-//! - A game without a Steam Deck rating *fails* a Deck requirement, since
-//!   the user asked for assurance, but the violation is flagged
-//!   [`Violation::unknown`] and worded as "unknown", never "unsupported".
+//! A rule is *violated* only by a fact that contradicts it. When the fact
+//! a rule needs is missing, the rule is [`Unverified`]: it could not be
+//! checked. An unverified rule never excludes a candidate and never
+//! decides a verdict; callers say that it could not be checked, name the
+//! memory and lower their confidence. This holds for every rule:
+//!
+//! - **Platform**: no Steam Deck rating (unrated by Valve, or the store
+//!   page came without one), or no operating system listed at all.
+//! - **Minimum review score**: no reviews.
+//! - **Budget** and **minimum discount**: no price listed for something
+//!   that is neither owned nor free, or (budget) a price in another
+//!   currency than the budget's. No exchange rate is guessed; the
+//!   currency case additionally produces a request-wide caveat.
+//!
+//! The review rule compares what the user sees: the percentage rounded
+//! to a whole number, as the store shows it. 79.9% is "80%" on the store
+//! page and satisfies a minimum of 80.
+//!
+//! Several live memories of one kind may exist (a temporary one saved
+//! next to a lasting one): the most recently updated live one applies,
+//! and once it expires the other applies again.
 
 use crate::memory::{Memory, MemoryId, PlatformRequirement, Rule};
 use crate::model::{DeckCompat, Price, StoreApp, UnixSeconds};
@@ -45,23 +58,42 @@ pub struct Violation {
     pub reason: String,
     /// For price rules: the price at which the rule would be satisfied.
     pub target_price_cents: Option<u64>,
-    /// True when the rule failed for lack of data, not because the data
-    /// contradicts it.
-    pub unknown: bool,
+}
+
+/// A rule that could not be checked because the fact it needs is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unverified {
+    pub kind: ConstraintKind,
+    pub memory_id: MemoryId,
+    /// One factual sentence saying what is missing and which rule it
+    /// leaves open.
+    pub reason: String,
 }
 
 /// The outcome of checking one candidate against every rule.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Evaluation {
-    /// Unmet rules: platform first, then review score, budget, discount.
+    /// Rules the candidate demonstrably breaks: platform first, then
+    /// review score, budget, discount.
     pub violations: Vec<Violation>,
-    /// Rules that could not be applied, each as one sentence.
+    /// Rules that could not be checked for lack of data. Never a reason
+    /// to exclude; always a reason to say so.
+    pub unverified: Vec<Unverified>,
+    /// Rules that could not be applied to the request as a whole (a
+    /// budget in another currency), each as one sentence.
     pub caveats: Vec<String>,
 }
 
 impl Evaluation {
+    /// True when no rule is demonstrably broken. Rules that could not be
+    /// checked do not fail a candidate; see [`Evaluation::verified`].
     pub fn passes(&self) -> bool {
         self.violations.is_empty()
+    }
+
+    /// True when every rule was checked and is satisfied.
+    pub fn verified(&self) -> bool {
+        self.violations.is_empty() && self.unverified.is_empty()
     }
 
     /// The violation of one kind, if any.
@@ -145,38 +177,94 @@ impl Constraints {
     pub fn evaluate(&self, app: &StoreApp, owned: bool) -> Evaluation {
         let mut evaluation = Evaluation::default();
         for (require, memory_id) in &self.platforms {
-            evaluation
-                .violations
-                .extend(platform_violation(app, *require, memory_id));
+            let (kind, memory_id) = (ConstraintKind::Platform, memory_id.clone());
+            match platform_finding(app, *require) {
+                Finding::Met => {}
+                Finding::Broken(reason) => evaluation.violations.push(Violation {
+                    kind,
+                    memory_id,
+                    reason,
+                    target_price_cents: None,
+                }),
+                Finding::Unknown(reason) => evaluation.unverified.push(Unverified {
+                    kind,
+                    memory_id,
+                    reason,
+                }),
+            }
         }
-        evaluation.violations.extend(self.review_violation(app));
-        if let Some(price) = payable(app, owned) {
-            self.check_budget(price, &mut evaluation);
-            evaluation.violations.extend(self.discount_violation(price));
+        self.check_reviews(app, &mut evaluation);
+        match payable(app, owned) {
+            Payable::Price(price) => {
+                self.check_budget(price, &mut evaluation);
+                evaluation.violations.extend(self.discount_violation(price));
+            }
+            Payable::Nothing => {}
+            Payable::Unlisted => self.price_unknown(&mut evaluation),
         }
         evaluation
     }
 
-    /// The first unmet rule, if any. Convenient for filtering.
+    /// The first rule the candidate demonstrably breaks, if any.
+    /// Convenient for filtering; rules that could not be checked are not
+    /// reported here.
     pub fn check(&self, app: &StoreApp, owned: bool) -> Option<Violation> {
         self.evaluate(app, owned).violations.into_iter().next()
     }
 
-    fn review_violation(&self, app: &StoreApp) -> Option<Violation> {
-        let (minimum, memory_id) = self.min_review.as_ref()?;
-        let reviews = app.reviews.as_ref()?;
-        let ratio = reviews.positive_ratio()?;
-        (ratio * 100.0 < f64::from(*minimum)).then(|| Violation {
-            kind: ConstraintKind::MinReviewScore,
-            memory_id: memory_id.clone(),
-            reason: format!(
-                "{}% of {} user reviews are positive, below your minimum of {minimum}%.",
-                percent(ratio),
-                count(reviews.total())
-            ),
-            target_price_cents: None,
-            unknown: false,
-        })
+    fn check_reviews(&self, app: &StoreApp, evaluation: &mut Evaluation) {
+        let Some((minimum, memory_id)) = self.min_review.as_ref() else {
+            return;
+        };
+        let kind = ConstraintKind::MinReviewScore;
+        let rated = app
+            .reviews
+            .as_ref()
+            .and_then(|reviews| Some((reviews.positive_ratio()?, reviews)));
+        let Some((ratio, reviews)) = rated else {
+            evaluation.unverified.push(Unverified {
+                kind,
+                memory_id: memory_id.clone(),
+                reason: format!(
+                    "Has no user reviews, so your minimum of {minimum}% positive could not be checked."
+                ),
+            });
+            return;
+        };
+        // Compared as shown: the store rounds to whole percent, and the
+        // counts may themselves be reconstructed from that rounded figure.
+        let shown = percent(ratio);
+        if shown < *minimum {
+            evaluation.violations.push(Violation {
+                kind,
+                memory_id: memory_id.clone(),
+                reason: format!(
+                    "{shown}% of {} user reviews are positive, below your minimum of {minimum}%.",
+                    count(reviews.total())
+                ),
+                target_price_cents: None,
+            });
+        }
+    }
+
+    /// Spending rules for something that should have a price and has none.
+    fn price_unknown(&self, evaluation: &mut Evaluation) {
+        if let Some(budget) = &self.budget {
+            evaluation.unverified.push(Unverified {
+                kind: ConstraintKind::Budget,
+                memory_id: budget.memory_id.clone(),
+                reason: "No price is listed, so your budget could not be checked.".to_owned(),
+            });
+        }
+        if let Some((minimum, memory_id)) = &self.min_discount {
+            evaluation.unverified.push(Unverified {
+                kind: ConstraintKind::MinDiscount,
+                memory_id: memory_id.clone(),
+                reason: format!(
+                    "No price is listed, so your minimum discount of {minimum}% could not be checked."
+                ),
+            });
+        }
     }
 
     fn check_budget(&self, price: &Price, evaluation: &mut Evaluation) {
@@ -188,6 +276,14 @@ impl Constraints {
                 "Your budget is in {} but this store region prices in {}; the budget was not applied because no exchange rate is assumed.",
                 budget.currency, price.currency
             ));
+            evaluation.unverified.push(Unverified {
+                kind: ConstraintKind::Budget,
+                memory_id: budget.memory_id.clone(),
+                reason: format!(
+                    "Priced in {}, so your budget in {} could not be checked.",
+                    price.currency, budget.currency
+                ),
+            });
             return;
         }
         if price.final_cents > budget.max_price_cents {
@@ -200,7 +296,6 @@ impl Constraints {
                     money(budget.max_price_cents, &price.currency)
                 ),
                 target_price_cents: Some(budget.max_price_cents),
-                unknown: false,
             });
         }
     }
@@ -223,17 +318,37 @@ impl Constraints {
             memory_id: memory_id.clone(),
             reason,
             target_price_cents: Some(discounted(price.initial_cents, *minimum)),
-            unknown: false,
         })
     }
 }
 
-/// The price a user would pay now, if the candidate costs money at all.
-fn payable(app: &StoreApp, owned: bool) -> Option<&Price> {
+/// What a candidate costs the user now.
+enum Payable<'a> {
+    Price(&'a Price),
+    /// Owned, free, or listed at zero: spending rules do not apply.
+    Nothing,
+    /// Should cost something, but no price is listed.
+    Unlisted,
+}
+
+fn payable(app: &StoreApp, owned: bool) -> Payable<'_> {
     if owned || app.is_free {
-        return None;
+        return Payable::Nothing;
     }
-    app.price.as_ref().filter(|price| price.final_cents > 0)
+    match &app.price {
+        Some(price) if price.final_cents > 0 => Payable::Price(price),
+        Some(_) => Payable::Nothing,
+        None => Payable::Unlisted,
+    }
+}
+
+/// What the store data says about one requirement.
+enum Finding {
+    Met,
+    /// The data contradicts the requirement; one sentence saying how.
+    Broken(String),
+    /// The data needed is missing; one sentence saying what.
+    Unknown(String),
 }
 
 /// `initial` after a discount of `percent`, rounded down like Steam does.
@@ -242,73 +357,57 @@ fn discounted(initial_cents: u64, percent: u8) -> u64 {
     (u128::from(initial_cents) * keep / 100) as u64
 }
 
-fn platform_violation(
-    app: &StoreApp,
-    require: PlatformRequirement,
-    memory_id: &MemoryId,
-) -> Option<Violation> {
-    let (reason, unknown) = match require {
-        PlatformRequirement::Windows => os_problem(app, app.platforms.windows, "Windows")?,
-        PlatformRequirement::Mac => os_problem(app, app.platforms.mac, "macOS")?,
+fn platform_finding(app: &StoreApp, require: PlatformRequirement) -> Finding {
+    match require {
+        PlatformRequirement::Windows => os_finding(app, app.platforms.windows, "Windows"),
+        PlatformRequirement::Mac => os_finding(app, app.platforms.mac, "macOS"),
         // Valve rates Deck compatibility by running the game on SteamOS,
         // which is Linux. A Playable or Verified rating therefore shows
         // the game runs on Linux through Proton even without a native port.
         PlatformRequirement::Linux => {
             let via_proton = matches!(app.deck, Some(DeckCompat::Playable | DeckCompat::Verified));
-            os_problem(app, app.platforms.linux || via_proton, "Linux")?
+            os_finding(app, app.platforms.linux || via_proton, "Linux")
         }
-        PlatformRequirement::DeckVerified => deck_problem(app.deck, DeckCompat::Verified)?,
-        PlatformRequirement::DeckPlayable => deck_problem(app.deck, DeckCompat::Playable)?,
-    };
-    Some(Violation {
-        kind: ConstraintKind::Platform,
-        memory_id: memory_id.clone(),
-        reason,
-        target_price_cents: None,
-        unknown,
-    })
+        PlatformRequirement::DeckVerified => deck_finding(app.deck, DeckCompat::Verified),
+        PlatformRequirement::DeckPlayable => deck_finding(app.deck, DeckCompat::Playable),
+    }
 }
 
-/// Why an operating-system requirement fails, with the unknown flag.
-fn os_problem(app: &StoreApp, supported: bool, name: &str) -> Option<(String, bool)> {
+/// An operating-system requirement against the listed platforms. A store
+/// page that lists no platform at all is missing data, not a game that
+/// runs nowhere.
+fn os_finding(app: &StoreApp, supported: bool, name: &str) -> Finding {
     if supported {
-        return None;
+        return Finding::Met;
     }
     let platforms = app.platforms;
-    let nothing_known = !(platforms.windows || platforms.mac || platforms.linux);
-    Some(if nothing_known {
-        (
-            format!("Platform support is unknown; you require {name}."),
-            true,
-        )
+    if platforms.windows || platforms.mac || platforms.linux {
+        Finding::Broken(format!("Does not list {name} support, which you require."))
     } else {
-        (
-            format!("Does not list {name} support, which you require."),
-            false,
-        )
-    })
+        Finding::Unknown(format!(
+            "No platform support is listed, so your {name} requirement could not be checked."
+        ))
+    }
 }
 
-/// Why a Steam Deck requirement fails, with the unknown flag.
-fn deck_problem(rating: Option<DeckCompat>, required: DeckCompat) -> Option<(String, bool)> {
+/// A Steam Deck requirement against Valve's rating. No rating, or the
+/// rating "Unknown", is missing data: most of the catalogue is unrated.
+fn deck_finding(rating: Option<DeckCompat>, required: DeckCompat) -> Finding {
     let wanted = if required == DeckCompat::Verified {
         "Verified"
     } else {
         "Playable or better"
     };
     match rating {
-        Some(rating) if rating >= required => None,
-        Some(DeckCompat::Playable) => Some((
-            format!("Rated Playable on Steam Deck; you require {wanted}."),
-            false,
+        Some(DeckCompat::Unknown) | None => Finding::Unknown(format!(
+            "Steam Deck compatibility is not rated, so your requirement of {wanted} could not be checked."
         )),
-        Some(DeckCompat::Unsupported) => Some((
-            format!("Rated Unsupported on Steam Deck; you require {wanted}."),
-            false,
+        Some(rating) if rating >= required => Finding::Met,
+        Some(DeckCompat::Unsupported) => Finding::Broken(format!(
+            "Rated Unsupported on Steam Deck; you require {wanted}."
         )),
-        _ => Some((
-            format!("Steam Deck compatibility is unknown; you require {wanted}."),
-            true,
+        Some(_) => Finding::Broken(format!(
+            "Rated Playable on Steam Deck; you require {wanted}."
         )),
     }
 }
@@ -396,9 +495,39 @@ mod tests {
         let mut zero = game();
         zero.price = Some(price("USD", 0, 0));
         assert!(constraints.evaluate(&zero, false).passes());
+        assert!(constraints.evaluate(&zero, false).verified());
+        assert!(constraints.evaluate(&game(), true).verified());
+    }
+
+    #[test]
+    fn a_missing_price_leaves_spending_rules_unchecked() {
+        let constraints = compile(&[
+            budget(1500, "USD"),
+            memory("discount", Rule::MinDiscount { percent: 50 }),
+        ]);
         let mut unpriced = game();
         unpriced.price = None;
-        assert!(constraints.evaluate(&unpriced, false).passes());
+        let evaluation = constraints.evaluate(&unpriced, false);
+        assert!(evaluation.passes() && !evaluation.verified());
+        let open: Vec<(ConstraintKind, &str)> = evaluation
+            .unverified
+            .iter()
+            .map(|u| (u.kind, u.memory_id.0.as_str()))
+            .collect();
+        assert_eq!(
+            open,
+            [
+                (ConstraintKind::Budget, "budget"),
+                (ConstraintKind::MinDiscount, "discount"),
+            ]
+        );
+        assert!(
+            evaluation.unverified[0]
+                .reason
+                .contains("could not be checked")
+        );
+        // Owned: nothing to spend, nothing left open.
+        assert!(constraints.evaluate(&unpriced, true).verified());
     }
 
     #[test]
@@ -409,6 +538,9 @@ mod tests {
         assert_eq!(evaluation.caveats.len(), 1);
         assert!(evaluation.caveats[0].contains("EUR") && evaluation.caveats[0].contains("USD"));
         assert_eq!(constraints.budget_cents("USD"), None);
+        assert_eq!(evaluation.unverified.len(), 1);
+        assert_eq!(evaluation.unverified[0].kind, ConstraintKind::Budget);
+        assert_eq!(evaluation.unverified[0].memory_id.0, "budget");
     }
 
     #[test]
@@ -436,7 +568,31 @@ mod tests {
     }
 
     #[test]
-    fn minimum_review_score_passes_unknown_reviews() {
+    fn the_review_rule_compares_the_percentage_the_user_sees() {
+        let constraints = compile(&[memory("reviews", Rule::MinReviewScore { percent: 80 })]);
+        let with = |positive: u32, negative: u32| {
+            let mut app = game();
+            app.reviews = Some(ReviewSummary {
+                positive,
+                negative,
+                label: None,
+            });
+            constraints.check(&app, false)
+        };
+        // 999 reviews at "80%": the counts, rebuilt from the rounded
+        // percentage, give 79.98%. The store shows 80%, and so do we.
+        assert!(with(799, 200).is_none());
+        assert!(with(795, 205).is_none(), "79.5% is shown as 80%");
+        let below = with(794, 206).expect("79.4% is shown as 79%");
+        assert_eq!(
+            below.reason,
+            "79% of 1,000 user reviews are positive, below your minimum of 80%."
+        );
+        assert!(with(800, 200).is_none());
+    }
+
+    #[test]
+    fn a_game_without_reviews_leaves_the_review_rule_unchecked() {
         let constraints = compile(&[memory("reviews", Rule::MinReviewScore { percent: 85 })]);
         let mut app = game();
         app.reviews = Some(ReviewSummary {
@@ -451,14 +607,27 @@ mod tests {
             violation.reason,
             "74% of 1,000 user reviews are positive, below your minimum of 85%."
         );
-        app.reviews = None;
-        assert!(constraints.check(&app, false).is_none());
-        app.reviews = Some(ReviewSummary {
-            positive: 0,
-            negative: 0,
-            label: None,
-        });
-        assert!(constraints.check(&app, false).is_none());
+        for reviews in [
+            None,
+            Some(ReviewSummary {
+                positive: 0,
+                negative: 0,
+                label: None,
+            }),
+        ] {
+            app.reviews = reviews;
+            let evaluation = constraints.evaluate(&app, false);
+            assert!(evaluation.passes() && !evaluation.verified());
+            assert_eq!(
+                evaluation.unverified[0].kind,
+                ConstraintKind::MinReviewScore
+            );
+            assert_eq!(evaluation.unverified[0].memory_id.0, "reviews");
+            assert_eq!(
+                evaluation.unverified[0].reason,
+                "Has no user reviews, so your minimum of 85% positive could not be checked."
+            );
+        }
     }
 
     #[test]
@@ -466,17 +635,22 @@ mod tests {
         let mac = compile(&[platform(PlatformRequirement::Mac)]);
         let violation = mac.check(&game(), true).expect("windows only");
         assert_eq!(violation.kind, ConstraintKind::Platform);
-        assert!(!violation.unknown);
         assert_eq!(
             violation.reason,
             "Does not list macOS support, which you require."
         );
 
+        // A page that lists no platform at all is missing data: the rule
+        // is left unchecked, it does not fail.
         let mut unknown = game();
         unknown.platforms = Platforms::default();
-        let violation = mac.check(&unknown, true).expect("unknown fails");
-        assert!(violation.unknown);
-        assert!(violation.reason.contains("unknown"));
+        let evaluation = mac.evaluate(&unknown, true);
+        assert!(evaluation.passes() && !evaluation.verified());
+        assert_eq!(evaluation.unverified[0].memory_id.0, "platform");
+        assert_eq!(
+            evaluation.unverified[0].reason,
+            "No platform support is listed, so your macOS requirement could not be checked."
+        );
 
         assert!(
             compile(&[platform(PlatformRequirement::Windows)])
@@ -526,21 +700,47 @@ mod tests {
         let only_playable = verified
             .check(&rated(Some(DeckCompat::Playable)), true)
             .expect("fails");
-        assert!(!only_playable.unknown);
         assert!(only_playable.reason.starts_with("Rated Playable"));
 
         let unsupported = playable
             .check(&rated(Some(DeckCompat::Unsupported)), true)
             .expect("fails");
-        assert!(!unsupported.unknown);
         assert!(unsupported.reason.starts_with("Rated Unsupported"));
 
+        // Unrated by Valve, or a store page without the rating: the rule
+        // could not be checked. That is not a violation.
         for rating in [None, Some(DeckCompat::Unknown)] {
-            let unknown = verified.check(&rated(rating), true).expect("fails");
-            assert!(unknown.unknown);
-            assert!(unknown.reason.contains("unknown"));
-            assert!(!unknown.reason.contains("Unsupported"));
+            for rule in [&verified, &playable] {
+                let evaluation = rule.evaluate(&rated(rating), false);
+                assert!(evaluation.passes() && !evaluation.verified());
+                let open = &evaluation.unverified[0];
+                assert_eq!(open.kind, ConstraintKind::Platform);
+                assert_eq!(open.memory_id.0, "platform");
+                assert!(open.reason.contains("not rated"));
+                assert!(open.reason.contains("could not be checked"));
+                assert!(!open.reason.contains("Unsupported"));
+            }
         }
+    }
+
+    #[test]
+    fn of_several_live_memories_of_one_kind_the_newest_applies() {
+        let lasting = budget(5000, "USD");
+        let mut temporary = budget(1000, "USD");
+        temporary.id = MemoryId("tight".to_owned());
+        temporary.updated_at = NOW - 5;
+        temporary.expires_at = Some(NOW + 100);
+        let memories = [temporary, lasting];
+        let live = Constraints::compile(&memories, NOW);
+        assert_eq!(live.budget_cents("USD"), Some(1000));
+        assert_eq!(
+            live.check(&game(), false).map(|v| v.memory_id.0),
+            Some("tight".to_owned())
+        );
+        // After the temporary one has expired the lasting one is back.
+        let later = Constraints::compile(&memories, NOW + 100);
+        assert_eq!(later.budget_cents("USD"), Some(5000));
+        assert!(later.check(&game(), false).is_none());
     }
 
     #[test]

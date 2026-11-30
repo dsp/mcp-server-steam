@@ -27,6 +27,7 @@ The Steam server computes a verdict from price, price history, reviews, the user
 | `already_owned` | They own it. Mention their playtime; if unplayed, suggest playing it. |
 | `not_released` | Not out yet. Suggest wishlisting. |
 | `free` | Nothing to buy. Say whether it fits their taste. |
+| `no_advice` | The engine gives facts but no verdict: it is not a game (a soundtrack, a tool, a demo), or it has no price in the user's region. Say which, and do not turn it into a recommendation. |
 
 ## Rules
 

@@ -17,21 +17,38 @@
 //! not fit, or that players dislike, is therefore not a good deal *for
 //! this user*.
 //!
-//! Memories apply as everywhere: hard blocks and unmet constraints remove
-//! a deal.
+//! The score is not capped at 100 for ranking, so that two excellent
+//! deals at a historic low are still told apart; only the displayed
+//! number is.
+//!
+//! Memories apply as everywhere: hard blocks and broken rules remove a
+//! deal, and the strongest removed deals are reported with the memory
+//! responsible. A rule that could not be checked (no Steam Deck rating,
+//! no reviews) never removes a deal: it costs five points and is stated
+//! as a caution on the entry.
+//!
+//! # Wishlist view
+//!
+//! The wishlist is the user's own list, so nothing is hidden from it.
+//! Entries a memory speaks against are flagged with the reason and the
+//! memory, and listed after all others.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::constraints::Constraints;
+use crate::constraints::{Constraints, Evaluation};
 use crate::ids::AppId;
-use crate::memory::Memory;
+use crate::memory::{Memory, MemoryId};
 use crate::model::{
     AppKind, FeaturedLists, OwnedGame, Price, PriceHistory, StoreApp, UnixSeconds, WishlistItem,
 };
-use crate::output::{Deal, DealRequest, DealSet, GameCard, Ownership, WishlistEntry, WishlistView};
+use crate::output::{
+    Deal, DealRequest, DealSet, Exclusion, GameCard, Ownership, WishlistEntry, WishlistView,
+};
 use crate::quality::{popularity, quality};
-use crate::recommend::{deal_depth, discount_sentence, notes, review_share};
+use crate::recommend::{
+    MAX_EXCLUSIONS, applied_memories, deal_depth, discount_sentence, notes, review_share,
+};
 use crate::taste::{FitScore, TasteModel};
 use crate::text::{self, count, percent};
 
@@ -53,6 +70,10 @@ const W_POPULARITY: f64 = 0.15;
 /// Points added at the lowest recorded price: the one fact that says the
 /// discount is as good as it has ever been.
 const HISTORIC_LOW_BONUS: f64 = 10.0;
+
+/// Points a deal loses when a saved rule could not be checked for it, so
+/// that an equal deal that verifiably satisfies the rule ranks first.
+const UNVERIFIED_PENALTY: f64 = 5.0;
 
 /// Taste fit from which the fit is quoted as a reason for a deal.
 const NOTABLE_FIT: u8 = 60;
@@ -83,9 +104,32 @@ struct Offer<'a> {
     app: &'a StoreApp,
     price: &'a Price,
     fit: FitScore,
+    rules: Evaluation,
     on_wishlist: bool,
     at_historic_low: bool,
+    /// Not capped at 100, so the best deals are still ordered.
     score: f64,
+}
+
+/// What screening the pool produced.
+struct Screened<'a> {
+    /// Deals that passed, best first.
+    offers: Vec<Offer<'a>>,
+    /// Deals a memory removed, with the score they would have had.
+    excluded: Vec<(f64, Exclusion)>,
+    caveats: Vec<String>,
+}
+
+/// Why a memory speaks against an app, with the memory: a block from the
+/// taste model first, then the first broken rule.
+fn objection(fit: &FitScore, rules: &Evaluation) -> Option<(String, MemoryId)> {
+    if let Some(block) = &fit.blocked {
+        return Some((block.reason.clone(), block.memory_id.clone()));
+    }
+    rules
+        .violations
+        .first()
+        .map(|violation| (violation.reason.clone(), violation.memory_id.clone()))
 }
 
 /// True when the current price matches or beats the lowest recorded
@@ -100,21 +144,49 @@ pub fn at_historic_low(price: &Price, history: &PriceHistory) -> bool {
 
 /// Ranks current discounts for the user.
 pub fn deals(input: &DealInput<'_>) -> DealSet {
-    let (offers, mut caveats) = offers(input);
+    let Screened {
+        offers,
+        mut excluded,
+        mut caveats,
+    } = offers(input);
     let limit = input.request.limit.clamp(1, MAX_DEALS);
     if !input.taste.is_usable() {
         caveats.push(
             "Play history is unavailable or too small to infer taste; deals are ranked by discount, review quality and popularity."
                 .to_owned(),
         );
+    } else if input.taste.is_narrow() {
+        caveats.push(
+            "Nearly all of your play time is in one or two games, so the taste profile is narrow."
+                .to_owned(),
+        );
     }
+    // The removed deals worth mentioning: those that would have been
+    // shown, strongest first.
+    let cutoff = if offers.len() < limit {
+        f64::NEG_INFINITY
+    } else {
+        offers[limit - 1].score
+    };
+    excluded.retain(|(score, _)| *score >= cutoff);
+    excluded.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.name.cmp(&b.1.name))
+            .then_with(|| a.1.app_id.cmp(&b.1.app_id))
+    });
     DealSet {
         items: offers
             .iter()
             .take(limit)
             .map(|offer| explain(offer, input))
             .collect(),
+        excluded: excluded
+            .into_iter()
+            .take(MAX_EXCLUSIONS)
+            .map(|(_, exclusion)| exclusion)
+            .collect(),
         notes: notes(input.memories, input.now),
+        degraded: false,
         caveats,
     }
 }
@@ -123,8 +195,8 @@ pub fn deals(input: &DealInput<'_>) -> DealSet {
 /// deals as ranked without history. Looking up every discounted game
 /// would cost one tracker request each.
 pub fn history_candidates(input: &DealInput<'_>, count: usize) -> Vec<AppId> {
-    let (offers, _) = offers(input);
-    offers
+    offers(input)
+        .offers
         .iter()
         .take(count)
         .map(|offer| offer.app.app_id)
@@ -133,7 +205,7 @@ pub fn history_candidates(input: &DealInput<'_>, count: usize) -> Vec<AppId> {
 
 /// Every deal that passes the filters, best first, with the caveats the
 /// filtering produced.
-fn offers<'a>(input: &'a DealInput<'a>) -> (Vec<Offer<'a>>, Vec<String>) {
+fn offers<'a>(input: &'a DealInput<'a>) -> Screened<'a> {
     let request = input.request;
     let owned: BTreeSet<AppId> = input.owned.iter().map(|g| g.app_id).collect();
     let wished: BTreeSet<AppId> = input.wishlist.iter().map(|w| w.app_id).collect();
@@ -141,7 +213,7 @@ fn offers<'a>(input: &'a DealInput<'a>) -> (Vec<Offer<'a>>, Vec<String>) {
     let unique: BTreeMap<AppId, &StoreApp> = input.apps.iter().map(|a| (a.app_id, a)).collect();
 
     let mut caveats: Vec<String> = Vec::new();
-    let mut ruled_out = 0_usize;
+    let mut excluded = Vec::new();
     let mut offers = Vec::new();
     for app in unique.into_values() {
         let on_wishlist = wished.contains(&app.app_id);
@@ -156,42 +228,64 @@ fn offers<'a>(input: &'a DealInput<'a>) -> (Vec<Offer<'a>>, Vec<String>) {
             continue;
         }
         let fit = input.taste.score(app);
-        let evaluation = constraints.evaluate(app, false);
-        for caveat in evaluation.caveats {
-            if !caveats.contains(&caveat) {
-                caveats.push(caveat);
+        let rules = constraints.evaluate(app, false);
+        for caveat in &rules.caveats {
+            if !caveats.contains(caveat) {
+                caveats.push(caveat.clone());
             }
-        }
-        if fit.blocked.is_some() || !evaluation.violations.is_empty() {
-            ruled_out += 1;
-            continue;
         }
         let at_historic_low = input
             .price_history
             .get(&app.app_id)
             .is_some_and(|history| at_historic_low(price, history));
-        let score = deal_score(app, price, &fit, at_historic_low, input.taste.is_usable());
+        let usable = input.taste.is_usable();
+        if let Some((reason, memory_id)) = objection(&fit, &rules) {
+            // Ranked as it would have been without the memory, so the
+            // report can name the strongest removed deals.
+            let fit_without = FitScore {
+                score: fit.unblocked_score,
+                ..fit
+            };
+            let score = deal_score(app, price, &fit_without, &rules, at_historic_low, usable);
+            excluded.push((
+                score,
+                Exclusion {
+                    app_id: app.app_id,
+                    name: app.name.clone(),
+                    reason,
+                    memory_id: Some(memory_id),
+                },
+            ));
+            continue;
+        }
+        let score = deal_score(app, price, &fit, &rules, at_historic_low, usable);
         offers.push(Offer {
             app,
             price,
             fit,
+            rules,
             on_wishlist,
             at_historic_low,
             score,
         });
     }
     offers.sort_by(offer_order);
-    if ruled_out > 0 {
-        let games = if ruled_out == 1 {
+    if !excluded.is_empty() {
+        let games = if excluded.len() == 1 {
             "game was"
         } else {
             "games were"
         };
         caveats.push(format!(
-            "{ruled_out} discounted {games} left out because of your saved preferences and rules."
+            "{} discounted {games} left out because of your saved preferences and rules.",
+            excluded.len()
         ));
     }
-    (offers, caveats)
+    Screened {
+        offers,
+        excluded,
+        caveats,
+    }
 }
 
 /// The price of a released, discounted game.
@@ -212,7 +306,15 @@ fn within_request(price: &Price, request: &DealRequest) -> bool {
     deep_enough && cheap_enough
 }
 
-fn deal_score(app: &StoreApp, price: &Price, fit: &FitScore, at_low: bool, usable: bool) -> f64 {
+/// The deal score, not capped at 100: see the module documentation.
+fn deal_score(
+    app: &StoreApp,
+    price: &Price,
+    fit: &FitScore,
+    rules: &Evaluation,
+    at_low: bool,
+    usable: bool,
+) -> f64 {
     let reviews = app.reviews.as_ref();
     let taste_part = if usable {
         (W_FIT, f64::from(fit.score) / 100.0)
@@ -227,7 +329,12 @@ fn deal_score(app: &StoreApp, price: &Price, fit: &FitScore, at_low: bool, usabl
     let weight: f64 = parts.iter().map(|(w, _)| w).sum();
     let value: f64 = parts.iter().map(|(w, v)| w * v).sum();
     let bonus = if at_low { HISTORIC_LOW_BONUS } else { 0.0 };
-    (100.0 * value / weight + bonus).clamp(0.0, 100.0)
+    let unverified = if rules.unverified.is_empty() {
+        0.0
+    } else {
+        UNVERIFIED_PENALTY
+    };
+    (100.0 * value / weight + bonus - unverified).max(0.0)
 }
 
 fn offer_order(a: &Offer, b: &Offer) -> Ordering {
@@ -274,6 +381,13 @@ fn explain(offer: &Offer, input: &DealInput<'_>) -> Deal {
         at_historic_low: offer.at_historic_low,
         seen_on: input.featured.list_of(offer.app.app_id),
         reasons,
+        cautions: offer
+            .rules
+            .unverified
+            .iter()
+            .map(|open| open.reason.clone())
+            .collect(),
+        memory_ids: applied_memories(&offer.fit, &offer.rules),
     }
 }
 
@@ -287,38 +401,77 @@ fn offer_sentence(price: &Price) -> String {
     format!("{}{ends}", discount_sentence(price))
 }
 
+/// What the wishlist view is built from, fetched beforehand.
+#[derive(Debug, Clone, Copy)]
+pub struct WishlistInput<'a> {
+    pub wishlist: &'a [WishlistItem],
+    pub owned: &'a [OwnedGame],
+    /// Store data of the wishlist entries.
+    pub apps: &'a [StoreApp],
+    pub taste: &'a TasteModel,
+    pub memories: &'a [Memory],
+    pub now: UnixSeconds,
+    pub limit: usize,
+}
+
+/// One wishlist entry with everything computed about it.
+struct WishRow<'a> {
+    item: &'a WishlistItem,
+    app: &'a StoreApp,
+    fit: FitScore,
+    rules: Evaluation,
+    /// The deal score when the entry is discounted.
+    deal: Option<f64>,
+    objection: Option<(String, MemoryId)>,
+}
+
 /// The user's wishlist with current prices: discounted entries first,
-/// best deal first, then the rest in the user's own order.
+/// best deal first, then the rest in the user's own order. Entries a
+/// saved memory speaks against (an avoided trait, a broken rule, "not
+/// interested") stay on the list, flagged with the reason and the
+/// memory, after all others.
 ///
 /// Entries without store data (delisted, region-locked) cannot be shown
 /// and are counted in a caveat. `total` counts every wishlist entry.
-pub fn wishlist_view(
-    wishlist: &[WishlistItem],
-    owned: &[OwnedGame],
-    apps: &[StoreApp],
-    taste: &TasteModel,
-    limit: usize,
-) -> WishlistView {
-    let metadata: BTreeMap<AppId, &StoreApp> = apps.iter().map(|a| (a.app_id, a)).collect();
-    let owned: BTreeMap<AppId, &OwnedGame> = owned.iter().map(|g| (g.app_id, g)).collect();
+pub fn wishlist_view(input: &WishlistInput<'_>) -> WishlistView {
+    let (wishlist, taste) = (input.wishlist, input.taste);
+    let metadata: BTreeMap<AppId, &StoreApp> = input.apps.iter().map(|a| (a.app_id, a)).collect();
+    let owned: BTreeMap<AppId, &OwnedGame> = input.owned.iter().map(|g| (g.app_id, g)).collect();
+    let constraints = Constraints::compile(input.memories, input.now);
     let usable = taste.is_usable();
-    let mut rows: Vec<(Option<f64>, &WishlistItem, &StoreApp, FitScore)> = wishlist
+    let mut caveats: Vec<String> = Vec::new();
+    let mut rows: Vec<WishRow> = wishlist
         .iter()
         .filter_map(|item| Some((item, *metadata.get(&item.app_id)?)))
         .map(|(item, app)| {
             let fit = taste.score(app);
-            let deal = discount_of(app).map(|price| deal_score(app, price, &fit, false, usable));
-            (deal, item, app, fit)
+            let rules = constraints.evaluate(app, owned.contains_key(&app.app_id));
+            for caveat in &rules.caveats {
+                if !caveats.contains(caveat) {
+                    caveats.push(caveat.clone());
+                }
+            }
+            let deal =
+                discount_of(app).map(|price| deal_score(app, price, &fit, &rules, false, usable));
+            WishRow {
+                item,
+                app,
+                objection: objection(&fit, &rules),
+                fit,
+                rules,
+                deal,
+            }
         })
         .collect();
     rows.sort_by(|a, b| {
-        b.0.is_some()
-            .cmp(&a.0.is_some())
-            .then_with(|| b.0.unwrap_or(0.0).total_cmp(&a.0.unwrap_or(0.0)))
-            .then_with(|| wish_order(a.1, b.1))
+        a.objection
+            .is_some()
+            .cmp(&b.objection.is_some())
+            .then_with(|| b.deal.is_some().cmp(&a.deal.is_some()))
+            .then_with(|| b.deal.unwrap_or(0.0).total_cmp(&a.deal.unwrap_or(0.0)))
+            .then_with(|| wish_order(a.item, b.item))
     });
 
-    let mut caveats = Vec::new();
     let missing = wishlist.len() - rows.len();
     if missing > 0 {
         let entries = if missing == 1 {
@@ -330,24 +483,51 @@ pub fn wishlist_view(
             "{missing} wishlist {entries} no store data in your region (delisted or unavailable) and cannot be shown."
         ));
     }
+    let flagged = rows.iter().filter(|row| row.objection.is_some()).count();
+    if flagged > 0 {
+        let entries = if flagged == 1 {
+            "entry is"
+        } else {
+            "entries are"
+        };
+        caveats.push(format!(
+            "{flagged} wishlist {entries} flagged because of your saved preferences and rules, and listed last."
+        ));
+    }
     WishlistView {
         total: wishlist.len() as u32,
-        on_sale: rows.iter().filter(|row| row.0.is_some()).count() as u32,
+        on_sale: rows.iter().filter(|row| row.deal.is_some()).count() as u32,
         items: rows
             .into_iter()
-            .take(limit.clamp(1, MAX_WISHLIST_ENTRIES))
-            .map(|(_, item, app, fit)| {
-                let mut game = GameCard::from_store(app);
+            .take(input.limit.clamp(1, MAX_WISHLIST_ENTRIES))
+            .map(|row| {
+                let mut game = GameCard::from_store(row.app);
                 game.on_wishlist = true;
-                game.owned = owned.get(&app.app_id).map(|g| Ownership::from(*g));
+                game.owned = owned.get(&row.app.app_id).map(|g| Ownership::from(*g));
+                let mut memory_ids = applied_memories(&row.fit, &row.rules);
+                if let Some((_, id)) = &row.objection
+                    && !memory_ids.contains(id)
+                {
+                    memory_ids.push(id.clone());
+                    memory_ids.sort();
+                }
                 WishlistEntry {
                     game,
-                    priority: item.priority,
-                    added_at: item.added_at,
-                    taste_score: (usable && fit.known).then_some(fit.score),
+                    priority: row.item.priority,
+                    added_at: row.item.added_at,
+                    taste_score: (usable && row.fit.known).then_some(row.fit.score),
+                    blocked_reason: row.objection.map(|(reason, _)| reason),
+                    cautions: row
+                        .rules
+                        .unverified
+                        .iter()
+                        .map(|open| open.reason.clone())
+                        .collect(),
+                    memory_ids,
                 }
             })
             .collect(),
+        degraded: false,
         caveats,
     }
 }
@@ -465,7 +645,15 @@ mod tests {
 
         fn view(&self, limit: usize) -> WishlistView {
             let taste = TasteModel::build(&self.owned, &self.apps, &self.memories, NOW);
-            wishlist_view(&self.wishlist, &self.owned, &self.apps, &taste, limit)
+            wishlist_view(&WishlistInput {
+                wishlist: &self.wishlist,
+                owned: &self.owned,
+                apps: &self.apps,
+                taste: &taste,
+                memories: &self.memories,
+                now: NOW,
+                limit,
+            })
         }
     }
 

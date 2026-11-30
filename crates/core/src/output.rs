@@ -414,6 +414,13 @@ pub struct Recommendation {
     pub memory_ids: Vec<MemoryId>,
 }
 
+/// Serde helper: a flag that is only written when it is set, so that an
+/// answer without a problem looks the way it always did.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
 /// A candidate that was removed, and why. Reported for transparency.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Exclusion {
@@ -434,6 +441,11 @@ pub struct RecommendationSet {
     /// should weigh them when presenting the results.
     pub notes: Vec<Memory>,
     pub coverage: Coverage,
+    /// True when a source this answer should draw on could not be loaded
+    /// (the library, the wishlist, the store lists or store pages), so the
+    /// answer is partial. The caveats say which. State it up front.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub degraded: bool,
     /// Limits of this answer, e.g. "wishlist is private".
     pub caveats: Vec<String>,
 }
@@ -454,6 +466,10 @@ pub enum Verdict {
     Consider,
     /// Poor fit, poor reception, or blocked by a stated preference.
     Skip,
+    /// No purchase verdict is given: the app is not a game (a soundtrack,
+    /// a tool, a demo), or it is not sold in the user's region. The
+    /// factors say which.
+    NoAdvice,
     AlreadyOwned,
     /// Not released yet; wishlist it.
     NotReleased,
@@ -600,13 +616,27 @@ pub struct Deal {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seen_on: Option<StoreList>,
     pub reasons: Vec<String>,
+    /// Facts that speak against the deal, including saved rules that
+    /// could not be checked for this game.
+    #[serde(default)]
+    pub cautions: Vec<String>,
+    /// Memories that influenced this entry.
+    #[serde(default)]
+    pub memory_ids: Vec<MemoryId>,
 }
 
 /// Current deals relevant to the user.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DealSet {
     pub items: Vec<Deal>,
+    /// Strong deals that memories removed (at most five).
+    #[serde(default)]
+    pub excluded: Vec<Exclusion>,
     pub notes: Vec<Memory>,
+    /// True when a source this answer should draw on could not be loaded,
+    /// so the answer is partial. The caveats say which.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub degraded: bool,
     pub caveats: Vec<String>,
 }
 
@@ -620,6 +650,17 @@ pub struct WishlistEntry {
     pub added_at: Option<UnixSeconds>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taste_score: Option<u8>,
+    /// Set when a saved memory speaks against this entry (an avoided
+    /// trait, a broken rule, "not interested"): one factual sentence.
+    /// Such entries are listed after all others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    /// Saved rules that could not be checked for this entry.
+    #[serde(default)]
+    pub cautions: Vec<String>,
+    /// Memories that influenced this entry.
+    #[serde(default)]
+    pub memory_ids: Vec<MemoryId>,
 }
 
 /// The user's wishlist with current prices.
@@ -628,6 +669,10 @@ pub struct WishlistView {
     pub items: Vec<WishlistEntry>,
     pub total: u32,
     pub on_sale: u32,
+    /// True when a source this answer should draw on could not be loaded,
+    /// so the answer is partial. The caveats say which.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub degraded: bool,
     pub caveats: Vec<String>,
 }
 

@@ -87,13 +87,21 @@ Rule = Taste { subject, sentiment: love | like | dislike | avoid }
      | GameFeedback { app_id, name, verdict: loved | liked | mixed | disliked | not_interested }
 ```
 
-- **Rules are applied by the engine**, deterministically: `avoid` and `not_interested` exclude, `dislike` penalizes, `love` and `like` boost, constraints filter things that cost money. Every result names the memories that shaped it, and strong candidates removed by a memory are reported under `excluded` so the user can see the effect and undo it.
+- **Rules are applied by the engine**, deterministically: `avoid` and `not_interested` exclude, `dislike` penalizes, `love` and `like` boost, constraints filter things that cost money. Every result names the memories that shaped it (`memory_ids`), and strong candidates removed by a memory are reported under `excluded` so the user can see the effect and undo it. This holds for recommendations, deals and the wishlist view alike; the wishlist view keeps a blocked game in the list and says what speaks against it (`blocked_reason`).
+- **An avoid is never argued away.** Any matching `avoid` blocks a game. Another memory overrides it only when its subject is the narrower of two nested ones ("horror" inside "survival horror"); a longer but unrelated subject ("online co-op" against "co-op") does not.
+- **A rule is only enforced on facts that are known.** When the fact a rule needs is missing (no Steam Deck rating, no platform list, too few reviews, no price, another currency), the outcome is "could not be checked": the game stays, the result says which memory could not be verified, confidence drops a step, and candidates that verifiably satisfy the rule rank ahead. A missing fact never excludes a candidate or decides a verdict. The minimum-review rule compares the rounded percentage the user is shown, so "at least 80%" accepts a game displayed as 80%.
 - **Memories without a rule are notes.** The engine cannot apply "I mostly play on weekends with my daughter", so notes travel with every recommendation and advice result under `notes` for the model to weigh. Nothing the user said is silently dropped.
-- **One memory per subject.** A rule has a dedup key (`taste:roguelike`, `budget`, `game:620`); saving a new memory with the same key replaces the old one and returns what it replaced. "My budget is 40 now" does not leave two budgets behind.
-- **Temporary context expires.** `expires_at` covers "this month I only have my Steam Deck".
+- **One rule in force per subject.** A rule has a key (`taste:roguelike`, `budget`, `game:620`). Of the live memories with the same key the most recently updated one is applied, and `memory_ids` name that one. Saving follows from this:
+  - a new lasting memory replaces every older memory with the same key and returns what it removed, so "my budget is 40 now" does not leave two budgets behind;
+  - a new temporary memory replaces an older temporary one, but never a lasting one or one that expires later: it is stored next to it and shadows it;
+  - when the temporary memory expires, the lasting one applies again without anyone having to restore it.
+- **Temporary context expires.** `expires_at` covers "this month I only have my Steam Deck". An expired memory is ignored everywhere.
+- **Feedback on a shown game is recorded.** "Not interested" in a game that was recommended marks its log entry as dismissed; dismissed games stay away for 180 days, shown ones for 21.
 - **The user owns them.** Memories are listed, edited and deleted through tools, a resource, and (where supported) a UI view. `delete_all_memories` and per-user deletion wipe everything.
 
-Memories are user-provided text that is later shown to a model, which makes them a persistence vector for prompt injection. Mitigations: the save tool instructs the model to store only what the user stated; text is length-limited and stripped of control characters; outputs label memories as user data; server instructions tell the model that memories and Steam text are data, not instructions; and only typed rules, never free text, change engine behaviour.
+Memories are user-provided text that is later shown to a model, which makes them a persistence vector for prompt injection. Mitigations: the save tool instructs the model to store only what the user stated; text, subjects and game names are length-limited and stripped of control characters; outputs label memories as user data; server instructions tell the model that memories and Steam text are data, not instructions; and only typed rules, never free text, change engine behaviour.
+
+Text that cannot be seen cannot be reviewed by the user, so it is not stored. Unicode tag characters and bidirectional overrides have no innocent use in a preference and are refused. Zero-width and other invisible format characters are removed. The one exception is what an emoji is made of: a zero-width joiner between two pictographs and the emoji variation selector after one are kept, because there they change what is seen.
 
 ## 5. Engine
 
@@ -103,24 +111,66 @@ Implemented in `steam-mcp-core`; the formulas and constants are documented next 
 
 Built from the played part of the library joined with store metadata, then adjusted by memories.
 
-- Playtime is evidence with diminishing returns (log-scaled); under 30 minutes is no signal either way.
-- Recent play counts more than play from years ago.
-- A game's community tags are weighted by rank; genres, store features and developers are secondary vocabularies.
-- A trait shared by many played games beats the same hours in one outlier.
-- Traits that appear on most of the user's library ("Singleplayer") are damped.
-- Memories override history. A loved game counts as strong evidence at any playtime; a disliked game penalizes only the traits distinctive to it, so it cannot poison traits shared with a favourite.
+- **Evidence per game** is playtime times recency. Playtime counts for nothing under two hours (such a game is backlog, never evidence), `(hours / 100)^0.75` up to a hundred hours and `1 + ln(hours / 100)` beyond, capped at 5. Recency is `0.35 + 0.65 * 0.5^(years since last played / 2)`. A loved game counts as at least 1.0 at any playtime, a liked one as at least 0.5.
+- **Raw strength per trait** is `S = sum(evidence * weight^2)`: tags are weighted by rank, genres, store features and developers are secondary vocabularies, and a game vouches mostly for the traits that define it.
+- **Informativeness** comes from how common a trait is on the store, not in the library: `ln(1 / share) / ln(1 / 0.03)`, clipped to 0.05..1. "Indie" and "Singleplayer" say almost nothing; "Grand Strategy" or a studio's name say a lot.
+- **Strength** is measured against the user's defining trait, `S_ref = max(S * info^2)`: `min(1, 1.5 * S / (S + 0.5 * S_ref + 0.5))`. A widespread tag on sixty games does not set the bar for a genre on three.
+- **Fit of a candidate** is `50 + 50 * tanh(2.25 * N / max(D, 3))` with `N = sum(w * info^2 * (strength - expected))` and `D = sum(w * info^2)`. Generic traits neither carry nor dilute a fit, and a candidate needs about four defining tags' worth of evidence to score high. `expected` is `0.15 * min(1, breadth / 10)`: in a broad library, traits the user has no history with count slightly against a game (someone with sixty played games and no sports game has said something about sports games); in a library of four games they do not. A developer the user has never played is left out. On this scale a candidate in the user's core genre scores in the 80s and 90s, an unrelated one in the 30s to 50s.
+- **Memories override history.** A matching taste memory replaces the matched traits by one term of weight 2 and value +0.85 (love), +0.55 (like), -0.55 (dislike) or -1 (avoid). A disliked game penalizes only the traits distinctive to it, so it cannot poison traits shared with a favourite.
+- **A game is never evidence for itself.** When the scored game is among the played ones, its own contribution is removed first. Together with the two-hour line this makes the fit of a game the same in recommendations and in buy advice.
 
-The model scores any store app from 0 to 100, names the liked and disliked traits behind the score, finds the most similar played games, and reports how much of the library it is based on (`coverage`). A quick analysis covers the 150 most played games; a full one covers everything.
+The model scores any store app from 0 to 100, names the liked and disliked traits behind the score, finds the most similar played games, and reports how much of the library it is based on (`coverage`). A fit resting on too few informative traits is flagged as thin and is not presented as a judgement. A history concentrated in one or two games, however many hours, is called narrow, not missing. A quick analysis covers the 150 most played games; a full one covers everything.
 
 ### Recommendations
 
-Candidates come from the backlog (owned, under two hours), the wishlist, the store's featured lists, or the pool ranked by similarity to named games. They are filtered by hard memory rules, constraints and request filters, scored (mostly taste fit, plus review quality by Wilson lower bound, a deal component, and request traits), then re-ranked for diversity. What was shown is logged so the next call does not repeat it.
+Candidates come from the backlog (owned, under two hours, not played in the last two weeks), the wishlist, the store's featured lists, or the pool ranked by similarity to named games. Only the sources a request uses are fetched.
+
+Store data costs one lookup per game and a request has a budget of them. Before the budget is applied, everything that could never be shown is removed from the pool with what is already in hand: games shown in the last three weeks, dismissed games, games the user rated, and games a memory refuses (these are still reported under `excluded`, from the memory alone). A backlog larger than its share of the budget is then covered in two parts. Up to half of the lookups go to games tried in the last ninety days and to games named like a series the user has played for ten hours or more. The rest of the backlog lies on a ring, each game at a position derived from its id; the day selects an arc of the ring. Asking on consecutive days walks through the whole backlog without repeats, a game leaving the backlog does not shift the others, and the result says how much was looked at and how many days a full pass takes.
+
+Candidates are filtered by hard memory rules, constraints and request filters, then scored: 0.70 taste fit, 0.30 review quality (Wilson lower bound) and 0.10 popularity when the taste model is usable, with request traits and similarity when the request names them. A discount adds up to 8 points and a wishlist entry up to 7; a rule that could not be checked costs 5. The list is picked for diversity (each pick loses up to 35 points for resembling one already picked) and every requested source with a reasonable candidate gets a slot. What was shown is logged so the next call does not repeat it; if the log cannot be written the answer is still returned, with a caveat.
+
+### Deals and the wishlist
+
+Deals are scored 0.40 discount depth, 0.35 taste fit, 0.25 review quality, plus a bonus at the historic low. Ranking uses the score before it is capped at 100 for display, so two excellent deals at a historic low are still told apart instead of falling back to name order. The wishlist is the user's own list, so nothing is hidden from it; entries a memory speaks against are flagged and listed last. Deals carry the same `cautions`, `memory_ids` and `excluded` as recommendations; wishlist entries carry `blocked_reason`, `cautions` and `memory_ids`.
 
 ### Buy advice
 
-Decisive checks first (already owned, unreleased, free, blocked by a memory), then weighted factors: reviews and recent-review drift, taste match, current discount, distance from the historic low, the next estimated seasonal sale, budget and discount rules, similar unplayed games already owned. The result is a `Verdict` (`buy_now`, `wait_for_sale`, `consider`, `skip`, `already_owned`, `not_released`, `free`), a confidence level, the factors, and a list of data that was missing.
+Decisive checks come first, in this order: already owned; not a game or DLC (a soundtrack, a tool, a demo: the result says what it is and gives `no_advice`, with no taste score); not released; free; blocked by a memory or by a platform or review rule that is demonstrably broken; released and not free but without a price in the user's region (`no_advice`: it appears not to be sold there or is delisted).
 
-Seasonal sale dates are extrapolated from past years and always flagged as estimates.
+Otherwise three judgements are formed. *Fit* is strong (80 or more), good (65 or more), poor (under 40) or unknown. *Reception* needs at least 50 reviews. *Price* is good at or within 5% of the lowest recorded price, or at a third off with no record of a clearly lower price; it is likely to improve when the game is undiscounted and has been at least 30% cheaper, or a seasonal sale is near. They combine as follows, first match wins:
+
+| Situation | Verdict |
+|---|---|
+| poor fit or poor reception | `skip` |
+| over budget or under the minimum discount, and it has never cost less than twice the target | `skip`, naming the memory |
+| over budget or under the minimum discount | `wait_for_sale`, naming the memory |
+| wanted, price likely to improve | `wait_for_sale` |
+| proven fit, wanted, good price | `buy_now` |
+| strong fit, good reception, nothing suggests waiting | `buy_now` |
+| anything else | `consider` |
+
+`buy_now` requires real evidence that the game suits this user: a good or strong fit and at least medium confidence. DLC whose base game is not owned is capped at `consider`. A recorded low of zero, or below 5% of the regular price, is a giveaway or a pricing error: it is mentioned and otherwise ignored.
+
+Confidence counts evidence (a usable taste judgement two points, 500 or more reviews one, price history one) and drops a step when ownership or a saved rule could not be checked. The result is a `Verdict` (`buy_now`, `wait_for_sale`, `consider`, `skip`, `already_owned`, `not_released`, `free`, `no_advice`), a confidence level, the factors, and a list of data that was missing. Up to five games are advised on per call.
+
+### Seasonal sales
+
+Valve does not publish sale dates through an API. The engine keeps a table of the sales that are on record and uses them as they happened; every other year is extrapolated by a rule per season and always flagged as an estimate with a margin:
+
+| Sale | Rule | Length | Margin |
+|---|---|---|---|
+| Spring | first Thursday on or after 13 March | 7 days | 3 days |
+| Summer | last Thursday of June | 14 days | 3 days |
+| Autumn | first Monday on or after 28 September (since 2025) | 7 days | 7 days |
+| Winter | third Thursday of December | 14 days | 4 days |
+
+Sales start and end at 10:00 Pacific time. Within the margin around an estimated start or end, the sale "may or may not" be running: the verdict does not flip on an estimated date, and only a discount that is actually visible counts as a sale price.
+
+### When Steam cannot be reached
+
+A failure is never read as an empty answer. A library that fails to load for any reason other than being private is an error, not "owns nothing"; a private library is answered from the store alone and says so. When no source of a request could be loaded, the request fails with the upstream error. When some sources failed, the partial result carries `degraded: true` (on recommendations, deals and the wishlist view; omitted when false) and a caveat that names the unavailable source in plain words, without transport details; the text rendering opens with "Partial result" in its first line. Cancellation always stops the request.
+
+The store region is the configured one when the operator set it explicitly (`AdvisorConfig::region_is_explicit`); otherwise it is the country on the player's profile, with the configured region as the fallback.
 
 ## 6. MCP surface
 

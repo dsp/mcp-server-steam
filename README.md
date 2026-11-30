@@ -170,7 +170,10 @@ This project is not affiliated with Valve or Steam. Steam and the Steam logo are
 cargo test --workspace --all-features     # unit, integration and protocol tests
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cd crates/server/ui/tests && npm ci && npm test   # MCP Apps views in a headless browser
+cargo build -p mcp-server-steam --features interop && (cd tests/interop && npm ci && npm test)   # the built binary against the official TypeScript client
 ```
+
+The last line builds a test binary that must never be released: see [tests/interop/README.md](tests/interop/README.md).
 
 The workspace has four crates: `crates/core` (domain model and the advisor engine, no I/O), `crates/client` (Steam and IsThereAnyDeal clients), `crates/storage` (SQLite) and `crates/server` (the MCP server, CLI and HTTP layer). [docs/DESIGN.md](docs/DESIGN.md) explains the design and [docs/PLAN.md](docs/PLAN.md) how it was built.
 

@@ -141,7 +141,7 @@ Nearly every option is also an environment variable. Run `mcp-server-steam --hel
 
 | Variable | Meaning |
 |---|---|
-| `STEAM_API_KEY` | Steam Web API key. Needed for library, play history and wishlist; store search, game facts and deals work without it. Environment only. |
+| `STEAM_API_KEY` | Steam Web API key. Needed for library, play history and wishlist. Store search, game facts, buy advice, deals and store recommendations work without it and say that ownership and taste are unknown. Environment only. |
 | `STEAM_ID` | The Steam account to act as: SteamID64, custom profile name or profile URL. Prefer the SteamID64, which stays with the account. Required except in OAuth mode, where only the SteamID64 is accepted. |
 | `ITAD_API_KEY` | Optional [IsThereAnyDeal](https://isthereanydeal.com) key. Adds price history ("lowest price ever", "usual sale price") to buy advice and deals. Environment only. |
 | `STEAM_COUNTRY` | Two-letter store region for prices, such as `DE` or `GB`. Default: the country on the Steam profile, or `US` when the profile does not say. |

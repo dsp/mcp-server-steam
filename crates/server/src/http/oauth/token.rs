@@ -23,6 +23,12 @@
 //! Refresh tokens are always issued, whether or not `offline_access` was
 //! requested. Hosted clients do not reliably ask for it, and a session
 //! that ended every hour would send the user through Steam each time.
+//!
+//! The rate limit counts requests that fail. One that succeeds (a code
+//! that redeems, a refresh token that rotates) is never refused for what
+//! anybody did from the same address; see `ratelimit` for why. A failed
+//! request costs little: what does not have the shape of a code or token
+//! is refused without a lookup.
 
 use std::sync::Arc;
 
@@ -36,18 +42,31 @@ use steam_mcp_storage::{
 };
 
 use super::cimd::{MAX_CLIENT_ID_BYTES, MetadataUrl};
-use super::secrets::{is_code_verifier, pkce_matches, random_secret};
+use super::ratelimit::RateLimiter;
+use super::secrets::{is_code_verifier, is_secret_shaped, pkce_matches, random_secret};
 use super::{
     ACCESS_TOKEN_TTL_SECONDS, BodyError, OAuthServer, Params, REFRESH_TOKEN_TTL_SECONDS, Repeated,
     has_scope, internal_error, normalize_scope, oauth_error, read_body, too_many_requests,
 };
 use crate::http::client_ip::ClientIp;
+use std::net::IpAddr;
 
-/// Longest code or token accepted for lookup. Real ones are 51 bytes.
-const MAX_SECRET_BYTES: usize = 256;
-
-const ACCESS_PREFIX: &str = "smcp_at_";
+pub(crate) const CODE_PREFIX: &str = "smcp_ac_";
+pub(crate) const ACCESS_PREFIX: &str = "smcp_at_";
 const REFRESH_PREFIX: &str = "smcp_rt_";
+
+/// Lets a request that succeeded through and counts one that failed.
+/// Once `caller` has used up its failures, further ones are answered `429`
+/// instead of with their own error.
+fn count_failure(limiter: &RateLimiter, caller: IpAddr, response: Response) -> Response {
+    if response.status().is_success() {
+        return response;
+    }
+    match limiter.hit(caller) {
+        Ok(()) => response,
+        Err(limited) => too_many_requests(limited),
+    }
+}
 
 fn invalid_request(description: &str) -> Response {
     oauth_error(StatusCode::BAD_REQUEST, "invalid_request", description)
@@ -93,10 +112,7 @@ impl Form {
 }
 
 /// Reads the form of a token or revocation request, or says why not.
-async fn read_form(server: &OAuthServer, request: Request) -> Result<Form, Response> {
-    if let Err(limited) = server.token_limit.hit(ClientIp::of(&request)) {
-        return Err(too_many_requests(limited));
-    }
+async fn read_form(request: Request) -> Result<Form, Response> {
     if request.headers().contains_key(header::AUTHORIZATION) {
         // RFC 6749, section 5.2: a client that tried to authenticate with
         // a header gets 401 and a challenge.
@@ -125,6 +141,13 @@ async fn read_form(server: &OAuthServer, request: Request) -> Result<Form, Respo
                 "The request is too large.",
             ));
         }
+        Err(BodyError::TooSlow) => {
+            return Err(oauth_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "invalid_request",
+                "The request body did not arrive in time.",
+            ));
+        }
     };
     let form = Form(Params::parse(&body));
     if form.get("client_secret")?.is_some() {
@@ -136,8 +159,9 @@ async fn read_form(server: &OAuthServer, request: Request) -> Result<Form, Respo
 }
 
 pub(crate) async fn token(State(server): State<Arc<OAuthServer>>, request: Request) -> Response {
+    let caller = ClientIp::of(&request);
     let outcome = async {
-        let form = read_form(&server, request).await?;
+        let form = read_form(request).await?;
         match form.get("grant_type")? {
             Some("authorization_code") => server.exchange_code(&form).await,
             Some("refresh_token") => server.refresh(&form).await,
@@ -149,7 +173,8 @@ pub(crate) async fn token(State(server): State<Arc<OAuthServer>>, request: Reque
             None => Err(invalid_request("grant_type is missing.")),
         }
     };
-    outcome.await.unwrap_or_else(|response| response)
+    let response = outcome.await.unwrap_or_else(|response| response);
+    count_failure(&server.token_limit, caller, response)
 }
 
 /// A freshly minted token pair. The plaintext exists only here, on its
@@ -235,10 +260,12 @@ impl OAuthServer {
                 "code_verifier must be 43 to 128 unreserved characters.",
             ));
         }
-        let client_id = self.token_client(form).await?;
-        if code.len() > MAX_SECRET_BYTES {
+        // What does not look like a code is refused before anything is
+        // looked up, the client included.
+        if !is_secret_shaped(code, CODE_PREFIX) {
             return Err(invalid_grant());
         }
+        let client_id = self.token_client(form).await?;
 
         let redemption = self
             .store
@@ -340,10 +367,10 @@ impl OAuthServer {
                 )
             })?),
         };
-        let client_id = self.token_client(form).await?;
-        if presented.len() > MAX_SECRET_BYTES {
+        if !is_secret_shaped(presented, REFRESH_PREFIX) {
             return Err(invalid_grant());
         }
+        let client_id = self.token_client(form).await?;
 
         // Always through the rotation, with whatever was presented: only
         // the rotation recognises a token that was used before.
@@ -427,31 +454,44 @@ impl OAuthServer {
 ///
 /// Revoking either token of a grant ends the whole grant. The answer is
 /// `200` whether or not the token existed, so the endpoint cannot be used
-/// to test tokens.
+/// to test tokens. (A caller that keeps sending things that are not
+/// tokens is answered `429` after a while, like for any other failure.)
 pub(crate) async fn revoke(State(server): State<Arc<OAuthServer>>, request: Request) -> Response {
-    let form = match read_form(&server, request).await {
-        Ok(form) => form,
-        Err(response) => return response,
+    let caller = ClientIp::of(&request);
+    let outcome = async {
+        let form = read_form(request).await?;
+        let token = form.require("token")?;
+        let kind = if is_secret_shaped(token, ACCESS_PREFIX) {
+            TokenKind::Access
+        } else if is_secret_shaped(token, REFRESH_PREFIX) {
+            TokenKind::Refresh
+        } else {
+            return Ok(false);
+        };
+        let found = server
+            .store
+            .find_token(&SecretHash::of(token), kind)
+            .await
+            .map_err(|error| internal_error("cannot look up a token", &error))?;
+        let Some(record) = found else {
+            return Ok(false);
+        };
+        server
+            .store
+            .revoke_family(&record.family_id)
+            .await
+            .map_err(|error| internal_error("cannot revoke a token family", &error))?;
+        tracing::debug!(steam_id = %record.steam_id, "a client revoked its tokens");
+        Ok(true)
     };
-    let token = match form.require("token") {
-        Ok(token) => token,
-        Err(response) => return response,
-    };
-    if token.len() <= MAX_SECRET_BYTES {
-        let hash = SecretHash::of(token);
-        for kind in [TokenKind::Access, TokenKind::Refresh] {
-            match server.store.find_token(&hash, kind).await {
-                Ok(Some(record)) => {
-                    if let Err(error) = server.store.revoke_family(&record.family_id).await {
-                        return internal_error("cannot revoke a token family", &error);
-                    }
-                    tracing::debug!(steam_id = %record.steam_id, "a client revoked its tokens");
-                    break;
-                }
-                Ok(None) => {}
-                Err(error) => return internal_error("cannot look up a token", &error),
-            }
-        }
+    let done = super::json(StatusCode::OK, &json!({}));
+    match outcome.await {
+        Ok(true) => done,
+        // Nothing was revoked: answered the same, but counted.
+        Ok(false) => match server.token_limit.hit(caller) {
+            Ok(()) => done,
+            Err(limited) => too_many_requests(limited),
+        },
+        Err(response) => count_failure(&server.token_limit, caller, response),
     }
-    super::json(StatusCode::OK, &json!({}))
 }

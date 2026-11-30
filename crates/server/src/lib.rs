@@ -44,6 +44,8 @@ pub mod config;
 pub mod errors;
 pub mod http;
 pub mod identity;
+#[cfg(feature = "interop")]
+pub mod interop;
 mod limits;
 pub mod maintenance;
 pub mod params;

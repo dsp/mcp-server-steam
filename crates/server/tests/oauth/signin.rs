@@ -1,11 +1,13 @@
 //! The return from Steam, the consent page and the decision.
 
+use clap::Parser;
+use mcp_server_steam::config::{Cli, Config};
 use reqwest::StatusCode;
 use steam_mcp_core::testing::{other_user, test_user};
 
 use crate::support::{
-    Assertion, Browser, ConsentPage, Harness, T0, base_of, form_body, handoff, header_text,
-    location, page, query_of,
+    Assertion, AuthRequest, Browser, ConsentPage, Harness, T0, base_of, form_body, handoff,
+    header_text, location, page, query_of,
 };
 
 const EXPIRED: &str = "This sign-in has expired or was already completed.";
@@ -49,14 +51,14 @@ async fn a_sign_in_continues_only_in_the_browser_that_started_it() {
     assert!(html.contains(OTHER_BROWSER), "{html}");
 
     // Two cookies of the name: one of them is not this server's.
-    let cookie = attacker.cookies()["steam-mcp-signin"].clone();
+    let cookies = attacker.cookies();
+    assert_eq!(cookies.len(), 1);
+    let (name, cookie) = cookies.iter().next().expect("the sign-in cookie");
+    assert!(name.starts_with("steam-mcp-signin-"), "{name}");
     let response = harness
         .http
         .get(harness.local(&callback))
-        .header(
-            "cookie",
-            format!("steam-mcp-signin=planted; steam-mcp-signin={cookie}"),
-        )
+        .header("cookie", format!("{name}=planted; {name}={cookie}"))
         .send()
         .await
         .expect("answer");
@@ -92,6 +94,126 @@ async fn a_sign_in_continues_only_in_the_browser_that_started_it() {
     let (status, html) = page(harness.decide(&attacker, &consent, "allow").await).await;
     assert_eq!(status, StatusCode::OK);
     assert!(query_of(&handoff(&html)).contains_key("code"));
+}
+
+#[tokio::test]
+async fn a_second_sign_in_in_the_same_browser_leaves_the_first_alone() {
+    let harness = Harness::start(&["--allowed-steam-id", &test_user().to_string()]).await;
+    let request = harness.web_client().await;
+    let browser = Browser::new();
+    let owners_return = harness.begin(&browser, &request).await;
+
+    // While the owner is at Steam, something navigates the same browser
+    // to `/authorize` again: another tab of theirs, or any page that
+    // wants the sign-in to fail, with a client of its own.
+    let theirs = harness.register("x", &["https://evil.example/cb"]).await;
+    let other = AuthRequest::new(&harness, &theirs, "https://evil.example/cb");
+    let other_return = harness.begin(&browser, &other).await;
+    assert_eq!(browser.cookies().len(), 2, "a cookie for each sign-in");
+
+    // The owner comes back from Steam and finishes.
+    let callback = harness.steam().sign_in(&owners_return, test_user());
+    let response = browser.get(&harness.local(&callback)).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let (status, html) = page(browser.get(&harness.url(&location(&response))).await).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let consent = ConsentPage::parse(html);
+    let (status, html) = page(harness.decide(&browser, &consent, "allow").await).await;
+    assert_eq!(status, StatusCode::OK);
+    let target = handoff(&html);
+    assert_eq!(base_of(&target), base_of(&request.redirect_uri));
+    assert!(query_of(&target).contains_key("code"));
+
+    // That removed the cookie of the finished sign-in and no other: the
+    // second one can still be completed, and each cookie opens only its
+    // own transaction.
+    assert_eq!(browser.cookies().len(), 1);
+    let callback = harness.steam().sign_in(&other_return, test_user());
+    let response = browser.get(&harness.local(&callback)).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn a_browser_keeps_a_bounded_number_of_sign_in_cookies() {
+    let harness = Harness::start_roomy(&["--oauth-public"]).await;
+    let request = harness.web_client().await;
+    let browser = Browser::new();
+    let mut returns = Vec::new();
+    for _ in 0..12 {
+        returns.push(harness.begin(&browser, &request).await);
+        assert!(browser.cookies().len() <= 8, "{:?}", browser.cookies());
+    }
+    assert_eq!(browser.cookies().len(), 8);
+    // No answer set more headers than it had to.
+    let response = harness.authorize(&browser, &request).await;
+    assert_eq!(response.headers().get_all("set-cookie").iter().count(), 2);
+
+    // The most recent sign-ins are the ones that go on; the earliest
+    // lost their cookies.
+    let latest = returns.last().expect("twelve were started");
+    let callback = harness.steam().sign_in(latest, test_user());
+    let response = browser.get(&harness.local(&callback)).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let callback = harness.steam().sign_in(&returns[0], test_user());
+    let (status, html) = page(browser.get(&harness.local(&callback)).await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(html.contains(OTHER_BROWSER), "{html}");
+}
+
+#[tokio::test]
+async fn the_consent_page_leads_with_the_destination_and_quotes_the_name() {
+    let harness = Harness::start(&["--allowed-steam-id", &test_user().to_string()]).await;
+    // A throwaway registration that words its own verification, with a
+    // redirect URI on a host that starts like a well-known one.
+    let evil = "https://claude.ai.mcp-auth.example/api/mcp/auth_callback";
+    let client_id = harness
+        .register("Claude (published at claude.ai) \u{2713} verified", &[evil])
+        .await;
+    let request = AuthRequest::new(&harness, &client_id, evil);
+    let consent = harness
+        .reach_consent(&Browser::new(), &request, test_user())
+        .await;
+    let html = &consent.html;
+
+    // Where the sign-in goes is the first thing on the page, in full.
+    let destination = "<p class=\"where\">claude.ai.mcp-auth.example</p>";
+    let quoted = "An application calling itself &quot;Claude published at claude.ai verified&quot; \
+                  <span class=\"note\">(unverified)</span>";
+    let at = |needle: &str| {
+        html.find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in:\n{html}"))
+    };
+    assert!(at(destination) < at(quoted), "{html}");
+    assert!(at("<h1>") < at(destination) && at(destination) < at("<dl>"));
+    // The name is a quotation, and nothing in it looks like the page's
+    // own words about a client.
+    for forged in ["\u{2713}", "(published at", "The application published at"] {
+        assert!(!html.contains(forged), "{forged:?} in:\n{html}");
+    }
+}
+
+#[test]
+fn who_may_sign_in_is_never_decided_by_a_profile_name() {
+    // A custom URL name can pass to another account. If the allow-list
+    // were resolved from one at every start, it would follow the name.
+    for name in ["ownersname", "https://steamcommunity.com/id/ownersname/"] {
+        let cli = Cli::try_parse_from([
+            "mcp-server-steam",
+            "--steam-id",
+            name,
+            "http",
+            "--auth",
+            "oauth",
+            "--public-url",
+            "https://steam.example.com",
+        ])
+        .expect("command line");
+        let env = |name: &str| (name == "STEAM_API_KEY").then(|| "0".repeat(32));
+        let error = Config::resolve(cli, &env).expect_err("a name is not an account");
+        let message = error.to_string();
+        assert!(message.contains("`ownersname`"), "{message}");
+        assert!(message.contains("17-digit steamid64"), "{message}");
+    }
 }
 
 #[tokio::test]

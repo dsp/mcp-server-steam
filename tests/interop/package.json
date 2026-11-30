@@ -1,0 +1,18 @@
+{
+  "name": "steam-mcp-interop-tests",
+  "description": "Interoperability tests: the official TypeScript MCP client against the built mcp-server-steam binary.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-timeout=120000"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/ext-tasks": "0.2.3",
+    "ajv": "8.20.0",
+    "zod": "4.6.7"
+  }
+}

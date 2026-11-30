@@ -18,6 +18,8 @@
 //! working while its metadata host is down, and its document is only
 //! fetched again at the next `/authorize`.
 
+use std::net::IpAddr;
+
 use super::OAuthServer;
 use super::cimd::{FetchError, MAX_CLIENT_ID_BYTES, MetadataUrl};
 
@@ -50,7 +52,13 @@ pub(crate) enum ClientError {
 }
 
 impl OAuthServer {
-    pub(crate) async fn find_client(&self, client_id: &str) -> Result<Client, ClientError> {
+    /// The client `client_id`, asked for by `caller` (which matters only
+    /// for the budget of metadata fetches).
+    pub(crate) async fn find_client(
+        &self,
+        client_id: &str,
+        caller: IpAddr,
+    ) -> Result<Client, ClientError> {
         if client_id.len() > MAX_CLIENT_ID_BYTES {
             return Err(ClientError::Unknown);
         }
@@ -58,7 +66,7 @@ impl OAuthServer {
             let url = MetadataUrl::parse(client_id).map_err(ClientError::Metadata)?;
             let metadata = self
                 .documents
-                .get(&url)
+                .get(&url, caller)
                 .await
                 .map_err(ClientError::Metadata)?;
             return Ok(Client {
@@ -82,8 +90,9 @@ impl OAuthServer {
         }
     }
 
-    /// Marks a registered client as in use, which protects it from being
-    /// evicted when the registration table is full.
+    /// Marks a client as in use, which protects a registration from being
+    /// evicted when the registration table is full, and a metadata
+    /// document when the document cache is.
     ///
     /// Called only when tokens are issued, that is, after a user who is
     /// allowed here signed in and consented. Registering, or merely
@@ -92,6 +101,7 @@ impl OAuthServer {
     /// the clients people actually use.
     pub(crate) async fn mark_client_used(&self, client_id: &str) {
         if MetadataUrl::is_candidate(client_id) {
+            self.documents.mark_used(client_id);
             return;
         }
         if let Err(error) = self.store.touch_client(client_id).await {
@@ -100,8 +110,9 @@ impl OAuthServer {
     }
 }
 
-/// How the consent page should name where a client's identity comes from.
-pub(crate) fn verified_host(client_id: &str) -> Option<String> {
+/// The host a client's metadata document is published on, for the
+/// consent page; `None` for a client that registered itself.
+pub(crate) fn metadata_host(client_id: &str) -> Option<String> {
     MetadataUrl::is_candidate(client_id)
         .then(|| MetadataUrl::parse(client_id).ok())
         .flatten()

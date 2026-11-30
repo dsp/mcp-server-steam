@@ -2,12 +2,15 @@
 //!
 //! ```text
 //! connection ─▶ cap on connections, header timeout, header size limit
-//! request ─▶ deadline ─▶ caller address ─┬─▶ origin check ─┬─▶ GET  /healthz
-//!                                        │                 └─▶ gzip ─▶ auth ─▶ rmcp ─▶ SteamMcpServer
-//!                                        │                     (Host allow-list, body limit,
-//!                                        │                      protocol headers, POST only)
-//!                                        └─▶ OAuth endpoints (`--auth oauth` only, see `oauth`)
+//! request ─▶ deadline ─▶ caller address ─▶ cap per caller ─┬─▶ origin check ─┬─▶ GET  /healthz
+//!                                                          │                 └─▶ gzip ─▶ auth ─▶ body deadline ─▶ rmcp ─▶ SteamMcpServer
+//!                                                          │                     (Host allow-list, body limit,
+//!                                                          │                      protocol headers, POST only)
+//!                                                          └─▶ OAuth endpoints (`--auth oauth` only, see `oauth`)
 //! ```
+//!
+//! The cap per caller exists only when a proxy reports who the caller is
+//! (see [`admission`]).
 //!
 //! Every request stands alone: no sessions, no `GET` stream, no server
 //! state between requests. That is what lets the server run behind a load
@@ -18,6 +21,7 @@
 //! The server speaks plain HTTP. On the internet it belongs behind a
 //! reverse proxy that terminates TLS.
 
+pub mod admission;
 pub mod auth;
 pub mod client_ip;
 pub mod oauth;
@@ -47,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tower_http::compression::CompressionLayer;
 
+use self::admission::{InFlight, RefusalSummary};
 use self::auth::AuthMode;
 use self::client_ip::ClientIpSource;
 use self::origin::{Origin, OriginPolicy, PublicUrl};
@@ -107,6 +112,9 @@ pub struct HttpConfig {
     pub client_ip: ClientIpSource,
     /// Connections served at once.
     pub max_connections: usize,
+    /// Requests one caller address may have in progress at once. Applied
+    /// only when `client_ip` tells callers apart.
+    pub max_requests_per_caller: usize,
     /// Time allowed for a request head, and for idling between requests.
     pub header_read_timeout: Duration,
 }
@@ -125,6 +133,7 @@ impl HttpConfig {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             client_ip: ClientIpSource::default(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_requests_per_caller: admission::DEFAULT_MAX_REQUESTS_PER_CALLER,
             header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
         }
     }
@@ -185,6 +194,18 @@ pub fn check_exposure(
     }
 }
 
+/// Whether the server authenticates callers behind a proxy that does not
+/// say who they are. Limits per address are then limits for everybody,
+/// which the operator should know.
+fn shares_one_caller_address(config: &HttpConfig) -> bool {
+    config.auth.authenticates()
+        && !config.client_ip.tells_callers_apart()
+        && config
+            .public_url
+            .as_ref()
+            .is_some_and(|url| !url.origin().is_loopback())
+}
+
 /// The `Host` values rmcp accepts: loopback names always (health checks,
 /// local clients), the public URL's host, and the specific address the
 /// server listens on. Anything else is treated as DNS rebinding.
@@ -236,9 +257,15 @@ fn build_router(
     );
     // Layers added later run earlier. Compression sits outside the auth
     // check and only ever sees its responses; by default it leaves event
-    // streams (progress) and tiny bodies alone.
+    // streams (progress) and tiny bodies alone. A request that is refused
+    // by the auth check never has its body read; one that passes (or, with
+    // `--auth none`, any) has a deadline for it.
     let protected = Router::new()
         .route_service(MCP_PATH, mcp)
+        .layer(middleware::from_fn_with_state(
+            admission::BODY_READ_TIMEOUT,
+            admission::bound_body,
+        ))
         .layer(middleware::from_fn_with_state(
             Arc::new(config.auth.clone()),
             auth::authenticate,
@@ -258,6 +285,14 @@ fn build_router(
     if let AuthMode::OAuth(oauth) = &config.auth {
         app = app.merge(oauth.routes());
     }
+    // Per caller only when callers can be told apart: otherwise every
+    // request counts as the proxy, and the cap would be one for everybody.
+    if config.client_ip.tells_callers_apart() {
+        app = app.layer(middleware::from_fn_with_state(
+            InFlight::new(config.max_requests_per_caller),
+            admission::limit_in_flight,
+        ));
+    }
     app.layer(middleware::from_fn_with_state(
         Arc::new(config.client_ip.clone()),
         client_ip::attribute,
@@ -266,6 +301,7 @@ fn build_router(
         RequestRules {
             time_limit: config.request_timeout,
             auth: config.auth.name(),
+            refusals: Arc::new(RefusalSummary::default()),
         },
         enforce_deadline,
     ))
@@ -309,11 +345,13 @@ fn timed_out() -> Response {
 }
 
 /// What the outermost middleware needs to know.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RequestRules {
     time_limit: Duration,
     /// The authentication mode, for the request log.
     auth: &'static str,
+    /// Keeps refused requests from filling the log.
+    refusals: Arc<RefusalSummary>,
 }
 
 /// Longest method or tool name that is logged.
@@ -376,11 +414,14 @@ impl McpCall {
 /// notifications) is cut off at the same deadline, so a stalled handler
 /// cannot hold a connection open indefinitely.
 ///
-/// Every MCP request is logged with one line at `info`: method, tool,
-/// status, duration and authentication mode. Other requests are logged at
-/// `debug` with their path. Never logged: headers, bodies, the query
-/// string (it carries sign-in parameters), tool arguments, tokens and the
-/// acting user (the auth middleware logs the SteamID at `debug`).
+/// Every MCP request that was let in is logged with one line at `info`:
+/// method, tool, status, duration and authentication mode. One that was
+/// refused (`401`, `403`, `429`) is logged at `debug`, because anybody can
+/// send such requests at any rate; a summary at `info` says at most once a
+/// minute how many there were. Other requests are logged at `debug` with
+/// their path. Never logged: headers, bodies, the query string (it
+/// carries sign-in parameters), tool arguments, tokens and the acting
+/// user (the auth middleware logs the SteamID at `debug`).
 async fn enforce_deadline(
     State(rules): State<RequestRules>,
     request: Request,
@@ -402,6 +443,23 @@ async fn enforce_deadline(
     let status = response.status().as_u16();
     let elapsed_ms = started.elapsed().as_millis() as u64;
     match call {
+        Some(call) if matches!(status, 401 | 403 | 429) => {
+            tracing::debug!(
+                method = call.method,
+                tool = call.tool,
+                status,
+                elapsed_ms,
+                auth = rules.auth,
+                "MCP request refused"
+            );
+            if let Some(refused) = rules.refusals.record(Instant::now()) {
+                tracing::info!(
+                    refused,
+                    "MCP requests were refused (401, 403 or 429). Each is logged at debug level; \
+                     this line appears at most once a minute"
+                );
+            }
+        }
         Some(call) => tracing::info!(
             method = call.method,
             tool = call.tool,
@@ -418,12 +476,7 @@ async fn enforce_deadline(
 /// Ends an event-stream body at `deadline`. Other bodies are complete in
 /// memory already and pass through untouched (keeping `Content-Length`).
 fn end_stream_at(response: Response, deadline: Instant) -> Response {
-    let streams = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"));
-    if !streams {
+    if !admission::is_event_stream(&response) {
         return response;
     }
     let (parts, body) = response.into_parts();
@@ -481,6 +534,16 @@ pub async fn serve_on(
         tracing::warn!(
             "no --public-url set: clients must use the listen address or localhost as host name, \
              other Host headers are rejected"
+        );
+    }
+    if shares_one_caller_address(&config) {
+        tracing::warn!(
+            "NO --client-ip-header IS SET BEHIND A PUBLIC URL. Every request reaches this server \
+             from the proxy's address, so all callers share one rate limit budget: anybody can \
+             use up what is allowed per minute for starting sign-ins and registering clients, \
+             for everybody. Requests with a valid token and sign-ins that are under way are \
+             never refused for that. Name the header your proxy reports the client address in \
+             with --client-ip-header (see docs/HOSTING.md)"
         );
     }
     tracing::info!(
@@ -618,6 +681,30 @@ mod tests {
         let listen = "127.0.0.1:8080".parse().expect("address");
         assert!(check_exposure(listen, Some(&public), true, false).is_ok());
         assert!(check_exposure(listen, Some(&public), false, false).is_err());
+    }
+
+    #[test]
+    fn a_public_url_without_a_client_address_header_is_worth_a_warning() {
+        let secret = crate::secret::Secret::new("a-token-of-sufficient-length-0000001");
+        let token = AuthMode::Token {
+            tokens: auth::TokenSet::new(&[secret]).expect("token"),
+            user: steam_mcp_core::SteamId::new(76_561_197_960_287_930).expect("valid id"),
+        };
+        let mut config = HttpConfig::new("127.0.0.1:8080".parse().expect("address"), token);
+        assert!(!shares_one_caller_address(&config), "nothing in front");
+        config.public_url = Some("http://localhost:8080".parse().expect("url"));
+        assert!(!shares_one_caller_address(&config), "this machine only");
+        config.public_url = Some("https://steam.example.com".parse().expect("url"));
+        assert!(shares_one_caller_address(&config));
+        config.client_ip.header = Some(http::HeaderName::from_static("x-forwarded-for"));
+        assert!(
+            !shares_one_caller_address(&config),
+            "the proxy says who calls"
+        );
+        // Without authentication there is nothing that is limited per caller.
+        let mut open = self::config("127.0.0.1:8080");
+        open.public_url = Some("https://steam.example.com".parse().expect("url"));
+        assert!(!shares_one_caller_address(&open));
     }
 
     #[test]

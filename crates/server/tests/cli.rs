@@ -84,6 +84,9 @@ fn help_is_the_documentation() {
         "[env: MCP_OAUTH_PUBLIC",
         "--client-ip-header",
         "[env: MCP_CLIENT_IP_HEADER",
+        "--client-ip-hops",
+        "[env: MCP_CLIENT_IP_HOPS",
+        "all callers share one budget",
         "--max-connections",
         "reverse proxy that terminates TLS",
     ] {
@@ -93,16 +96,32 @@ fn help_is_the_documentation() {
         );
     }
 
+    // The build for the interoperability suite adds what it is; see
+    // `interop_gate.rs`.
     let version = run(&["--version"], &[]);
     assert_eq!(
         stdout(&version).trim(),
-        format!("mcp-server-steam {}", env!("CARGO_PKG_VERSION"))
+        format!("mcp-server-steam {}", mcp_server_steam::config::VERSION)
     );
 }
 
 #[test]
 fn configuration_errors_are_precise() {
-    let cases: [(Args, Env, &str); 19] = [
+    let cases: [(Args, Env, &str); 21] = [
+        // The allow-list is never a name that can pass to another account.
+        (
+            &["http", "--auth", "oauth", "--public-url", PUBLIC_URL],
+            &[
+                ("STEAM_API_KEY", STEAM_KEY),
+                ("STEAM_ID", "gabelogannewell"),
+            ],
+            "STEAM_ID `gabelogannewell` has to be a 17-digit steamid64, not a profile name",
+        ),
+        (
+            &["http", "--client-ip-hops", "2"],
+            &[("STEAM_ID", USER)],
+            "--client-ip-hops only has an effect with --client-ip-header",
+        ),
         (&[], &[], "STEAM_ID is not set"),
         (&[], &[("STEAM_ID", "12345")], "17-digit steamid64"),
         (

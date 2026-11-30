@@ -87,16 +87,31 @@ get CORS answers, so browser-based clients can use the server); bodies are
 limited to 1 MiB.
 
 Sign-in and token endpoints are rate limited per client address. Behind a
-reverse proxy every request comes from the proxy's address, so name the header
-the proxy reports the caller in with --client-ip-header (for example
-X-Forwarded-For). Only set it when clients cannot reach the server except
-through that proxy: the right-most address in the header is trusted.";
+reverse proxy every request comes from the proxy's address, so without further
+configuration all callers share one budget and a flood from anywhere slows
+sign-ins for everybody (requests with a valid token are never refused for
+that). Name the header the proxy reports the caller in with --client-ip-header
+(for example X-Forwarded-For). The last entry of the header is used, or with
+--client-ip-hops N the Nth from the end, for N proxies of yours in a row.
+Only set it when clients cannot reach the server except through those
+proxies.";
+
+/// What `--version` prints after the name.
+#[cfg(not(feature = "interop"))]
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// What `--version` prints after the name. A build that can be pointed at
+/// stand-ins for Steam says so wherever it is asked what it is.
+#[cfg(feature = "interop")]
+pub const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (interop test build, not for release: honours STEAM_MCP_INTEROP_* overrides)"
+);
 
 /// The command line, as clap parsed it.
 #[derive(Debug, Parser)]
 #[command(
     name = "mcp-server-steam",
-    version,
+    version = VERSION,
     about = "Steam advisor MCP server: play history, buy advice and recommendations.",
     long_about = "Steam advisor MCP server: play history, buy advice and recommendations \
                   steered by the user's saved preferences.\n\nSpeaks MCP revision 2026-07-28 \
@@ -130,8 +145,10 @@ pub enum Command {
 #[command(next_help_heading = "Global options")]
 pub struct GlobalArgs {
     /// Steam account to act as: a 17-digit steamid64, a custom URL name
-    /// (vanity) or a profile URL. Required, except with `http --auth
-    /// oauth`, where it adds that account to the allowed ones.
+    /// (vanity) or a profile URL. The number is the safer choice: a name
+    /// can pass to another account. Required, except with `http --auth
+    /// oauth`, where it adds that account to the allowed ones and has to
+    /// be the number.
     #[arg(
         long,
         env = "STEAM_ID",
@@ -282,9 +299,9 @@ pub struct HttpArgs {
     pub oauth_public: bool,
 
     /// Header in which a reverse proxy reports the client address, e.g.
-    /// X-Forwarded-For; its right-most address is used for rate limits.
-    /// Off by default: the address of the TCP peer is used. Set it only
-    /// when every request passes through that proxy.
+    /// X-Forwarded-For. Rate limits then count per client instead of
+    /// counting everybody as the proxy. Off by default. Set it only when
+    /// every request passes through that proxy.
     #[arg(
         long,
         env = "MCP_CLIENT_IP_HEADER",
@@ -292,6 +309,20 @@ pub struct HttpArgs {
         value_name = "NAME"
     )]
     pub client_ip_header: Option<::http::HeaderName>,
+
+    /// Which entry of --client-ip-header to use, counted from the right:
+    /// the number of proxies of yours that each append the address they
+    /// saw. 1 (one proxy) uses the last entry; 2 is a CDN in front of
+    /// your proxy.
+    #[arg(
+        long,
+        env = "MCP_CLIENT_IP_HOPS",
+        hide_env_values = true,
+        value_name = "N",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u64).range(1..=8)
+    )]
+    pub client_ip_hops: u64,
 
     /// Connections served at once; further ones wait.
     #[arg(
@@ -427,6 +458,8 @@ pub struct HttpSettings {
     pub allow_unauthenticated_remote: bool,
     pub request_timeout: Duration,
     pub client_ip_header: Option<::http::HeaderName>,
+    /// Which entry of that header counts, from the right; at least 1.
+    pub client_ip_hops: usize,
     pub max_connections: usize,
 }
 
@@ -495,6 +528,7 @@ impl HttpSettings {
             request_timeout: self.request_timeout,
             client_ip: ClientIpSource {
                 header: self.client_ip_header,
+                hops: self.client_ip_hops,
             },
             max_connections: self.max_connections,
             ..HttpConfig::new(self.listen, auth)
@@ -596,6 +630,19 @@ pub enum ConfigError {
         option: &'static str,
         auth: &'static str,
     },
+    #[error(
+        "with --auth oauth, STEAM_ID `{name}` has to be a 17-digit steamid64, not a profile \
+         name. STEAM_ID puts an account on the list of those who may sign in, and a name does \
+         not stay with an account: whoever holds `{name}` when the server starts would be let \
+         in. The number is in the address of the profile page \
+         (steamcommunity.com/profiles/<number>) and in the Steam client under Account details"
+    )]
+    OAuthNeedsNumericSteamId { name: String },
+    #[error(
+        "--client-ip-hops only has an effect with --client-ip-header. Name the header your \
+         proxy reports the client address in, or remove the option"
+    )]
+    HopsWithoutHeader,
 }
 
 /// Reads a variable from the process environment.
@@ -647,6 +694,10 @@ impl Config {
             .transpose()?;
         if user.is_none() && !has_own_users {
             return Err(ConfigError::MissingSteamId);
+        }
+        // What decides who may sign in is never looked up by name.
+        if let (true, Some(UserRef::Vanity(name))) = (has_own_users, &user) {
+            return Err(ConfigError::OAuthNeedsNumericSteamId { name: name.clone() });
         }
         // An empty STEAM_COUNTRY counts as not set, like every other
         // optional variable.
@@ -749,6 +800,9 @@ fn http_settings(
         !matches!(auth, AuthSetting::None),
         args.allow_unauthenticated_remote,
     )?;
+    if args.client_ip_header.is_none() && args.client_ip_hops != 1 {
+        return Err(ConfigError::HopsWithoutHeader);
+    }
     Ok(HttpSettings {
         listen: args.listen,
         public_url: args.public_url,
@@ -757,6 +811,7 @@ fn http_settings(
         allow_unauthenticated_remote: args.allow_unauthenticated_remote,
         request_timeout: Duration::from_secs(args.request_timeout),
         client_ip_header: args.client_ip_header,
+        client_ip_hops: usize::try_from(args.client_ip_hops).unwrap_or(1),
         max_connections: usize::try_from(args.max_connections)
             .unwrap_or(http::DEFAULT_MAX_CONNECTIONS),
     })
@@ -1100,6 +1155,118 @@ mod tests {
         let policy = login(config).policy(Some(id(USER))).expect("policy");
         assert_eq!(policy.allowed_accounts(), Some(2));
         assert!(!policy.is_public());
+    }
+
+    #[test]
+    fn what_feeds_the_allow_list_is_a_number_and_never_a_name() {
+        // A custom URL name belongs to whoever holds it at the moment. If
+        // the allow-list followed it, giving up or losing the name would
+        // hand the server to the next holder.
+        for name in [
+            "gabelogannewell",
+            "https://steamcommunity.com/id/gabelogannewell",
+        ] {
+            let error =
+                oauth(&["--public-url", PUBLIC_URL, "--steam-id", name]).expect_err("a name");
+            assert_eq!(
+                error,
+                ConfigError::OAuthNeedsNumericSteamId {
+                    name: "gabelogannewell".to_owned()
+                }
+            );
+            let message = error.to_string();
+            for needle in [
+                "--auth oauth",
+                "`gabelogannewell`",
+                "17-digit steamid64",
+                "steamcommunity.com/profiles/<number>",
+            ] {
+                assert!(message.contains(needle), "{message}");
+            }
+            // Not even next to a proper allow-list, or in public mode.
+            for extra in [
+                ["--allowed-steam-id", OTHER].as_slice(),
+                &["--oauth-public"],
+            ] {
+                let mut args = vec!["--public-url", PUBLIC_URL, "--steam-id", name];
+                args.extend_from_slice(extra);
+                assert!(
+                    matches!(
+                        oauth(&args),
+                        Err(ConfigError::OAuthNeedsNumericSteamId { .. })
+                    ),
+                    "{args:?}"
+                );
+            }
+        }
+        // The number in any spelling is fine, and names are still accepted
+        // where they only say whose data a single-user server reads.
+        let profile = format!("https://steamcommunity.com/profiles/{USER}");
+        assert!(oauth(&["--public-url", PUBLIC_URL, "--steam-id", &profile]).is_ok());
+        assert!(resolve(&["--steam-id", "gabelogannewell"]).is_ok());
+        assert!(resolve(&["http", "--steam-id", "gabelogannewell"]).is_ok());
+        // The list itself only ever took numbers.
+        let parsed = Cli::try_parse_from([
+            "mcp-server-steam",
+            "http",
+            "--auth",
+            "oauth",
+            "--allowed-steam-id",
+            "gabelogannewell",
+        ]);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn the_client_address_comes_from_a_chosen_entry_of_the_proxy_header() {
+        let env = |name: &str| (name == AUTH_TOKENS_VAR).then(|| TOKEN.to_owned());
+        let settings = |extra: &[&str]| {
+            let mut args = vec!["http", "--steam-id", USER, "--auth", "token"];
+            args.extend_from_slice(extra);
+            Config::resolve(cli(&args), &env).map(http)
+        };
+        let default = settings(&[]).expect("config");
+        assert!(default.client_ip_header.is_none());
+        assert_eq!(default.client_ip_hops, 1);
+        let config = default
+            .into_http_config(Some(id(USER)), no_oauth)
+            .expect("config");
+        assert!(!config.client_ip.tells_callers_apart());
+
+        let one = settings(&["--client-ip-header", "X-Forwarded-For"]).expect("config");
+        assert_eq!(
+            one.client_ip_hops, 1,
+            "the last entry unless told otherwise"
+        );
+        let two = settings(&[
+            "--client-ip-header",
+            "x-forwarded-for",
+            "--client-ip-hops",
+            "2",
+        ])
+        .expect("config");
+        let config = two
+            .into_http_config(Some(id(USER)), no_oauth)
+            .expect("config");
+        assert!(config.client_ip.tells_callers_apart());
+        assert_eq!(config.client_ip.hops, 2);
+
+        // A hop count without a header would silently do nothing.
+        assert_eq!(
+            settings(&["--client-ip-hops", "2"]).err(),
+            Some(ConfigError::HopsWithoutHeader)
+        );
+        for bad in ["0", "9", "-1", "two"] {
+            let parsed = Cli::try_parse_from([
+                "mcp-server-steam",
+                "http",
+                "--client-ip-header",
+                "x-forwarded-for",
+                "--client-ip-hops",
+                bad,
+            ]);
+            assert!(parsed.is_err(), "{bad}");
+        }
     }
 
     #[test]

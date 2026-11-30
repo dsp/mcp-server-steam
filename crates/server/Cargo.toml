@@ -19,6 +19,12 @@ path = "src/main.rs"
 # `StubAdvisor` and hand-built fixtures, for tests in this and dependent crates,
 # and the seams that let a test stand in for Steam's sign-in endpoint.
 testing = ["steam-mcp-client/testing"]
+# The binary for the interoperability suite in `tests/interop`: reads where
+# Steam lives from `STEAM_MCP_INTEROP_*` variables (loopback addresses only)
+# and says so in `--version`. Off by default; never enable it in a release
+# build. Without it the variables are not looked at (`src/interop.rs`,
+# `tests/interop_gate.rs`).
+interop = ["testing"]
 
 [dependencies]
 steam-mcp-core.workspace = true

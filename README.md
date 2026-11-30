@@ -23,7 +23,7 @@ The server computes, the model narrates. Verdicts, fit scores and reasons come f
 You need two things from Steam:
 
 1. A Web API key from <https://steamcommunity.com/dev/apikey>.
-2. Your SteamID64 (17 digits), your custom profile name, or your profile URL.
+2. Your SteamID64 (17 digits), your custom profile name, or your profile URL. The number is the safer choice: a custom name can be changed and then taken by another account, and the server would follow the name.
 
 Your profile's "Game details" must be visible to the key for the library tools to work.
 
@@ -141,7 +141,7 @@ Every option is also an environment variable. Run `mcp-server-steam --help` and 
 | Variable | Meaning |
 |---|---|
 | `STEAM_API_KEY` | Steam Web API key. Needed for library, play history and wishlist; store search, game facts and deals work without it. Environment only. |
-| `STEAM_ID` | The Steam account to act as: SteamID64, custom profile name or profile URL. Required except in OAuth mode. |
+| `STEAM_ID` | The Steam account to act as: SteamID64, custom profile name or profile URL. Prefer the SteamID64, which stays with the account. Required except in OAuth mode, where only the SteamID64 is accepted. |
 | `ITAD_API_KEY` | Optional [IsThereAnyDeal](https://isthereanydeal.com) key. Adds price history ("lowest price ever", "usual sale price") to buy advice and deals. Environment only. |
 | `STEAM_COUNTRY` | Two-letter store region for prices. Default `US`. |
 | `STEAM_LANGUAGE` | Store language as Steam names it. Default `english`. |
@@ -170,7 +170,10 @@ This project is not affiliated with Valve or Steam. Steam and the Steam logo are
 cargo test --workspace --all-features     # unit, integration and protocol tests
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cd crates/server/ui/tests && npm ci && npm test   # MCP Apps views in a headless browser
+cargo build -p mcp-server-steam --features interop && (cd tests/interop && npm ci && npm test)   # the built binary against the official TypeScript client
 ```
+
+The last line builds a test binary that must never be released: see [tests/interop/README.md](tests/interop/README.md).
 
 The workspace has four crates: `crates/core` (domain model and the advisor engine, no I/O), `crates/client` (Steam and IsThereAnyDeal clients), `crates/storage` (SQLite) and `crates/server` (the MCP server, CLI and HTTP layer). [docs/DESIGN.md](docs/DESIGN.md) explains the design and [docs/PLAN.md](docs/PLAN.md) how it was built.
 

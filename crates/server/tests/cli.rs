@@ -93,10 +93,12 @@ fn help_is_the_documentation() {
         );
     }
 
+    // The build for the interoperability suite adds what it is; see
+    // `interop_gate.rs`.
     let version = run(&["--version"], &[]);
     assert_eq!(
         stdout(&version).trim(),
-        format!("mcp-server-steam {}", env!("CARGO_PKG_VERSION"))
+        format!("mcp-server-steam {}", mcp_server_steam::config::VERSION)
     );
 }
 

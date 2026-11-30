@@ -92,11 +92,22 @@ the proxy reports the caller in with --client-ip-header (for example
 X-Forwarded-For). Only set it when clients cannot reach the server except
 through that proxy: the right-most address in the header is trusted.";
 
+/// What `--version` prints after the name.
+#[cfg(not(feature = "interop"))]
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// What `--version` prints after the name. A build that can be pointed at
+/// stand-ins for Steam says so wherever it is asked what it is.
+#[cfg(feature = "interop")]
+pub const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (interop test build, not for release: honours STEAM_MCP_INTEROP_* overrides)"
+);
+
 /// The command line, as clap parsed it.
 #[derive(Debug, Parser)]
 #[command(
     name = "mcp-server-steam",
-    version,
+    version = VERSION,
     about = "Steam advisor MCP server: play history, buy advice and recommendations.",
     long_about = "Steam advisor MCP server: play history, buy advice and recommendations \
                   steered by the user's saved preferences.\n\nSpeaks MCP revision 2026-07-28 \

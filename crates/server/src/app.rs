@@ -1,5 +1,7 @@
 //! The process: logging, signals, and running the configured transport.
 
+use std::time::Duration;
+
 use anyhow::Context;
 use tokio_util::sync::CancellationToken;
 use tracing::Level;
@@ -169,7 +171,23 @@ pub fn http_app(
         // an authenticated user fails.
         authenticating => authenticating.identity(None)?,
     };
-    Ok((mcp_server(backend, identity, legacy_protocol), http_config))
+    let server = mcp_server(backend, identity, legacy_protocol)
+        .tool_timeout(tool_timeout_within(http_config.request_timeout));
+    Ok((server, http_config))
+}
+
+/// How much sooner than the request around it a tool call gives up.
+const TOOL_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
+
+/// The time limit for a tool call inside a request that may take
+/// `request_timeout`.
+///
+/// A tool that runs out of time answers with an error the model can read
+/// and act on. The transport's own deadline answers with a bare JSON-RPC
+/// error and cancels the work. So the tool has to give up first: five
+/// seconds earlier, or a tenth of the request's time where that is less.
+fn tool_timeout_within(request_timeout: Duration) -> Duration {
+    request_timeout - TOOL_TIMEOUT_MARGIN.min(request_timeout / 10)
 }
 
 /// Who acts where nothing is authenticated: the configured account, or
@@ -320,6 +338,23 @@ mod tests {
         });
         assert!(outcome.is_err(), "the test logger panics when written to");
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn a_tool_call_gives_up_before_the_request_around_it() {
+        let seconds = |seconds| tool_timeout_within(Duration::from_secs(seconds));
+        assert_eq!(seconds(120), Duration::from_secs(115), "the default");
+        assert_eq!(seconds(3_600), Duration::from_secs(3_595));
+        assert_eq!(seconds(50), Duration::from_secs(45));
+        // Short limits keep most of their time.
+        assert_eq!(seconds(10), Duration::from_secs(9));
+        assert_eq!(seconds(1), Duration::from_millis(900));
+        for request in [1, 2, 30, 120, 3_600] {
+            let request = Duration::from_secs(request);
+            let tool = tool_timeout_within(request);
+            assert!(tool < request && !tool.is_zero(), "{request:?}");
+        }
+        assert_eq!(tool_timeout_within(Duration::ZERO), Duration::ZERO);
     }
 
     #[test]

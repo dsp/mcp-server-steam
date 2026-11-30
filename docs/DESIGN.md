@@ -169,14 +169,16 @@ One binary, three auth modes for `mcp-server-steam http`:
 
 | Mode | Who can use it | How |
 |---|---|---|
-| `none` | One configured user | Loopback only unless explicitly overridden. For local HTTP use. |
+| `none` | One configured user | Loopback only unless explicitly overridden. Refused behind `--public-url`. For local HTTP use. |
 | `token` | One configured user | Static bearer tokens. For private deployments behind clients that accept a header. |
 | `oauth` | Steam accounts | The server is an OAuth 2.1 resource server with an embedded authorization server that signs users in through Steam. |
 
 `oauth` covers both deployments the owner asked for:
 
-- **Public:** anyone can sign in with Steam and gets their own library and memories.
-- **Private:** the server is reachable from the internet (so hosted clients such as Claude can connect) but `STEAM_ALLOWED_IDS` restricts sign-in to listed SteamIDs. Everyone else is refused at the consent step and never receives a token.
+- **Public** (`--oauth-public`): anyone can sign in with Steam and gets their own library and memories.
+- **Private** (`STEAM_ALLOWED_IDS`, plus `STEAM_ID` if set): the server is reachable from the internet (so hosted clients such as Claude can connect) but only listed SteamIDs can sign in. Everyone else is refused as soon as Steam has confirmed who they are, on a page that names their SteamID, and never reaches the consent page or receives a code.
+
+The mode has no default policy. With neither an allow-list nor `--oauth-public` the server refuses to start, and with both it refuses as well. It also needs `--public-url` (https, or http on a loopback address for development) and `STEAM_API_KEY`. The issuer is the origin of the public URL and the protected resource is that origin plus `/mcp`; a public URL with a path is rejected. The server itself speaks plain HTTP and expects a reverse proxy to terminate TLS. `docs/HOSTING.md` is the operator's guide.
 
 ### Flow
 
@@ -185,24 +187,31 @@ client ──POST /mcp──────────────► 401 + WWW-Au
 client ──GET /.well-known/oauth-protected-resource/mcp──► { resource, authorization_servers }
 client ──GET /.well-known/oauth-authorization-server────► endpoints, S256, CIMD + DCR
 client ──(browser) GET /authorize?client_id&redirect_uri&code_challenge&resource&state
-server ──302──► steamcommunity.com/openid/login            (Steam is the identity provider)
-steam  ──302──► /auth/steam/callback                       (verified server-side with Steam)
-server ──consent page: "<client> on <redirect host> wants access as <persona>"
-server ──302──► redirect_uri?code&state&iss
-client ──POST /token (code + PKCE verifier + resource)──► access token (1 h) + refresh token
+server ──302 + sign-in cookie──► steamcommunity.com/openid/login   (Steam is the identity provider)
+steam  ──302──► /auth/steam/callback?tx=…                  (verified server-side with Steam)
+server ──303──► /authorize/consent?tx=…   "<client>, sending the sign-in to <redirect host>, as <persona>"
+user   ──POST /authorize/decision (form token)
+server ──page that sends the browser to redirect_uri?code&state&iss
+client ──POST /token (code + PKCE verifier + resource)──► access token (1 h) + refresh token (30 d)
 ```
 
 Why an embedded authorization server: the MCP spec forbids using URL elicitation as the server's own login, Steam offers only OpenID 2.0, and no off-the-shelf identity provider federates to Steam in a way MCP clients can discover. The server therefore federates to Steam inside `/authorize` and issues its own tokens.
 
 Security decisions:
 
-- PKCE S256 required; exact redirect URI matching (loopback ports ignored per RFC 8252); `iss` on every authorization response (RFC 9207).
-- Client registration by Client ID Metadata Document (preferred) and Dynamic Client Registration (fallback). Metadata fetches are SSRF-guarded: HTTPS only, public addresses only, no redirects, size and time limits.
-- A consent page on every authorization, naming the client and the redirect host, with a CSRF token. Steam's own session would otherwise approve silently for any registered client.
-- Tokens are opaque random values, stored only as SHA-256 hashes, bound to the audience (`resource` must be this server's canonical MCP URL), access tokens short-lived, refresh tokens rotated with reuse detection that revokes the family.
-- Steam OpenID assertions are verified server-side with `check_authentication`, with a hardcoded endpoint, strict `claimed_id` matching, `return_to` equality and single-use nonces.
-- The allow-list is enforced when the code is issued and again on every request, so removing an id takes effect immediately.
-- Host allow-list, Origin validation, body limits, timeouts, per-user and per-IP rate limits. The Steam API key never leaves the server and is redacted from logs and errors.
+- PKCE S256 required; exact redirect URI matching (loopback ports ignored per RFC 8252); `iss` on every authorization response (RFC 9207); `resource` required at `/authorize` and equal to this server's MCP URL (RFC 8707).
+- Errors before the client and its redirect URI are established are shown on a page and redirect nowhere. Errors after that go to the registered redirect URI with `error`, `state` and `iss`.
+- Clients are public: no secrets are issued, and a request that sends client credentials is refused. Registration is by Client ID Metadata Document (preferred) and Dynamic Client Registration (fallback, bounded in size, rate and number of clients). Metadata fetches are SSRF-guarded: HTTPS on the default port only, a host name and never an address, public addresses only (checked on the address actually connected to), no redirects, no proxy, size and time limits, and a global rate.
+- A sign-in belongs to the browser that started it. `/authorize` sets a random cookie (`__Host-` prefixed, `HttpOnly`, `SameSite=Lax`) and stores its hash with the pending authorization; the callback, the consent page and the decision all require it. A link to somebody else's half-finished sign-in therefore does nothing.
+- A consent page on every authorization, naming the client (marked as self-reported unless its identity is a fetched metadata document), the host the sign-in is sent to, and the Steam account. The decision needs a form token derived from the transaction and the cookie. Steam's own session would otherwise approve silently for any registered client.
+- The decision is answered with a page that forwards the browser to the client (a refresh and a link), not with a redirect: the pages' `form-action 'self'` policy also applies to redirects that follow a form post, and would block it.
+- Tokens are opaque 256-bit random values, stored only as SHA-256 hashes, bound to the audience (`resource` must be this server's canonical MCP URL), access tokens short-lived, refresh tokens rotated with reuse detection that revokes the family. A code is good for 60 seconds and one use; a second use revokes what the first obtained. Refresh tokens are issued whether or not `offline_access` was requested, because hosted clients do not reliably ask for it.
+- `/mcp` accepts a token only from the `Authorization` header, and only if it is a current access token for this audience, its client is still registered, its account is still allowed and it carries the `steam` scope. Everything else is answered before the MCP service is reached.
+- Steam OpenID assertions are verified server-side with `check_authentication`, with a hardcoded endpoint, strict `claimed_id` matching, `return_to` equality (rebuilt from configuration and the stored transaction, never taken from the request) and single-use nonces. Each pending authorization gets one verification attempt.
+- The allow-list is enforced when Steam confirms the sign-in, when the code is redeemed, on every refresh and on every request, so removing an id and restarting takes effect immediately.
+- Host allow-list and Origin validation on `/mcp`, body limits, header and request timeouts, a connection cap, and rate limits per client address on every OAuth endpoint and on failed bearer tokens. Behind a proxy the address comes from the header named by `--client-ip-header` (right-most entry only). Pending authorizations are capped per address and in total.
+- Tokens, codes, cookies, verifiers and query strings are never logged. SteamIDs are logged at info only for sign-in decisions. The Steam API key never leaves the server and is redacted from logs and errors.
+- A maintenance task removes expired authorizations, codes, tokens and nonces, memories and recommendation-log rows past their retention, and stale cache rows, at startup and hourly.
 
 The hosted server uses one server-owned Steam API key. Steam has no delegated access, so in public mode a user's library is visible only if their "Game details" privacy setting is public; the server detects this and explains it. In private mode the owner's own key sees the owner's library regardless.
 

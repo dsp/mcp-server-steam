@@ -1,0 +1,193 @@
+# Hosting the server for remote clients
+
+This guide is for running `mcp-server-steam http --auth oauth`: a server on the internet that hosted MCP clients can connect to, where every user signs in with their own Steam account.
+
+If you only use the server from programs on your own machine, you do not need any of this. Use the default `stdio` transport.
+
+## What you get
+
+Users add `https://your-host/mcp` to their MCP client. The client finds out by itself that it has to sign in, opens a browser, and the user signs in through Steam. Steam tells the server which account it is. The server then shows a consent page that names the application and the account, and after the user allows it, the application gets a token for that account. The server never sees a Steam password.
+
+You decide who may sign in:
+
+- **Private.** Only the Steam accounts you list. This is the right mode when the server is yours and has to be reachable from the internet only because the client you use runs in the cloud. Everybody else can open the sign-in page and sign in at Steam, and is then told that the server is private. They never get a token.
+- **Public.** Anyone with a Steam account. Each account gets its own library view and its own saved memories. Read "Running a public server" below before you choose this.
+
+There is no default. If you configure neither, the server refuses to start. If you configure both, it refuses as well.
+
+## Before you start
+
+You need:
+
+1. **A host name with TLS**, for example `steam.example.com`. The server speaks plain HTTP and expects a reverse proxy in front of it that terminates TLS.
+2. **A Steam Web API key** from <https://steamcommunity.com/dev/apikey>. The key belongs to the server. It is never sent to clients or users.
+3. **The SteamID64 of every account that may sign in** (private mode only).
+4. **A directory that survives restarts** for the database.
+
+### Finding a SteamID64
+
+A SteamID64 is a 17-digit number that starts with `7656119`.
+
+- Open your Steam profile in a browser. If the address is `https://steamcommunity.com/profiles/76561198000000000`, the number is your SteamID64.
+- If the address has a name instead (`/id/yourname`), open the Steam client, click your account name at the top right, and choose "Account details". The line "Steam ID" under your account name is the number.
+- Or try to sign in to your own server once. The "This server is private" page shows the SteamID64 of the account that was refused.
+
+## Private mode
+
+```sh
+export STEAM_API_KEY=...                       # the server's own key
+export STEAM_ALLOWED_IDS=76561198000000000     # comma-separated for several accounts
+export STEAM_MCP_DATA_DIR=/var/lib/mcp-server-steam
+
+mcp-server-steam http \
+  --auth oauth \
+  --public-url https://steam.example.com \
+  --listen 127.0.0.1:8080 \
+  --client-ip-header X-Forwarded-For
+```
+
+If `STEAM_ID` is set, that account may sign in too, so a single-user setup can keep using `STEAM_ID` alone. `STEAM_ID` has no other effect in this mode: nobody is signed in by default, and every request needs a token.
+
+To remove somebody, take their id off the list and restart the server. Their tokens stop working at once and cannot be refreshed.
+
+## Public mode
+
+```sh
+export STEAM_API_KEY=...
+export STEAM_MCP_DATA_DIR=/var/lib/mcp-server-steam
+
+mcp-server-steam http \
+  --auth oauth \
+  --oauth-public \
+  --public-url https://steam.example.com \
+  --listen 127.0.0.1:8080 \
+  --client-ip-header X-Forwarded-For
+```
+
+Do not set `STEAM_ID` or `STEAM_ALLOWED_IDS` together with `--oauth-public`. The server treats that as a contradiction and does not start.
+
+### Running a public server
+
+- The Steam Web API terms of use apply to you. They require that you keep the key secret and that you publish a privacy policy when you offer a service to others. They do not allow you to suggest that Valve endorses the service. The sign-in pages carry the line "This site is not affiliated with Valve or Steam."
+- All users share your API key and its daily request quota.
+- Steam has no way for a user to grant a third party access to private data. A user's library and playtime are visible to the server only if the "Game details" setting of their Steam profile is public. The server notices when they are not and explains it to the user.
+- You store data about other people. See "What is stored".
+
+## The reverse proxy
+
+### Caddy
+
+```
+steam.example.com {
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+That is the whole configuration. Caddy obtains the certificate, passes the `Host` header through unchanged, and writes the address of the caller into `X-Forwarded-For`. In its default configuration it discards any `X-Forwarded-For` value sent by the caller, which is what `--client-ip-header X-Forwarded-For` relies on.
+
+### Any other proxy
+
+Check each of these:
+
+- [ ] It terminates TLS for the host in `--public-url` and forwards everything to the address in `--listen`. The server must be reachable at the root of the host. A path prefix such as `https://example.com/steam` is not supported, and `--public-url` rejects it.
+- [ ] It passes the original `Host` header. The server answers only requests whose `Host` is the public host, `localhost` or the listen address.
+- [ ] It passes the `Authorization` request header and the `WWW-Authenticate` response header unchanged. Clients find the sign-in through the latter.
+- [ ] It does not cache responses and does not rewrite redirects or cookies.
+- [ ] It forwards these paths: `/mcp`, `/authorize`, `/authorize/consent`, `/authorize/decision`, `/auth/steam/callback`, `/token`, `/register`, `/revoke`, everything under `/.well-known/`, and `/healthz` if you monitor it.
+- [ ] Its timeout for a response is longer than the server's request timeout (120 seconds unless you changed `--request-timeout`).
+- [ ] It reports the address of the caller in a header, as the last entry of that header, and you named the header with `--client-ip-header`. If the proxy appends to a value the caller sent, that is fine: the server reads only the last entry.
+- [ ] Nobody can reach the server except through the proxy. Keep `--listen` on `127.0.0.1`, or on a network only the proxy is in. Somebody who can reach the server directly can write the client address header themselves and so escape the rate limits.
+
+If you run the server in a container, listen on `0.0.0.0:8080` inside it and publish the port only to the proxy.
+
+## Options
+
+Every option can be given on the command line or through the environment variable next to it.
+
+| Option | Environment | Meaning |
+|---|---|---|
+| `--auth oauth` | `MCP_AUTH=oauth` | Turns this mode on. |
+| `--public-url URL` | `MCP_PUBLIC_URL` | Required. The https URL users reach the server by, without a path. It becomes the issuer of the tokens, and `URL/mcp` is the address clients connect to. Plain `http` is accepted only for `localhost` and loopback addresses, for trying things out. |
+| (none) | `STEAM_API_KEY` | Required. Environment only, so that it does not show up in process listings. |
+| `--allowed-steam-id ID` | `STEAM_ALLOWED_IDS` | Private mode: the accounts that may sign in. Repeat the option or separate ids with commas. Only SteamID64 numbers are accepted. |
+| `--steam-id ID` | `STEAM_ID` | Optional. Adds this account to the allowed accounts. |
+| `--oauth-public` | `MCP_OAUTH_PUBLIC=1` | Public mode: any Steam account may sign in. |
+| `--listen ADDR` | `MCP_LISTEN` | Where the server listens for the proxy. Default `127.0.0.1:8080`. |
+| `--client-ip-header NAME` | `MCP_CLIENT_IP_HEADER` | The header in which your proxy reports the caller. Without it, all callers share the rate limits of the proxy's address. |
+| `--allowed-origin ORIGIN` | `MCP_ALLOWED_ORIGINS` | Web origins whose pages may call `/mcp` from a browser. Not needed for hosted clients, which call from their servers. |
+| `--max-connections N` | `MCP_MAX_CONNECTIONS` | Open connections accepted at once. Default 1024. |
+| `--request-timeout SECONDS` | `MCP_REQUEST_TIMEOUT` | Time limit for one request. Default 120. |
+| `--data-dir DIR` | `STEAM_MCP_DATA_DIR` | Where the database lives. |
+| `--log-level LEVEL` | `LOG_LEVEL` | `info` by default. |
+
+`mcp-server-steam http --help` prints the same information.
+
+## Connecting clients
+
+The address to give to a client is always the public URL followed by `/mcp`.
+
+### Claude.ai
+
+1. Open Settings, then Connectors.
+2. Choose "Add custom connector".
+3. Enter a name and the URL `https://steam.example.com/mcp`. Leave the advanced OAuth fields empty: the client registers itself.
+4. Press "Connect". A browser tab opens with Steam's sign-in page, then the server's consent page. Check that it names the application you expect and your account, and press "Allow".
+
+### Claude Code
+
+```sh
+claude mcp add --transport http steam https://steam.example.com/mcp
+```
+
+Then run `/mcp` inside Claude Code, select `steam` and choose to authenticate. The browser opens for the same sign-in. The consent page warns that the sign-in will be handed to a program on your computer. That is expected here, because Claude Code receives it on a local port.
+
+### Other clients
+
+Any client that implements the MCP authorization specification works: it needs OAuth 2.1 with PKCE, and either Client ID Metadata Documents or Dynamic Client Registration. Clients that can only send a fixed header cannot use this mode. Use `--auth token` for those.
+
+## What is stored
+
+Everything is in one SQLite file, `steam.db`, in the data directory. The file is created with permissions that let only the server's user read it.
+
+- **Memories.** What users asked the server to remember about their taste, per SteamID. Users can list and delete their memories through the client at any time.
+- **A recommendation log.** Which games were recommended to which SteamID, so that the server does not repeat itself. Old rows are removed.
+- **A cache** of answers from Steam and the store, including the libraries of signed-in users. Stale rows are removed.
+- **Registered applications.** The name and the return addresses an application gave when it registered. At most 1,000 are kept.
+- **Sign-ins in progress.** Kept for ten minutes at most.
+- **Tokens and codes.** Only as SHA-256 hashes. Somebody who reads the database cannot use them. Each is stored with the SteamID, the application and the expiry.
+
+Not stored: Steam passwords (the server never sees them), Steam session data and IP addresses. No memories, tokens or cache entries are created for an account that was refused.
+
+The log names a SteamID when somebody signs in, is refused, or gives or denies consent. It never contains tokens, codes, cookies or the query strings of sign-in requests.
+
+Expired rows are removed when the server starts and once an hour after that. To forget everything, stop the server and delete the data directory. Everybody then has to sign in again.
+
+## How it protects your users
+
+In plain words, what the server does so that a token for a Steam account ends up only with an application its owner agreed to.
+
+- **Only Steam says who somebody is.** After the browser comes back from Steam, the server asks Steam directly whether the sign-in is genuine. It accepts an answer only for the sign-in it started, only once, and only for a few minutes.
+- **A sign-in stays in the browser that started it.** The server sets a cookie when the sign-in starts and requires it at every later step. A link to a half-finished sign-in is useless in any other browser. This stops an attacker from getting a victim to finish the attacker's sign-in, or the other way round.
+- **Nothing happens without consent.** Even if you are already signed in at Steam, the server shows a page that names the application, the place the sign-in is sent to, and your account, and waits for you to press "Allow". The button works only on the page the server rendered for your browser.
+- **Applications are told apart by where they receive the sign-in.** An application registers its return addresses first. The server sends a sign-in only to a registered address, compared character by character. For programs on your own computer the port may differ, nothing else. A request with any other return address gets an error page and is sent nowhere. The application's name is shown, but marked as self-reported, because anybody can register under any name. Look at the address the sign-in is sent to.
+- **A code that was stolen in transit is useless.** The application proves with a secret it made up at the start (PKCE) that it is the one that began the sign-in. A code works once, for one minute. If it is ever presented a second time, the tokens from the first time are cancelled.
+- **Tokens are short-lived and replaced as they are used.** An access token lasts one hour. The refresh token that replaces it is exchanged for a new one each time. If an old refresh token shows up again, somebody has a copy, and the whole session is cancelled. Unused, a session ends after 30 days.
+- **A token works for this server only.** It is bound to the address of this server's MCP endpoint and is checked on every request, together with the allow-list.
+- **Users are separated.** Every tool call acts for the account of its token. There is no way to name another account in a request.
+- **Anonymous callers are bounded.** Every endpoint that can be called without a token is rate limited per address and limits the size of what it accepts. The number of unfinished sign-ins and of registered applications is capped.
+- **The server does not fetch arbitrary addresses.** Applications may identify themselves by an https URL that the server fetches. It fetches only from public internet addresses, follows no redirects, and gives up on large or slow answers.
+
+What it does not protect against:
+
+- Somebody with access to the machine or the database file. They cannot extract tokens, but they can read memories and the cache, and they can read the API key from the environment of the process.
+- An application you allowed. It can read what the consent page lists for as long as its session lasts. Remove the connection in the client to end it. The operator can end all sessions by deleting the database.
+- A proxy that lets callers choose their own address. See the checklist above.
+
+## Troubleshooting
+
+- **The server does not start.** The message says what is missing. The common ones: `--public-url` is not https, there is no `STEAM_API_KEY`, or neither an allow-list nor `--oauth-public` is set.
+- **"This server is private."** The account that signed in is not on the list. The page shows its SteamID64.
+- **"This sign-in was started in a different browser."** The sign-in has to be finished in the browser it started in, with cookies enabled. Start again from the client.
+- **"This application is not registered with this server."** The client remembered a registration the server no longer has, for example after the database was deleted. Remove the connection in the client and add it again.
+- **The client says the server needs no sign-in, or cannot find it.** The proxy is probably removing the `WWW-Authenticate` header, or not passing `/.well-known/`. Check with `curl -i -X POST https://steam.example.com/mcp`: the answer must be `401` with a `WWW-Authenticate: Bearer resource_metadata=...` header.
+- **Everybody is rate limited at once.** `--client-ip-header` is missing, so all callers count as the proxy.

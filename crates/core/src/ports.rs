@@ -79,9 +79,21 @@ pub trait MemoryStore: Send + Sync {
 
     async fn get(&self, user: SteamId, id: &MemoryId) -> Result<Option<Memory>>;
 
-    /// Saves a memory. When the new memory's rule has the same
-    /// [`crate::memory::Rule::dedup_key`] as an existing one, the existing
-    /// memory is replaced and returned in [`SavedMemory::replaced`].
+    /// Saves a memory. Memories are "on the same subject" when their
+    /// rules have the same [`crate::memory::Rule::dedup_key`] (for notes:
+    /// the same text, ignoring ASCII case).
+    ///
+    /// - A lasting memory (no `expires_at`) replaces every existing memory
+    ///   on its subject.
+    /// - A temporary memory never replaces a lasting one, nor a temporary
+    ///   one that expires later: it is stored alongside and, being newer,
+    ///   takes precedence while it is live. It replaces temporary memories
+    ///   that expire no later than it does.
+    ///
+    /// [`SavedMemory::replaced`] names a memory that was really removed
+    /// (the lasting one if several were), or `None`.
+    ///
+    /// Memories past their expiry do not count toward the limit.
     ///
     /// Fails with [`crate::Error::InvalidInput`] when the text is invalid
     /// or the user is at [`crate::memory::MAX_MEMORIES_PER_USER`].

@@ -399,30 +399,45 @@ impl<C: Clock> MemoryStore for InMemoryMemoryStore<C> {
             (None, None) => m.text.eq_ignore_ascii_case(&text),
             _ => false,
         };
-        // What the new memory makes obsolete; see the type's documentation.
-        let obsolete = |m: &Memory| match (new.expires_at, m.expires_at) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(new_expiry), Some(old_expiry)) => old_expiry <= new_expiry,
-        };
-        let (mut removed, kept): (Vec<Memory>, Vec<Memory>) = std::mem::take(list)
-            .into_iter()
-            .partition(|m| same_key(m) && obsolete(m));
-        *list = kept;
-        removed.sort_by(|a, b| {
-            // The lasting predecessor last (it is the one reported), then
-            // the most recently updated.
-            b.expires_at
-                .is_some()
-                .cmp(&a.expires_at.is_some())
-                .then_with(|| a.updated_at.cmp(&b.updated_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let replaced = removed.pop();
-        if replaced.is_none() && list.len() >= MAX_MEMORIES_PER_USER {
-            return Err(Error::InvalidInput(format!(
-                "memory limit of {MAX_MEMORIES_PER_USER} reached; forget some first"
-            )));
+        // A lasting memory supersedes every memory on its subject. A
+        // temporary one supersedes only temporary ones that expire no
+        // later than it does; the others stay and count again once it
+        // has expired.
+        let superseded: Vec<usize> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| same_key(m))
+            .filter(|(_, m)| match new.expires_at {
+                None => true,
+                Some(expires_at) => m.expires_at.is_some_and(|old| old <= expires_at),
+            })
+            .map(|(index, _)| index)
+            .collect();
+        // Reported as replaced: the lasting one if there was one,
+        // otherwise the temporary one that would have counted longest
+        // (the later save among equals).
+        let replaced = superseded
+            .iter()
+            .max_by_key(|index| {
+                let expires_at = list[**index].expires_at;
+                (expires_at.is_none(), expires_at, **index)
+            })
+            .map(|index| list[*index].clone());
+        for index in superseded.iter().rev() {
+            list.remove(*index);
+        }
+        if replaced.is_none() {
+            // Only memories that still count are held against the limit;
+            // lapsed ones make room when they fill it.
+            let live = list.iter().filter(|m| m.is_active(now)).count();
+            if live >= MAX_MEMORIES_PER_USER {
+                return Err(Error::InvalidInput(format!(
+                    "memory limit of {MAX_MEMORIES_PER_USER} reached; forget some first"
+                )));
+            }
+            if list.len() >= MAX_MEMORIES_PER_USER {
+                list.retain(|m| m.is_active(now));
+            }
         }
 
         let memory = Memory {
@@ -465,13 +480,17 @@ impl<C: Clock> MemoryStore for InMemoryMemoryStore<C> {
         if let Some(expires_at) = patch.expires_at {
             updated.expires_at = expires_at;
         }
-        if let Some(key) = updated.rule.as_ref().map(|r| r.dedup_key()) {
-            // A temporary memory may sit next to a lasting one with the
-            // same key; two of the same kind may not.
-            let lasting = updated.expires_at.is_none();
+        // Only one lasting memory may exist per subject; temporary ones
+        // may sit next to it.
+        if let Some(key) = updated
+            .rule
+            .as_ref()
+            .filter(|_| updated.expires_at.is_none())
+            .map(|r| r.dedup_key())
+        {
             let clash = list.iter().enumerate().any(|(i, m)| {
                 i != index
-                    && m.expires_at.is_none() == lasting
+                    && m.expires_at.is_none()
                     && m.rule.as_ref().is_some_and(|r| r.dedup_key() == key)
             });
             if clash {

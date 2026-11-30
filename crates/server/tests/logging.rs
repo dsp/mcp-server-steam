@@ -121,6 +121,11 @@ async fn requests_are_logged_once_each_and_without_anything_private() {
         .bearer_auth(TOKEN)
         .header(header::ORIGIN, &endless);
     assert_eq!(status(foreign).await, StatusCode::FORBIDDEN);
+    // A request addressed to a host name that is not this server's.
+    let misaddressed = post("tools/call", profile.clone())
+        .bearer_auth(TOKEN)
+        .header(header::HOST, "mybox.lan:18097");
+    assert_eq!(status(misaddressed).await, StatusCode::FORBIDDEN);
     // Anybody can send requests that are refused, as many as they like.
     for _ in 0..25 {
         assert_eq!(
@@ -177,7 +182,7 @@ async fn requests_are_logged_once_each_and_without_anything_private() {
         .copied()
         .filter(|line| line.contains("MCP request refused"))
         .collect();
-    assert_eq!(refused.len(), 27, "{refused:#?}");
+    assert_eq!(refused.len(), 28, "{refused:#?}");
     assert!(refused.iter().all(|line| line.contains("DEBUG")));
     assert!(
         refused[0].contains("tool=\"get_profile\""),
@@ -186,6 +191,20 @@ async fn requests_are_logged_once_each_and_without_anything_private() {
     );
     assert!(refused[0].contains("status=401"), "{}", refused[0]);
     assert!(refused[1].contains("status=403"), "{}", refused[1]);
+    assert!(refused[2].contains("status=403"), "{}", refused[2]);
+    // The host name that was refused is in the log at debug, once, and
+    // not as a warning of the MCP library for every such request.
+    let misaddressed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("mybox.lan:18097"))
+        .collect();
+    assert_eq!(misaddressed.len(), 1, "{misaddressed:#?}");
+    assert!(
+        misaddressed[0].contains("DEBUG") && misaddressed[0].contains(" mcp_server_steam"),
+        "{}",
+        misaddressed[0]
+    );
+    assert!(!text.contains("DNS rebinding"), "{text}");
     // ... and at the default level there is one line for all of them,
     // however many there are: a caller cannot fill the log.
     let summaries: Vec<&str> = at_info
@@ -195,7 +214,7 @@ async fn requests_are_logged_once_each_and_without_anything_private() {
         .collect();
     assert_eq!(summaries.len(), 1, "{at_info_text}");
     assert!(summaries[0].contains("refused=1"), "{}", summaries[0]);
-    for quiet in ["status=401", "status=403", "evil.example"] {
+    for quiet in ["status=401", "status=403", "evil.example", "mybox.lan"] {
         assert!(
             !at_info_text.contains(quiet),
             "`{quiet}` at the default level:\n{at_info_text}"

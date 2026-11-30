@@ -27,10 +27,20 @@
 //! The wiring (URIs, owning tools, CSP) is duplicated in
 //! `ui/resources.json` for the browser tests of the views; `tests/
 //! extensions.rs` checks that the two agree.
+//!
+//! The views call tools through the host, by name. Where an operator set a
+//! tool prefix (see [`crate::tool_prefix`]), the views have to call the
+//! prefixed names. They are not rebuilt for that: every view carries an
+//! empty `<meta name="mcp-tool-prefix">`, reads the prefix from it, and
+//! the server fills it in when it serves the document.
+
+use std::borrow::Cow;
 
 use rmcp::model::{CacheScope, MetaObject, ReadResourceResult, Resource, ResourceContents};
 use rmcp::object;
 use serde_json::json;
+
+use crate::tool_prefix::ToolPrefix;
 
 /// The resource MIME type of an MCP Apps view, exactly as hosts match it.
 pub const MIME_TYPE: &str = "text/html;profile=mcp-app";
@@ -60,6 +70,21 @@ const ARTWORK_ORIGINS: [&str; 9] = [
 
 /// Views change only with a new server version.
 const VIEW_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// Where a view reads the tool prefix from, as it is in the embedded
+/// documents: empty.
+const PREFIX_SLOT: &str = r#"<meta name="mcp-tool-prefix" content="">"#;
+
+/// The document of a view for a server whose tools carry `prefix`.
+/// Without one it is the embedded document, byte for byte.
+fn html_for(view: &View, prefix: &ToolPrefix) -> Cow<'static, str> {
+    if prefix.is_empty() {
+        return Cow::Borrowed(view.html);
+    }
+    // A prefix is letters, digits, `_` and `-`: nothing to escape.
+    let filled = format!(r#"<meta name="mcp-tool-prefix" content="{prefix}">"#);
+    Cow::Owned(view.html.replacen(PREFIX_SLOT, &filled, 1))
+}
 
 struct View {
     uri: &'static str,
@@ -140,10 +165,11 @@ pub(crate) fn resources() -> Vec<Resource> {
         .collect()
 }
 
-/// One view, for `resources/read`; `None` when `uri` is not a view.
+/// One view, for `resources/read`; `None` when `uri` is not a view. The
+/// view calls tools under `prefix`.
 ///
 /// The sandbox metadata sits on the content item, where hosts look first.
-pub(crate) fn read(uri: &str) -> Option<ReadResourceResult> {
+pub(crate) fn read(uri: &str, prefix: &ToolPrefix) -> Option<ReadResourceResult> {
     let view = VIEWS.iter().find(|view| view.uri == uri)?;
     let ui = if view.artwork {
         json!({
@@ -153,7 +179,7 @@ pub(crate) fn read(uri: &str) -> Option<ReadResourceResult> {
     } else {
         json!({ "prefersBorder": view.prefers_border })
     };
-    let contents = ResourceContents::text(view.html, view.uri)
+    let contents = ResourceContents::text(html_for(view, prefix), view.uri)
         .with_mime_type(MIME_TYPE)
         .with_meta(MetaObject(object!({ "ui": ui })));
     Some(
@@ -172,12 +198,59 @@ mod tests {
         for view in &VIEWS {
             assert!(view.uri.starts_with("ui://steam/"), "{}", view.uri);
             assert!(view.html.starts_with("<!doctype html>"), "{}", view.uri);
-            assert!(read(view.uri).is_some());
+            assert!(read(view.uri, &ToolPrefix::none()).is_some());
             assert!(tool_meta(view.tool).is_some());
         }
-        assert!(read("ui://steam/nope.html").is_none());
+        assert!(read("ui://steam/nope.html", &ToolPrefix::none()).is_none());
         assert!(tool_meta("get_profile").is_none());
         assert!(!has_view("get_profile"));
+    }
+
+    #[test]
+    fn a_view_is_told_the_tool_prefix_when_it_is_served() {
+        let prefix: ToolPrefix = "steam_".parse().expect("prefix");
+        for view in &VIEWS {
+            // One slot in every view, in the head, before any script runs.
+            assert_eq!(view.html.matches(PREFIX_SLOT).count(), 1, "{}", view.uri);
+            let slot = view.html.find(PREFIX_SLOT).expect("slot");
+            assert!(
+                slot < view.html.find("<script").expect("script"),
+                "{}",
+                view.uri
+            );
+            assert!(
+                view.html.contains(r#"meta[name="mcp-tool-prefix"]"#),
+                "{} reads the slot",
+                view.uri
+            );
+
+            // Without a prefix the document is served as embedded.
+            assert!(matches!(
+                html_for(view, &ToolPrefix::none()),
+                Cow::Borrowed(same) if same == view.html
+            ));
+            let served = html_for(view, &prefix);
+            assert_eq!(
+                served
+                    .matches(r#"<meta name="mcp-tool-prefix" content="steam_">"#)
+                    .count(),
+                1,
+                "{}",
+                view.uri
+            );
+            assert!(!served.contains(PREFIX_SLOT), "{}", view.uri);
+            // Nothing else differs.
+            assert_eq!(served.len(), view.html.len() + prefix.as_str().len());
+            assert_eq!(
+                served.replacen(r#"content="steam_">"#, r#"content="">"#, 1),
+                view.html
+            );
+        }
+        let read = read(VIEWS[0].uri, &prefix).expect("a view");
+        let ResourceContents::TextResourceContents { text, .. } = &read.contents[0] else {
+            panic!("text contents");
+        };
+        assert_eq!(*text, html_for(&VIEWS[0], &prefix));
     }
 
     #[test]

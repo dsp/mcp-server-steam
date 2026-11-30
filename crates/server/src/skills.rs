@@ -28,11 +28,20 @@
 //! one is built from embedded strings on the SDK's model types, so the
 //! binary stays self-contained. Each skill is a single `SKILL.md`, which is
 //! why `resources/directory/read` is not offered.
+//!
+//! The files name tools as they are registered. Where an operator set a
+//! tool prefix (see [`crate::tool_prefix`]), a skill is served naming the
+//! tools as the client lists them, and its manifest describes those bytes:
+//! size and digest are computed from the text that is served.
+
+use std::borrow::Cow;
 
 use rmcp::model::{
     CacheScope, ReadResourceResult, ResourceContents, ResourceTemplate, Skill, SkillFrontmatter,
     SkillResource, SkillResources,
 };
+
+use crate::tool_prefix::ToolNames;
 
 const MARKDOWN: &str = "text/markdown";
 
@@ -65,7 +74,7 @@ pub(crate) const EMBEDDED: [(&str, &str); 4] = [
 struct Entry {
     skill: Skill,
     /// The file, byte for byte as hashed.
-    text: &'static str,
+    text: Cow<'static, str>,
 }
 
 /// The skills this server serves.
@@ -74,19 +83,21 @@ pub(crate) struct SkillCatalog {
 }
 
 impl SkillCatalog {
-    /// The skills compiled into the binary. A skill that does not pass
-    /// validation is left out and logged; the tests keep that from
-    /// happening to a shipped one.
-    pub(crate) fn embedded() -> Self {
+    /// The skills compiled into the binary, naming the tools as `names`
+    /// has them. A skill that does not pass validation is left out and
+    /// logged; the tests keep that from happening to a shipped one.
+    pub(crate) fn embedded(names: &ToolNames) -> Self {
         let entries = EMBEDDED
             .iter()
-            .filter_map(|(directory, text)| match entry(directory, text) {
-                Ok(entry) => Some(entry),
-                Err(problem) => {
-                    tracing::error!(skill = directory, %problem, "embedded skill is invalid");
-                    None
-                }
-            })
+            .filter_map(
+                |(directory, text)| match entry(directory, names.in_text(text)) {
+                    Ok(entry) => Some(entry),
+                    Err(problem) => {
+                        tracing::error!(skill = directory, %problem, "embedded skill is invalid");
+                        None
+                    }
+                },
+            )
             .collect();
         SkillCatalog { entries }
     }
@@ -129,7 +140,7 @@ impl SkillCatalog {
     /// is not one. The same for every user, hence publicly cacheable.
     pub(crate) fn read(&self, uri: &str) -> Option<ReadResourceResult> {
         let entry = self.entries.iter().find(|entry| entry.skill.uri == uri)?;
-        let contents = ResourceContents::text(entry.text, uri).with_mime_type(MARKDOWN);
+        let contents = ResourceContents::text(&*entry.text, uri).with_mime_type(MARKDOWN);
         Some(
             ReadResourceResult::new(vec![contents])
                 .with_ttl_ms(SKILL_TTL_MS)
@@ -143,8 +154,8 @@ pub(crate) const fn ttl_ms() -> u64 {
     SKILL_TTL_MS
 }
 
-fn entry(directory: &str, text: &'static str) -> Result<Entry, String> {
-    let frontmatter = parse_frontmatter(text)?;
+fn entry(directory: &str, text: Cow<'static, str>) -> Result<Entry, String> {
+    let frontmatter = parse_frontmatter(&text)?;
     if frontmatter.name != directory {
         return Err(format!(
             "frontmatter name `{}` differs from the directory name",
@@ -348,7 +359,7 @@ mod tests {
 
     #[test]
     fn every_embedded_skill_is_served() {
-        let catalog = SkillCatalog::embedded();
+        let catalog = SkillCatalog::embedded(&ToolNames::default());
         let names: Vec<String> = catalog
             .list()
             .iter()
@@ -360,7 +371,7 @@ mod tests {
 
     #[test]
     fn manifests_describe_the_bytes_served() {
-        let catalog = SkillCatalog::embedded();
+        let catalog = SkillCatalog::embedded(&ToolNames::default());
         for skill in catalog.list() {
             let SkillResources::Files(files) = &skill.resources else {
                 panic!("{} has a file manifest", skill.uri);
@@ -516,15 +527,69 @@ mod tests {
     #[test]
     fn entries_are_validated() {
         let ok = "---\nname: demo\ndescription: Does things.\n---\nBody\n";
-        assert!(entry("demo", ok).is_ok());
-        assert!(entry("other", ok).is_err(), "name must match the directory");
+        assert!(entry("demo", ok.into()).is_ok());
+        assert!(
+            entry("other", ok.into()).is_err(),
+            "name must match the directory"
+        );
         let upper = "---\nname: Demo\ndescription: Does things.\n---\n";
-        assert!(entry("Demo", upper).is_err(), "names are lower case");
+        assert!(entry("Demo", upper.into()).is_err(), "names are lower case");
         let long = format!(
             "---\nname: demo\ndescription: {}\n---\n",
             "x".repeat(MAX_DESCRIPTION_CHARS + 1)
         );
-        let long: &'static str = Box::leak(long.into_boxed_str());
-        assert!(entry("demo", long).is_err(), "description is too long");
+        assert!(
+            entry("demo", long.into()).is_err(),
+            "description is too long"
+        );
+    }
+
+    /// Under a tool prefix the skills name the tools as the client lists
+    /// them, and what is listed still describes the bytes that are read.
+    #[test]
+    fn a_tool_prefix_reaches_the_skills_and_their_manifests() {
+        let tools = [
+            "get_buy_advice",
+            "save_memory",
+            "list_memories",
+            "get_library",
+        ];
+        let names = ToolNames::new("steam_".parse().expect("prefix"), tools.map(str::to_owned));
+        let plain = SkillCatalog::embedded(&ToolNames::default());
+        let prefixed = SkillCatalog::embedded(&names);
+        assert_eq!(prefixed.list().len(), EMBEDDED.len());
+        let read = |catalog: &SkillCatalog, uri: &str| {
+            let read = catalog.read(uri).expect("readable");
+            let ResourceContents::TextResourceContents { text, .. } = &read.contents[0] else {
+                panic!("text contents");
+            };
+            text.clone()
+        };
+        let mut mentions = 0;
+        for (skill, original) in prefixed.list().iter().zip(plain.list()) {
+            let text = read(&prefixed, &skill.uri);
+            // The frontmatter names no tool, so the listing is unchanged.
+            assert_eq!(skill.name(), original.name());
+            assert_eq!(skill.frontmatter, original.frontmatter);
+            for tool in tools {
+                mentions += text.matches(&format!("`steam_{tool}`")).count();
+                assert!(
+                    !text.contains(&format!("`{tool}`")),
+                    "{}: {tool}",
+                    skill.uri
+                );
+            }
+            assert_eq!(text, names.in_text(&read(&plain, &skill.uri)));
+            let SkillResources::Files(files) = &skill.resources else {
+                panic!("{} has a file manifest", skill.uri);
+            };
+            assert_eq!(files[0].size, text.len() as u64);
+            assert_eq!(files[0].digest, sha256_digest(text.as_bytes()));
+        }
+        assert!(mentions >= 4, "the skills name tools: {mentions}");
+        // Without a prefix the files are served as they are on disk.
+        for (directory, text) in EMBEDDED {
+            assert_eq!(read(&plain, &format!("skill://{directory}/SKILL.md")), text);
+        }
     }
 }

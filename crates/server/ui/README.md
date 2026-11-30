@@ -79,6 +79,23 @@ and reads exactly these fields back, so the two sides cannot drift apart unnotic
 length capped at 120 characters. A tool result with `isError: true` shows its text next to the
 control and leaves the control usable.
 
+### Tool prefix
+
+An operator can put a prefix in front of every tool name (`--tool-prefix`, `TOOL_PREFIX`), so that
+`save_memory` is listed as `steam_save_memory`. The views are not rebuilt for that. Each file has
+one empty slot in its head:
+
+```html
+<meta name="mcp-tool-prefix" content="">
+```
+
+The server writes the prefix into `content` when it serves the view, and changes nothing else.
+Without a prefix it serves the file as it is. The shared block reads the slot once, keeps only
+letters, digits, `_` and `-`, and `toolName(name)` puts the prefix in front of a name. The bridge
+uses it for every `tools/call`, and the memories view for the tool it names to the model. The
+view's own bookkeeping (`data-needs="tool:save_memory"`, refusals per tool) keeps the plain names.
+`prefix.test.mjs` runs the views with a prefix.
+
 Money is always `cents / 100` formatted with `Intl.NumberFormat` and the given ISO 4217 code,
 because Steam reports hundredths for every currency (JPY 198000 is 1,980 yen). If the client crate
 ever normalises zero-decimal currencies differently, `money()` in the shared block must follow.
@@ -97,7 +114,7 @@ JSON-RPC 2.0 over `window.parent.postMessage`. The bridge is about 150 lines in 
 | host to view, notification | `ui/notifications/tool-cancelled` | Shows "Cancelled" and the reason. |
 | host to view, notification | `ui/notifications/host-context-changed` | Applies `theme`, `styles.variables` (names starting `--` only) and `safeAreaInsets`. |
 | view to host, notification | `ui/notifications/size-changed` | `{ width, height }` from a `ResizeObserver`, debounced by 50 ms, duplicates dropped. |
-| view to host, request | `tools/call` | `{ name, arguments }`, only when `hostCapabilities.serverTools` is present. |
+| view to host, request | `tools/call` | `{ name, arguments }`, only when `hostCapabilities.serverTools` is present. `name` carries the tool prefix, if the server has one. |
 | view to host, request | `ui/open-link` | `{ url }`, only when `hostCapabilities.openLinks` is present; otherwise the control is a normal link with `target="_blank"`. |
 | view to host, request | `ui/message` | `{ role: "user", content: [{ type: "text", text }] }`, only when `hostCapabilities.message` is present. |
 | view to host, request | `ui/update-model-context` | `{ content: [{ type: "text", text }] }`, only when `hostCapabilities.updateModelContext` is present. Each call replaces the previous one, so the text always describes the whole state. Failures are ignored. |
@@ -124,7 +141,7 @@ Text sent to the model:
 
 - Recommendations, "Tell me more", as a `user` message: `Should I buy Steam app <id> ("<name>")? Give me buy advice.`
 - Recommendations, after each dismissal or undo: `In the recommendations view the user marked these games as not interested (saved as memories): Steam app <id> ("A"), Steam app <id> ("B").`
-- Memories, after each change: `The user changed their saved memories in the memories view: <up to eight changes>. <n> memories now. Call list_memories before relying on them.` A change reads `added the note "<text>"`, `edited <id> to "<text>"` or `deleted <id> "<text>"`.
+- Memories, after each change: `The user changed their saved memories in the memories view: <up to eight changes>. <n> memories now. Call list_memories before relying on them.` (with the tool prefix, if the server has one). A change reads `added the note "<text>"`, `edited <id> to "<text>"` or `deleted <id> "<text>"`.
 
 A game name comes from a store page and memory text may come from one, so neither reaches the model
 as written. The app id is the reference. Names and memory text are cut to 80 characters and passed

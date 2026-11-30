@@ -18,6 +18,7 @@ use crate::identity::Identity;
 use crate::maintenance;
 use crate::server::{Services, SteamMcpServer};
 use crate::stdio;
+use crate::tool_prefix::ToolPrefix;
 
 /// Log target prefix of the MCP library.
 const MCP_LIBRARY: &str = "rmcp";
@@ -107,6 +108,11 @@ pub fn shutdown_on_signals() -> anyhow::Result<CancellationToken> {
 /// Builds the backend and serves the configured transport until the client
 /// leaves (stdio) or a shutdown signal arrives.
 pub async fn run(config: Config) -> anyhow::Result<()> {
+    // First, before anything can fail or the client can leave: a setting
+    // that was ignored is often why the rest does not do what was meant.
+    for warning in &config.warnings {
+        tracing::warn!("{warning}");
+    }
     if config.steam_api_key.is_none() {
         tracing::warn!(
             "STEAM_API_KEY is not set: library, play history and wishlist tools will report \
@@ -134,11 +140,12 @@ pub async fn serve(
     backend: &Backend,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
+    let options = McpOptions::of(&config);
     match config.transport {
         Transport::Stdio => {
             // Nothing to authenticate on a pipe: the configured account acts.
             let identity = unauthenticated_identity(&backend.user)?;
-            let server = mcp_server(backend, identity, config.legacy_protocol);
+            let server = mcp_server(backend, identity, &options);
             // A stdio server lives as long as one client session, so the
             // clean-up runs once, beside the session rather than before it.
             let maintenance = backend.maintenance();
@@ -146,7 +153,7 @@ pub async fn serve(
             stdio::serve_stdio(server, shutdown).await
         }
         Transport::Http(settings) => {
-            let (server, http_config) = http_app(settings, config.legacy_protocol, backend)?;
+            let (server, http_config) = http_app(settings, &options, backend)?;
             let janitor = backend
                 .maintenance()
                 .spawn(maintenance::INTERVAL, shutdown.clone());
@@ -159,11 +166,30 @@ pub async fn serve(
     }
 }
 
+/// What the configuration says about the MCP surface itself, whatever the
+/// transport.
+#[derive(Debug, Clone)]
+pub struct McpOptions {
+    /// Also accept MCP revisions before 2026-07-28.
+    pub legacy_protocol: bool,
+    /// What every tool name starts with.
+    pub tool_prefix: ToolPrefix,
+}
+
+impl McpOptions {
+    pub fn of(config: &Config) -> Self {
+        McpOptions {
+            legacy_protocol: config.legacy_protocol,
+            tool_prefix: config.tool_prefix.clone(),
+        }
+    }
+}
+
 /// The MCP server and the transport configuration for `settings`, ready
 /// for [`http::serve`] or [`http::serve_on`].
 pub fn http_app(
     settings: HttpSettings,
-    legacy_protocol: bool,
+    options: &McpOptions,
     backend: &Backend,
 ) -> anyhow::Result<(SteamMcpServer, HttpConfig)> {
     // With a proxy that reports callers, limits and caps count per caller.
@@ -182,7 +208,7 @@ pub fn http_app(
         // an authenticated user fails.
         authenticating => authenticating.identity(None)?,
     };
-    let server = mcp_server(backend, identity, legacy_protocol)
+    let server = mcp_server(backend, identity, options)
         .tool_timeout(tool_timeout_within(http_config.request_timeout));
     Ok((server, http_config))
 }
@@ -211,13 +237,20 @@ fn unauthenticated_identity(user: &ConfiguredUser) -> Result<Identity, ConfigErr
     }
 }
 
-fn mcp_server(backend: &Backend, identity: Identity, legacy_protocol: bool) -> SteamMcpServer {
+fn mcp_server(backend: &Backend, identity: Identity, options: &McpOptions) -> SteamMcpServer {
+    if !options.tool_prefix.is_empty() {
+        tracing::info!(
+            prefix = %options.tool_prefix,
+            "every tool name starts with the configured prefix"
+        );
+    }
     SteamMcpServer::new(Services {
         advisor: backend.advisor.clone(),
         identity,
         clock: backend.clock.clone(),
     })
-    .accept_legacy_protocol(legacy_protocol)
+    .accept_legacy_protocol(options.legacy_protocol)
+    .with_tool_prefix(options.tool_prefix.clone())
 }
 
 #[cfg(test)]

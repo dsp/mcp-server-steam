@@ -775,12 +775,11 @@ impl Harness {
         let backend = bootstrap::build_services_with(&config, overrides)
             .await
             .expect("backend");
-        let legacy_protocol = config.legacy_protocol;
+        let options = app::McpOptions::of(&config);
         let Transport::Http(settings) = config.transport else {
             panic!("the http transport was asked for");
         };
-        let (server, http_config) =
-            app::http_app(settings, legacy_protocol, &backend).expect("http app");
+        let (server, http_config) = app::http_app(settings, &options, &backend).expect("http app");
         let shutdown = CancellationToken::new();
         let serving = tokio::spawn(http::serve_on(
             listener,

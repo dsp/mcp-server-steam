@@ -58,7 +58,14 @@ where
         () = shutdown.cancelled() => return Ok(()),
     };
     let Some(first) = first else {
-        tracing::debug!("the client disconnected before its first request");
+        // Not an error, but worth a line: a container started without
+        // `-i`, or one that was meant to serve HTTP, ends here at once and
+        // would otherwise say nothing about why.
+        tracing::info!(
+            "stdin was closed before a request arrived, so there is nothing to serve and the \
+             server stops. The stdio transport needs a client on stdin (docker: `run -i`). To \
+             serve HTTP instead, start `mcp-server-steam http`"
+        );
         return Ok(());
     };
 
@@ -163,9 +170,10 @@ where
             if error.code == ErrorCode::UNSUPPORTED_PROTOCOL_VERSION && !legacy =>
         {
             anyhow::bail!(
-                "the client asked for an MCP revision this server does not speak by default \
-                 ({}). Update the client to MCP 2026-07-28, or start the server with \
-                 --legacy-protocol (MCP_LEGACY_PROTOCOL=1) to accept older revisions",
+                "the client asked for an MCP revision this server was told not to accept \
+                 ({}). The server runs with --strict-protocol (MCP_STRICT_PROTOCOL), which \
+                 accepts MCP 2026-07-28 only. Remove that option to accept older revisions, \
+                 or update the client",
                 error.message
             );
         }

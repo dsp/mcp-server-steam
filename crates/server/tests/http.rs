@@ -65,16 +65,26 @@ fn oauth_auth(address: SocketAddr) -> AuthMode {
     AuthMode::OAuth(OAuthServer::new(parts).expect("oauth server"))
 }
 
+/// Which protocol revisions a test server accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Revisions {
+    /// What the binary does unless told otherwise: 2026-07-28 and the
+    /// older revisions.
+    Default,
+    /// `--strict-protocol`: 2026-07-28 only.
+    Strict,
+}
+
 /// Starts a server the way `run` does: identity policy from the auth mode.
-async fn start_with(legacy: bool, configure: impl FnOnce(&mut HttpConfig)) -> Running {
+async fn start_with(revisions: Revisions, configure: impl FnOnce(&mut HttpConfig)) -> Running {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("local address");
     let mut config = HttpConfig::new(address, AuthMode::None);
     configure(&mut config);
-    start_on(listener, legacy, config).await
+    start_on(listener, revisions, config).await
 }
 
-async fn start_on(listener: TcpListener, legacy: bool, config: HttpConfig) -> Running {
+async fn start_on(listener: TcpListener, revisions: Revisions, config: HttpConfig) -> Running {
     let address = listener.local_addr().expect("local address");
     let stub = Arc::new(StubAdvisor::new());
     let server = SteamMcpServer::new(Services {
@@ -83,8 +93,11 @@ async fn start_on(listener: TcpListener, legacy: bool, config: HttpConfig) -> Ru
             .identity(Some(testing::user()))
             .expect("a user is configured"),
         ..testing::services(stub.clone())
-    })
-    .accept_legacy_protocol(legacy);
+    });
+    let server = match revisions {
+        Revisions::Default => server,
+        Revisions::Strict => server.accept_legacy_protocol(false),
+    };
     let shutdown = CancellationToken::new();
     let serving = tokio::spawn(http::serve_on(listener, server, config, shutdown.clone()));
     Running {
@@ -101,7 +114,7 @@ async fn start_on(listener: TcpListener, legacy: bool, config: HttpConfig) -> Ru
 }
 
 async fn start(configure: impl FnOnce(&mut HttpConfig)) -> Running {
-    start_with(false, configure).await
+    start_with(Revisions::Default, configure).await
 }
 
 impl Running {
@@ -247,7 +260,11 @@ async fn plain_requests_get_plain_json() {
     assert_eq!(body["result"]["content"][0]["type"], "text");
 
     let discover = json_body(send(running.post("server/discover", json!({}))).await).await;
-    assert_eq!(discover["result"]["supportedVersions"], json!([MODERN]));
+    let versions = discover["result"]["supportedVersions"]
+        .as_array()
+        .expect("supported versions");
+    assert_eq!(versions.last(), Some(&json!(MODERN)), "{discover}");
+    assert!(versions.contains(&json!("2025-06-18")), "{discover}");
     assert_eq!(discover["result"]["cacheScope"], "public");
 
     let tools = json_body(send(running.post("tools/list", json!({}))).await).await;
@@ -311,7 +328,13 @@ async fn progress_turns_the_response_into_an_event_stream() {
 
 #[tokio::test]
 async fn protocol_version_is_required_and_must_agree() {
-    let running = start(|_| {}).await;
+    for revisions in [Revisions::Default, Revisions::Strict] {
+        protocol_version_rules(revisions).await;
+    }
+}
+
+async fn protocol_version_rules(revisions: Revisions) {
+    let running = start_with(revisions, |_| {}).await;
     let body = || request(1, "tools/list", json!({}));
     let bare = || {
         running
@@ -330,7 +353,8 @@ async fn protocol_version_is_required_and_must_agree() {
     let response = send(bare().json(&body())).await;
     rejected(response, -32020, "missing MCP-Protocol-Version").await;
 
-    // A revision the server does not speak, consistently in header and body.
+    // An older revision, consistently in header and body: served unless
+    // the server is strict.
     let old = request(
         1,
         "tools/list",
@@ -342,7 +366,39 @@ async fn protocol_version_is_required_and_must_agree() {
             .json(&old),
     )
     .await;
-    rejected(response, -32022, "unsupported revision").await;
+    match revisions {
+        Revisions::Strict => {
+            rejected(response, -32022, "unsupported revision").await;
+            let discover = json_body(send(running.post("server/discover", json!({}))).await).await;
+            assert_eq!(
+                discover["result"]["supportedVersions"],
+                json!([MODERN]),
+                "a strict server lists one revision"
+            );
+        }
+        Revisions::Default => {
+            assert_eq!(response.status(), StatusCode::OK, "an older revision");
+            let served = json_body(response).await;
+            assert_eq!(
+                served["result"]["tools"].as_array().map(Vec::len),
+                Some(15),
+                "{served}"
+            );
+        }
+    }
+    // A revision nobody ever published is refused by both.
+    let unknown = request(
+        1,
+        "tools/list",
+        json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "1999-01-01" } }),
+    );
+    let response = send(
+        bare()
+            .header("MCP-Protocol-Version", "1999-01-01")
+            .json(&unknown),
+    )
+    .await;
+    rejected(response, -32022, "unknown revision").await;
 
     // Header and `_meta` disagree.
     let response = send(
@@ -387,7 +443,7 @@ async fn protocol_version_is_required_and_must_agree() {
 }
 
 #[tokio::test]
-async fn legacy_revisions_need_the_switch() {
+async fn older_revisions_are_served_unless_the_server_is_strict() {
     let initialize = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -406,18 +462,24 @@ async fn legacy_revisions_need_the_switch() {
             .json(&initialize)
     };
 
-    let strict = start(|_| {}).await;
+    let strict = start_with(Revisions::Strict, |_| {}).await;
     let refused = json_body(send(post_initialize(&strict)).await).await;
     assert_eq!(refused["error"]["code"], -32022, "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["supported"],
+        json!([MODERN]),
+        "{refused}"
+    );
     let legacy_client = TestClient::default()
         .serve(strict.rmcp_transport(None))
         .await;
     assert!(
         legacy_client.is_err(),
-        "legacy clients are refused by default"
+        "a strict server refuses legacy clients"
     );
 
-    let lenient = start_with(true, |_| {}).await;
+    // Nothing was asked for: this is what the binary does by default.
+    let lenient = start(|_| {}).await;
     let response = send(post_initialize(&lenient)).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
@@ -489,6 +551,35 @@ async fn health_check_answers_without_touching_anything() {
 }
 
 #[tokio::test]
+async fn the_root_says_what_is_served_and_where() {
+    // Somebody who opens the address in a browser, or asks with curl
+    // whether anything is there, used to get an empty 404.
+    let running = start(|config| config.auth = token_auth()).await;
+    let response = send(running.http.get(running.url("/"))).await;
+    assert_eq!(response.status(), StatusCode::OK, "no token needed");
+    assert_eq!(content_type(&response), "text/plain; charset=utf-8");
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = response.text().await.expect("body");
+    // The name, the version, the path, and nothing else: it answers
+    // anybody, so no configuration, no user and no secret.
+    assert_eq!(
+        body,
+        format!(
+            "mcp-server-steam {}\nMCP is served at /mcp\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    let head = send(running.http.head(running.url("/"))).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    // It is a page to read, not an endpoint.
+    for method in [reqwest::Method::POST, reqwest::Method::DELETE] {
+        let response = send(running.http.request(method.clone(), running.url("/"))).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method}");
+    }
+    assert!(running.stub.calls().is_empty());
+}
+
+#[tokio::test]
 async fn unknown_hosts_are_rejected() {
     let running = start(|config| {
         config.public_url = Some("https://steam.example.com".parse().expect("url"));
@@ -514,6 +605,11 @@ async fn unknown_hosts_are_rejected() {
     ] {
         let response = send(with_host(rebinding)).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{rebinding}");
+        assert_eq!(
+            response.text().await.expect("body"),
+            "Forbidden: Host header is not allowed",
+            "{rebinding}"
+        );
     }
     assert_eq!(
         running.stub.calls().len(),
@@ -914,7 +1010,7 @@ async fn allowed_origins_get_cors_answers_in_every_auth_mode() {
             allowed_origins: vec![BROWSER_ORIGIN.parse().expect("origin")],
             ..HttpConfig::new(address, auth)
         };
-        let running = start_on(listener, false, config).await;
+        let running = start_on(listener, Revisions::Default, config).await;
         let own_origin = format!("http://{address}");
 
         for origin in [BROWSER_ORIGIN, own_origin.as_str()] {

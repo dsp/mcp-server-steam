@@ -36,8 +36,8 @@ impl ClientExtensions {
     /// stateless transports.
     ///
     /// Tasks count only on 2026-07-28: the extension's wire format belongs
-    /// to that revision, and the older revisions served under
-    /// `--legacy-protocol` have a different, incompatible task feature.
+    /// to that revision, and the older revisions this server also accepts
+    /// have a different, incompatible task feature.
     pub fn of(context: &RequestContext<RoleServer>) -> Self {
         let mut declared = Self::from_capabilities(context.client_capabilities().as_ref());
         declared.tasks &= context.protocol_version() == Some(ProtocolVersion::V_2026_07_28);

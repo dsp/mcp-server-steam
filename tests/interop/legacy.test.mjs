@@ -1,7 +1,7 @@
 // Clients of the older protocol revisions: the SDK client as it comes, with
 // no version pinned, which opens with the `initialize` handshake. The
-// server serves them only when started with `--legacy-protocol`, and says
-// clearly why not otherwise.
+// server serves them by default. Started with `--strict-protocol` it
+// accepts revision 2026-07-28 only, and says clearly why it refuses.
 import assert from 'node:assert/strict';
 import { MODERN, rpc } from './lib/clients.mjs';
 import { scenario } from './lib/scenario.mjs';
@@ -27,15 +27,15 @@ function assertLegacySession(client) {
   assert.deepEqual(Object.keys(client.getServerCapabilities()).sort(), ['extensions', 'prompts', 'resources', 'tools']);
 }
 
-scenario('legacy stdio: with --legacy-protocol a default SDK client completes the smoke subset', { steam: true }, async (world) => {
-  const { client } = await world.stdio({ args: ['--legacy-protocol'], era: 'legacy' });
+scenario('legacy stdio: a default SDK client completes the smoke subset with no option set', { steam: true }, async (world) => {
+  const { client } = await world.stdio({ era: 'legacy' });
   assertLegacySession(client);
   await smoke(client);
 });
 
-scenario('legacy http: with --legacy-protocol a default SDK client completes the smoke subset', { steam: true }, async (world) => {
-  const server = await world.http({ auth: 'none', args: ['--legacy-protocol'] });
-  assert.match(server.log(), /legacy_protocol=true/);
+scenario('legacy http: a default SDK client completes the smoke subset with no option set', { steam: true }, async (world) => {
+  const server = await world.http({ auth: 'none' });
+  assert.match(server.log(), /strict_protocol=false/);
   const { client, transport } = await world.connect(server.url, { era: 'legacy' });
   assertLegacySession(client);
   assert.equal(transport.sessionId, undefined, 'still no session: every request stands by itself');
@@ -53,24 +53,29 @@ scenario('legacy http: with --legacy-protocol a default SDK client completes the
   await smoke(modern.client);
 });
 
-scenario('legacy http: with --legacy-protocol and a token, a default SDK client is authenticated like any other', async (world) => {
+scenario('legacy http: with a token, a default SDK client is authenticated like any other', async (world) => {
   const token = 'interop-token-0123456789abcdef0123456789abcdef';
-  const server = await world.http({ auth: 'token', tokens: [token], fake: false, args: ['--legacy-protocol'] });
+  const server = await world.http({ auth: 'token', tokens: [token], fake: false });
   await assert.rejects(world.connect(server.url, { era: 'legacy' }), (error) => error.status === 401 || error.constructor.name === 'UnauthorizedError');
   const { client } = await world.connect(server.url, { era: 'legacy', token });
   assertLegacySession(client);
   await smoke(client, { steam: false });
 });
 
-scenario('legacy stdio: without the flag a default SDK client is told the version is unsupported', async (world) => {
-  await assert.rejects(world.stdio({ fake: false, era: 'legacy' }), assertUnsupportedVersion);
+scenario('legacy stdio: the variable that used to switch older revisions on does not stop the server', async (world) => {
+  const { client } = await world.stdio({ fake: false, era: 'legacy', env: { MCP_LEGACY_PROTOCOL: '1' } });
+  assertLegacySession(client);
+});
+
+scenario('strict stdio: with --strict-protocol a default SDK client is told the version is unsupported', async (world) => {
+  await assert.rejects(world.stdio({ fake: false, era: 'legacy', args: ['--strict-protocol'] }), assertUnsupportedVersion);
   // The log says the same to whoever runs the server.
   assert.match(world.logs(), /rejecting client_requested=2025-11-25/);
 });
 
-scenario('legacy http: without the flag a default SDK client is told the version is unsupported', async (world) => {
-  const server = await world.http({ auth: 'none', fake: false });
-  assert.match(server.log(), /legacy_protocol=false/);
+scenario('strict http: with --strict-protocol a default SDK client is told the version is unsupported', async (world) => {
+  const server = await world.http({ auth: 'none', fake: false, args: ['--strict-protocol'] });
+  assert.match(server.log(), /strict_protocol=true/);
   await assert.rejects(world.connect(server.url, { era: 'legacy' }), assertUnsupportedVersion);
 
   // On the wire: a JSON-RPC error with the versions, for the handshake ...

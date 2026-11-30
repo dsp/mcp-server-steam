@@ -381,9 +381,9 @@ pub(crate) fn routes() -> Vec<ToolRoute<SteamMcpServer>> {
                 name: "get_profile",
                 title: "Steam profile",
                 description: "Who the user is on Steam: persona, library size and total hours, \
-                              most played games, number of saved memories. Start here when you \
-                              know nothing about the user. Works for hidden libraries too, and \
-                              says so.",
+                              most played games, number of saved memories. Use for questions \
+                              about the account itself; no other tool needs it called first. \
+                              Works for hidden libraries too, and says so.",
                 effect: Effect::Read,
             },
             get_profile,
@@ -451,10 +451,12 @@ pub(crate) fn routes() -> Vec<ToolRoute<SteamMcpServer>> {
                 title: "Buy advice",
                 description: "Should the user buy these games now? Returns the engine's verdict \
                               per game (buy now, wait for sale, consider, skip, already owned, \
-                              not released, free) with confidence and weighted evidence: price, \
-                              price history, next major sale, reviews, taste match, backlog and \
-                              the user's memories. Present the verdict with its evidence instead \
-                              of forming your own. Pass several games to compare them.",
+                              not released, free, or no advice for what is not a game or not \
+                              sold in the user's country) with confidence and weighted evidence: \
+                              price, price history, next major sale, reviews, taste match, \
+                              backlog and the user's memories. Present the verdict with its \
+                              evidence instead of forming your own. Pass several games to \
+                              compare them.",
                 effect: Effect::Read,
             },
             get_buy_advice,
@@ -1587,17 +1589,23 @@ mod tests {
         for (keyword, child) in node {
             let below = format!("{path}/{keyword}");
             match (keyword.as_str(), child) {
-                ("properties" | "$defs", serde_json::Value::Object(members)) => {
+                (
+                    "properties" | "$defs" | "patternProperties",
+                    serde_json::Value::Object(members),
+                ) => {
                     for (name, member) in members {
                         walk(member, &format!("{below}/{name}"), visit);
                     }
                 }
-                ("oneOf" | "anyOf" | "allOf", serde_json::Value::Array(branches)) => {
+                (
+                    "oneOf" | "anyOf" | "allOf" | "prefixItems",
+                    serde_json::Value::Array(branches),
+                ) => {
                     for branch in branches {
                         walk(branch, &below, visit);
                     }
                 }
-                ("items" | "additionalProperties", child) => walk(child, &below, visit),
+                ("items" | "additionalProperties" | "not", child) => walk(child, &below, visit),
                 _ => {}
             }
         }
@@ -1635,6 +1643,25 @@ mod tests {
                         node.get("type").is_none_or(|name| name != "null"),
                         "{at}{path}: null alternative"
                     );
+                    // An optional enum is an optional field, never an enum
+                    // with `null` in it: the type next to it is not
+                    // nullable, and strict consumers reject the pair.
+                    let members = node.get("enum").and_then(|members| members.as_array());
+                    if let Some(members) = members {
+                        assert!(
+                            !members.is_empty() && members.iter().all(|member| !member.is_null()),
+                            "{at}{path}: enum {members:?}"
+                        );
+                        assert_eq!(node.get("type"), Some(&"string".into()), "{at}{path}");
+                        assert!(
+                            members.iter().all(serde_json::Value::is_string),
+                            "{at}{path}: enum {members:?}"
+                        );
+                    }
+                    assert!(
+                        node.get("const").is_none_or(|value| !value.is_null()),
+                        "{at}{path}: null constant"
+                    );
                     if let Some(description) = node.get("description").and_then(|d| d.as_str()) {
                         for rustdoc in ["[`", "`]", "::", "\n"] {
                             assert!(
@@ -1643,16 +1670,259 @@ mod tests {
                             );
                         }
                     }
+                    // No unions at any depth, in inputs and outputs alike.
+                    for combinator in ["oneOf", "anyOf", "allOf", "not"] {
+                        assert!(!node.contains_key(combinator), "{at}{path}: {combinator}");
+                    }
                     if kind == "input" {
-                        for combinator in ["oneOf", "anyOf", "allOf"] {
-                            assert!(!node.contains_key(combinator), "{at}{path}: {combinator}");
+                        for indirect in ["$ref", "$defs"] {
+                            assert!(!node.contains_key(indirect), "{at}{path}: {indirect}");
                         }
                     } else {
-                        assert!(!node.contains_key("description"), "{at}{path}: description");
+                        // Shape only: nothing a validator has no use for.
+                        for noise in ["description", "default", "title", "examples"] {
+                            assert!(!node.contains_key(noise), "{at}{path}: {noise}");
+                        }
                     }
                 });
             }
         }
+    }
+
+    /// The values of an enum, as its schema lists them.
+    fn variants<T: JsonSchema>() -> Vec<String> {
+        fn collect(value: &serde_json::Value, found: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    for (keyword, field) in fields {
+                        match (keyword.as_str(), field) {
+                            ("const", serde_json::Value::String(value)) => {
+                                found.push(value.clone());
+                            }
+                            ("enum", serde_json::Value::Array(values)) => {
+                                found.extend(
+                                    values.iter().filter_map(|v| v.as_str()).map(String::from),
+                                );
+                            }
+                            (_, field) => collect(field, found),
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|item| collect(item, found));
+                }
+                _ => {}
+            }
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(T)).expect("json");
+        let mut found = Vec::new();
+        collect(&schema, &mut found);
+        found
+    }
+
+    fn listed(name: &str) -> Tool {
+        routes()
+            .into_iter()
+            .map(|route| route.attr)
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("{name} is a tool"))
+    }
+
+    /// A description that lists the values of an enum lists all of them.
+    /// A model that never read of a value treats it as a surprise.
+    #[test]
+    fn descriptions_name_every_value_of_the_enums_they_list() {
+        // The verdicts of buy advice, in words.
+        let verdicts = variants::<steam_mcp_core::output::Verdict>();
+        assert_eq!(verdicts.len(), 8, "{verdicts:?}");
+        let advice = listed("get_buy_advice");
+        let description = advice.description.as_deref().expect("description");
+        for verdict in &verdicts {
+            let words = verdict.replace('_', " ");
+            assert!(
+                description.contains(&words),
+                "get_buy_advice does not mention the verdict `{words}`: {description}"
+            );
+        }
+
+        // The user's verdict on a game, in the rule of a memory: each
+        // value with what it does.
+        let verdicts = variants::<steam_mcp_core::memory::GameVerdict>();
+        assert_eq!(verdicts.len(), 5, "{verdicts:?}");
+        for tool in ["save_memory", "update_memory"] {
+            let tool = listed(tool);
+            let verdict = &tool.input_schema["properties"]["rule"]["properties"]["verdict"];
+            let offered: Vec<&str> = verdict["enum"]
+                .as_array()
+                .expect("enum")
+                .iter()
+                .filter_map(|value| value.as_str())
+                .collect();
+            let description = verdict["description"].as_str().expect("description");
+            for value in &verdicts {
+                assert!(offered.contains(&value.as_str()), "{}: {value}", tool.name);
+                assert!(
+                    description.contains(&format!("{value}: ")),
+                    "{}: the description of `rule.verdict` does not explain `{value}`: \
+                     {description}",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    /// The server's instructions say that no tool needs a warm-up call.
+    /// No description may say otherwise.
+    #[test]
+    fn no_description_asks_for_a_call_before_the_question() {
+        assert!(crate::server::INSTRUCTIONS.contains("do not fetch those first"));
+        for route in routes() {
+            let description = route.attr.description.as_deref().unwrap_or_default();
+            for advice in [
+                "Start here",
+                "start here",
+                "call this first",
+                "Call this first",
+            ] {
+                assert!(
+                    !description.contains(advice),
+                    "{}: `{advice}` contradicts the instructions: {description}",
+                    route.attr.name
+                );
+            }
+        }
+    }
+
+    /// Every reference in an output schema resolves inside that schema,
+    /// and `$defs` holds nothing that is not referred to: an unused
+    /// definition is paid for in every conversation.
+    #[test]
+    fn output_definitions_are_all_used_and_all_there() {
+        for route in routes() {
+            let tool = &route.attr;
+            let output = tool.output_schema.as_deref().expect("output schema");
+            let defined: Vec<&str> = output
+                .get("$defs")
+                .and_then(|defs| defs.as_object())
+                .map(|defs| defs.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            let mut used: Vec<String> = Vec::new();
+            let root = serde_json::Value::Object(output.clone());
+            walk(&root, "", &mut |node, path| {
+                assert!(
+                    path.is_empty() || !node.contains_key("$defs"),
+                    "{}{path}: nested $defs",
+                    tool.name
+                );
+                let Some(target) = node.get("$ref") else {
+                    return;
+                };
+                let name = target
+                    .as_str()
+                    .and_then(|target| target.strip_prefix("#/$defs/"))
+                    .unwrap_or_else(|| panic!("{}{path}: reference {target}", tool.name));
+                assert!(
+                    defined.contains(&name),
+                    "{}{path}: {name} is not defined",
+                    tool.name
+                );
+                assert_eq!(
+                    node.len(),
+                    1,
+                    "{}{path}: a reference stands alone",
+                    tool.name
+                );
+                used.push(name.to_owned());
+            });
+            for name in &defined {
+                let uses = used.iter().filter(|used| used == name).count();
+                // Used once, it would be shorter written in place.
+                assert!(
+                    uses >= 2,
+                    "{}: $defs/{name} is used {uses} times",
+                    tool.name
+                );
+            }
+            if defined.is_empty() {
+                assert!(!output.contains_key("$defs"), "{}: empty $defs", tool.name);
+            }
+        }
+    }
+
+    /// A memory's rule is a tagged union in Rust. In an output schema it
+    /// is one object with the tag as an enum, so that no consumer has to
+    /// understand `oneOf`; every variant the engine can produce is there.
+    #[test]
+    fn the_rule_of_a_memory_is_one_plain_object_in_output_schemas() {
+        let schema = schema::output::<MemoryList>();
+        let rule = &schema["properties"]["memories"]["items"]["properties"]["rule"];
+        assert_eq!(rule["type"], "object");
+        assert_eq!(rule["required"], serde_json::json!(["type"]));
+        assert_eq!(
+            rule["properties"]["type"],
+            serde_json::json!({
+                "type": "string",
+                "enum": [
+                    "taste",
+                    "budget",
+                    "min_discount",
+                    "platform",
+                    "min_review_score",
+                    "game_feedback"
+                ]
+            })
+        );
+        let mut fields: Vec<&str> = rule["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "app_id",
+                "currency",
+                "max_price_cents",
+                "name",
+                "percent",
+                "require",
+                "sentiment",
+                "subject",
+                "type",
+                "verdict"
+            ]
+        );
+        // Every rule the engine stores satisfies it.
+        let validator = jsonschema::validator_for(&serde_json::Value::Object((*schema).clone()))
+            .expect("the schema compiles");
+        for rule in [
+            serde_json::json!({ "type": "taste", "subject": "Horror", "sentiment": "avoid" }),
+            serde_json::json!({ "type": "budget", "max_price_cents": 2000, "currency": "USD" }),
+            serde_json::json!({ "type": "min_discount", "percent": 40 }),
+            serde_json::json!({ "type": "platform", "require": "deck_verified" }),
+            serde_json::json!({ "type": "min_review_score", "percent": 80 }),
+            serde_json::json!({ "type": "game_feedback", "app_id": 620, "name": "Portal 2", "verdict": "loved" }),
+        ] {
+            let parsed: Rule = serde_json::from_value(rule.clone()).expect("a rule");
+            assert_eq!(serde_json::to_value(&parsed).expect("json"), rule);
+            let list = serde_json::json!({ "memories": [{
+                "id": "m_1", "text": "t", "source": "conversation",
+                "created_at": 1, "updated_at": 1, "rule": rule
+            }] });
+            let problems: Vec<String> = validator
+                .iter_errors(&list)
+                .map(|error| error.to_string())
+                .collect();
+            assert!(problems.is_empty(), "{rule}: {problems:?}");
+        }
+        // What is not a rule is still refused.
+        let bad = serde_json::json!({ "memories": [{
+            "id": "m_1", "text": "t", "source": "conversation",
+            "created_at": 1, "updated_at": 1, "rule": { "type": "mood" }
+        }] });
+        assert!(!validator.is_valid(&bad));
     }
 
     /// Every input is bounded in the schema: strings in length (or to an
@@ -1704,7 +1974,8 @@ mod tests {
         println!("descriptions {descriptions}, inputs {inputs}, outputs {outputs}, list {whole}");
         assert!(descriptions < 4_000, "{descriptions}");
         assert!(inputs < 12_000, "{inputs}");
-        assert!(outputs < 45_000, "{outputs}");
+        assert!(outputs < 34_000, "{outputs}");
+        assert!(whole < 52_000, "{whole}");
     }
 
     mod erased {

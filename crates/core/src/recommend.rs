@@ -93,7 +93,7 @@ use crate::output::{
 };
 use crate::ports::{CatalogApp, StalePages};
 use crate::quality::{popularity, quality};
-use crate::taste::{FitScore, TasteModel, TraitVector};
+use crate::taste::{FitScore, NO_TASTE, TasteModel, TraitVector};
 use crate::text::{self, DAY, count, money, percent};
 use crate::traits::{SubjectMatcher, extract};
 
@@ -1131,10 +1131,9 @@ impl<'a> Pipeline<'a> {
             }
         }
         if !self.input.taste.is_usable() {
-            caveats.push(
-                "Play history is unavailable or too small to infer taste; the ranking relies on review quality and popularity."
-                    .to_owned(),
-            );
+            caveats.push(format!(
+                "{NO_TASTE}; the ranking relies on review quality and popularity."
+            ));
         } else if self.input.taste.is_narrow() {
             caveats.push(
                 "Nearly all of your play time is in one or two games, so the taste profile is narrow: the fit says how close a game is to those, not how broad your taste is."

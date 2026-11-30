@@ -326,6 +326,11 @@ pub struct GameReport {
     pub price_history: Option<PriceHistory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taste: Option<TasteMatch>,
+    /// True when the user's library could not be read (no API key, a
+    /// private profile, an outage). `game.owned` is then absent whether
+    /// or not the user owns the game.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub library_unknown: bool,
     /// Present when store pages behind this report could not be loaded
     /// or are older copies.
     #[serde(default, skip_serializing_if = "Option::is_none")]

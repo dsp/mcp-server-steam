@@ -8,6 +8,12 @@
 //! - **Personal data that Steam hides** (a private library or wishlist)
 //!   never fails a use case that can still say something useful. The
 //!   answer degrades and says so in `caveats` or `missing`.
+//! - **A server without a Steam Web API key** has no account data at
+//!   all. That is a way to run it, not an outage: what the store can
+//!   answer is answered (search, game facts, buy advice, store deals and
+//!   store recommendations) with one sentence that names the setting,
+//!   and only a request that needs the account alone (the library, the
+//!   wishlist, the backlog) fails, with the error that names the key.
 //! - **Optional upstreams** (the price tracker, parts of the store
 //!   metadata) degrade the same way.
 //! - **What the use case is about** does fail it: `library` needs the
@@ -58,7 +64,7 @@ use crate::recommend::{
     backlog_ids, plan_backlog, plan_candidates, prerank_backlog, recommend, review_share,
     wants_backlog, wants_store, wants_wishlist,
 };
-use crate::taste::TasteModel;
+use crate::taste::{NO_TASTE, TasteModel};
 use crate::text::{self, percent};
 use crate::{Error, Result};
 
@@ -151,6 +157,11 @@ struct Personal {
     library_failure: Option<Error>,
     /// Why the wishlist is empty although the user may have one.
     wishlist_failure: Option<Error>,
+    /// Set on a server without a Steam Web API key, where nothing about
+    /// the account can be read: the failure that says so. Each use case
+    /// words its own caveat (see [`no_key_caveat`]), so `caveats` holds
+    /// none for it.
+    no_key: Option<Error>,
     memories: Vec<Memory>,
     /// One sentence per piece of personal data that is missing.
     caveats: Vec<String>,
@@ -467,6 +478,47 @@ fn library_caveat(error: &Error) -> (LibraryAccess, String) {
     }
 }
 
+/// What a store-based answer says on a server without a Steam Web API
+/// key: one sentence that names the setting and ends with what its
+/// absence means for the answer at hand.
+fn no_key_caveat(consequence: &str) -> String {
+    format!(
+        "No Steam Web API key is set (STEAM_API_KEY), so your library is unknown: {consequence}."
+    )
+}
+
+/// What an unknown library means for a list of store games.
+const UNFILTERED: &str =
+    "games you own are not filtered out and nothing is ranked by your play history";
+
+/// What an unknown library means for a report on one game.
+const UNJUDGED: &str = "whether you own this game and how it fits your taste cannot be said";
+
+/// Says which of the sources a request asked for were left out because
+/// they need the key.
+fn keyless_sources_caveat(sources: &[&str]) -> Option<String> {
+    let (names, verb) = match sources {
+        [] => return None,
+        [one] => (format!("The {one}"), "needs"),
+        [first, second] => (format!("The {first} and the {second}"), "need"),
+        many => (format!("The {}", many.join(", ")), "need"),
+    };
+    Some(format!(
+        "{names} {verb} that key, so only store games are included."
+    ))
+}
+
+/// Logs why a piece of personal data is missing. A private profile is
+/// routine and a missing key is reported once when the server starts, so
+/// only real failures are worth a warning on every call.
+fn log_missing(what: &'static str, error: &Error) {
+    match error {
+        Error::PrivateProfile => {}
+        Error::NotConfigured(_) => tracing::debug!(%error, what, "not loaded: no API key"),
+        _ => tracing::warn!(%error, what, "personal data could not be loaded"),
+    }
+}
+
 fn wishlist_caveat(error: &Error) -> String {
     match error {
         Error::PrivateProfile => {
@@ -547,8 +599,9 @@ impl SteamAdvisor {
     /// An explicitly configured region always wins. Otherwise it is the
     /// country on the player's profile when that is public, with the
     /// configured language, and the default when the profile states
-    /// none. When the profile cannot be loaded the default is used and
-    /// the caveat says so; cancellation is never swallowed.
+    /// none or the server has no key to read it with. When the profile
+    /// cannot be loaded the default is used and the caveat says so;
+    /// cancellation is never swallowed.
     async fn region(&self, user: SteamId) -> Result<(Region, Option<String>)> {
         let fallback = self.config.default_region.clone();
         if self.config.region_is_explicit {
@@ -557,8 +610,14 @@ impl SteamAdvisor {
         let summary = match self.players.player_summary(user).await {
             Ok(summary) => summary,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
+            // Without a key there is no profile to read a country from:
+            // the configured region is simply the region.
+            Err(error @ Error::NotConfigured(_)) => {
+                log_missing("the player summary", &error);
+                return Ok((fallback, None));
+            }
             Err(error) => {
-                tracing::warn!(%error, "the player summary could not be loaded for the store region");
+                log_missing("the player summary", &error);
                 let caveat = format!(
                     "Your Steam profile could not be loaded ({}), so prices are for the default store region {}.",
                     outage(&error),
@@ -597,36 +656,40 @@ impl SteamAdvisor {
         let (owned, library_failure) = tolerate(owned)?;
         let (wishlist, wishlist_failure) = tolerate(wishlist)?;
         let mut caveats = Vec::new();
-        let library = match &library_failure {
-            None => LibraryAccess::Available,
+        // A private library and a server without a Web API key are
+        // standing conditions, not outages: the store-based answers are
+        // still worth giving.
+        let (library, library_failure, no_key) = match library_failure {
+            None => (LibraryAccess::Available, None, None),
             Some(error) => {
-                if !matches!(error, Error::PrivateProfile) {
-                    tracing::warn!(%error, "the Steam library could not be loaded");
+                log_missing("the Steam library", &error);
+                match error {
+                    Error::NotConfigured(_) => (LibraryAccess::NoKey, None, Some(error)),
+                    error => {
+                        let (access, caveat) = library_caveat(&error);
+                        caveats.push(caveat);
+                        let outage = (access == LibraryAccess::Unavailable).then_some(error);
+                        (access, outage, None)
+                    }
                 }
-                let (access, caveat) = library_caveat(error);
-                caveats.push(caveat);
-                access
             }
         };
-        if let Some(error) = wishlist_failure
-            .as_ref()
-            .filter(|error| !matches!(error, Error::PrivateProfile))
-        {
-            tracing::warn!(%error, "the Steam wishlist could not be loaded");
+        if let Some(error) = &wishlist_failure {
+            log_missing("the Steam wishlist", error);
+            // The sentence about the missing key covers the wishlist too.
+            if no_key.is_none() || !matches!(error, Error::NotConfigured(_)) {
+                caveats.push(wishlist_caveat(error));
+            }
         }
-        caveats.extend(wishlist_failure.as_ref().map(wishlist_caveat));
         caveats.extend(region_caveat);
         Ok(Personal {
             region,
             owned,
             library,
             wishlist,
-            // A private library and a server without a Web API key are
-            // standing conditions with their own caveat, not outages: the
-            // store-based answers are still worth giving.
-            library_failure: library_failure
-                .filter(|e| !matches!(e, Error::PrivateProfile | Error::NotConfigured(_))),
+            library_failure,
             wishlist_failure,
+            no_key,
             memories: memories?,
             caveats,
         })
@@ -1012,6 +1075,9 @@ impl Advisor for SteamAdvisor {
         let mut caveats: Vec<String> = Vec::new();
         caveats.extend(availability_caveat(&page.app));
         caveats.extend(stale_page_caveat(&page, now));
+        if personal.no_key.is_some() {
+            caveats.push(no_key_caveat(UNJUDGED));
+        }
         caveats.extend(personal.caveats.iter().cloned());
         caveats.extend(fetched.caveats(&owned_ids, now));
         caveats.extend(history.caveat());
@@ -1040,6 +1106,7 @@ impl Advisor for SteamAdvisor {
                 _ => None,
             },
             taste: taste.is_usable().then(|| taste.taste_match(&store)),
+            library_unknown: personal.library != LibraryAccess::Available,
             store_gaps: gaps.reportable(),
             caveats,
             metacritic: store.metacritic,
@@ -1267,18 +1334,34 @@ impl Advisor for SteamAdvisor {
         if let Some(error) = personal.library_failure.take() {
             return Err(error);
         }
+        // A server without a key has the store front and nothing else.
+        // Asked for the wishlist alone, it says what is missing.
+        if !request.include_store
+            && let Some(error) = personal.no_key.take()
+        {
+            return Err(error);
+        }
+        let no_key = personal.no_key.is_some();
         let mut caveats = personal.caveats.clone();
+        if no_key {
+            caveats.push(no_key_caveat(UNFILTERED));
+            if request.include_wishlist {
+                caveats.extend(keyless_sources_caveat(&["wishlist"]));
+            }
+        }
         let (featured, featured_failure) = self
             .featured(&personal.region, request.include_store, &mut caveats)
             .await?;
-        let wishlist_failure = personal
-            .wishlist_failure
-            .take()
-            .filter(|error| request.include_wishlist && !matches!(error, Error::PrivateProfile));
-        let mut degraded = wishlist_failure.is_some() || featured_failure.is_some();
+        // The missing key is not an outage of the wishlist: it has its
+        // own caveat, and trying again will not bring the wishlist back.
+        let wishlist_failure = personal.wishlist_failure.take().filter(|error| {
+            request.include_wishlist
+                && !matches!(error, Error::PrivateProfile | Error::NotConfigured(_))
+        });
+        let mut degraded = no_key || wishlist_failure.is_some() || featured_failure.is_some();
         // Every source that was asked for failed: that is an error, not an
         // empty list of deals.
-        let wishlist_down = !request.include_wishlist || wishlist_failure.is_some();
+        let wishlist_down = !request.include_wishlist || wishlist_failure.is_some() || no_key;
         let store_down = !request.include_store || featured_failure.is_some();
         if wishlist_down
             && store_down
@@ -1328,6 +1411,9 @@ impl Advisor for SteamAdvisor {
             .await?;
         input.price_history = &histories;
         let mut set = deals(&input);
+        if no_key {
+            set.caveats.retain(|caveat| !caveat.starts_with(NO_TASTE));
+        }
         caveats.append(&mut set.caveats);
         set.caveats = caveats;
         set.degraded = degraded;
@@ -1354,7 +1440,26 @@ impl Advisor for SteamAdvisor {
         if let Some(error) = personal.library_failure.take() {
             return Err(error);
         }
+        // A server without a key can recommend from the store and from
+        // nothing else: a request for the backlog or the wishlist alone
+        // says what is missing.
+        let store_wanted = wants_store(request);
+        if !store_wanted && let Some(error) = personal.no_key.take() {
+            return Err(error);
+        }
+        let no_key = personal.no_key.is_some();
         let mut caveats = personal.caveats.clone();
+        if no_key {
+            caveats.push(no_key_caveat(UNFILTERED));
+            let mut left_out = Vec::new();
+            if wants_backlog(request) {
+                left_out.push("backlog");
+            }
+            if wants_wishlist(request) {
+                left_out.push("wishlist");
+            }
+            caveats.extend(keyless_sources_caveat(&left_out));
+        }
         // The log only prevents repeats; losing it is worth a caveat, not
         // the whole answer.
         let (log, log_failure) = tolerate(log)?;
@@ -1365,15 +1470,16 @@ impl Advisor for SteamAdvisor {
                     .to_owned(),
             );
         }
-        let store_wanted = wants_store(request);
         let (featured, featured_failure) = self
             .featured(&personal.region, store_wanted, &mut caveats)
             .await?;
-        let wishlist_failure = personal
-            .wishlist_failure
-            .take()
-            .filter(|error| wants_wishlist(request) && !matches!(error, Error::PrivateProfile));
-        let mut degraded = wishlist_failure.is_some() || featured_failure.is_some();
+        // The missing key is not an outage of the wishlist: it has its
+        // own caveat, and trying again will not bring the wishlist back.
+        let wishlist_failure = personal.wishlist_failure.take().filter(|error| {
+            wants_wishlist(request)
+                && !matches!(error, Error::PrivateProfile | Error::NotConfigured(_))
+        });
+        let mut degraded = no_key || wishlist_failure.is_some() || featured_failure.is_some();
 
         let plan = plan_candidates(&PlanInput {
             owned: &personal.owned,
@@ -1523,6 +1629,9 @@ impl Advisor for SteamAdvisor {
                     );
                 }
             }
+        }
+        if no_key {
+            set.caveats.retain(|caveat| !caveat.starts_with(NO_TASTE));
         }
         caveats.append(&mut set.caveats);
         set.caveats = caveats;

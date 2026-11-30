@@ -687,6 +687,7 @@ pub mod fixtures {
 
     pub fn game_report() -> GameReport {
         GameReport {
+            library_unknown: false,
             game: hades_card(),
             genres: strings(&["Action", "Indie", "RPG"]),
             features: strings(&["Single-player", "Full controller support"]),

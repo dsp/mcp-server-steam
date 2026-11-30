@@ -442,6 +442,74 @@ async fn private_library_is_not_asked_again_on_every_call() {
     );
 }
 
+/// The sentence every list of store games carries on a server without a
+/// Steam Web API key.
+const NO_KEY_LIST: &str = "No Steam Web API key is set (STEAM_API_KEY), so your library is unknown: games you own are not filtered out and nothing is ranked by your play history.";
+
+/// Where a key comes from; every error about the missing key says it.
+const KEY_PAGE: &str = "https://steamcommunity.com/dev/apikey";
+
+/// The ordinary account, with one more game in the library: Cyberpunk,
+/// which is on sale on the store front. A server with a key leaves it
+/// out of every offer; a server without one cannot know.
+fn world_owning_a_featured_game() -> World {
+    let mut world = small_world();
+    world.wishlist = vec![500_001, 500_002];
+    world
+        .library
+        .as_mut()
+        .expect("a public library")
+        .push(Owned {
+            app: CYBERPUNK,
+            name: "Cyberpunk 2077".to_owned(),
+            minutes: 600,
+            minutes_2weeks: 0,
+            last_played: NOW - 86_400,
+        });
+    world
+}
+
+/// A server without a Steam Web API key, with a price tracker.
+async fn keyless(world: World) -> Rig {
+    Rig::start(Setup {
+        world,
+        steam_key: false,
+        itad_key: true,
+        ..Setup::default()
+    })
+    .await
+}
+
+fn strings(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// The app ids of the games in a list result (`items[].game.app_id`).
+fn offered(structured: &Value) -> Vec<u64> {
+    structured["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|item| item["game"]["app_id"].as_u64())
+        .collect()
+}
+
+fn assert_names_the_key(outcome: &Outcome) {
+    assert!(outcome.is_error, "{}: {}", outcome.tool, outcome.text);
+    for needle in ["STEAM_API_KEY", KEY_PAGE, "search_games"] {
+        assert!(
+            outcome.text.contains(needle),
+            "{} {} must say `{needle}`: {}",
+            outcome.tool,
+            outcome.arguments,
+            outcome.text
+        );
+    }
+}
+
 #[tokio::test]
 async fn without_a_steam_key_store_tools_work_and_the_rest_say_what_is_missing() {
     let rig = Rig::start(Setup {
@@ -454,19 +522,22 @@ async fn without_a_steam_key_store_tools_work_and_the_rest_say_what_is_missing()
     session.tour().await;
     session.dump("tour_no_key.txt");
 
+    // What is about the account says which setting is missing, where a
+    // key comes from, and what still works.
     for tool in [
         "get_profile",
         "get_library",
         "get_recent_activity",
         "get_taste_profile",
+        "get_wishlist",
     ] {
         let outcome = session.outcome(tool);
-        assert!(outcome.is_error, "{tool}: {}", outcome.text);
         assert!(
             outcome.text.contains("missing configuration"),
             "{tool}: {}",
             outcome.text
         );
+        assert_names_the_key(outcome);
     }
     // `--help` promises: "store search, game details and deals work without it".
     // A server without a key is a store-only server, not a broken one.
@@ -476,6 +547,11 @@ async fn without_a_steam_key_store_tools_work_and_the_rest_say_what_is_missing()
         "get_buy_advice",
         "find_deals",
         "recommend_games",
+        "save_memory",
+        "list_memories",
+        "update_memory",
+        "delete_memory",
+        "delete_all_memories",
     ] {
         let outcome = session.outcome(tool);
         assert!(!outcome.is_error, "{tool}: {}", outcome.text);
@@ -483,10 +559,27 @@ async fn without_a_steam_key_store_tools_work_and_the_rest_say_what_is_missing()
     for tool in ["find_deals", "recommend_games"] {
         let outcome = session.outcome(tool);
         assert!(
-            outcome.text.contains("which games you own"),
+            outcome.text.contains(NO_KEY_LIST),
             "{tool} must say that ownership is unknown: {}",
             outcome.text
         );
+    }
+    // Nothing reads like an outage of something that was never there.
+    for outcome in &session.transcript {
+        for outage in [
+            "library could not be loaded",
+            "wishlist could not be loaded",
+            "profile could not be loaded",
+            "not configured",
+        ] {
+            assert!(
+                !outcome.text.contains(outage),
+                "{} {} says `{outage}`: {}",
+                outcome.tool,
+                outcome.arguments,
+                outcome.text
+            );
+        }
     }
     // No request may have carried a key.
     let traffic = rig.steam.drain().await;
@@ -496,6 +589,337 @@ async fn without_a_steam_key_store_tools_work_and_the_rest_say_what_is_missing()
             .iter()
             .all(|request| !request.headers.contains_key("x-webapi-key")),
         "a key header was sent without a key"
+    );
+}
+
+#[tokio::test]
+async fn without_a_steam_key_find_deals_answers_from_the_store() {
+    // With a key, the owned game is not offered.
+    let with_key = Rig::start(Setup {
+        world: world_owning_a_featured_game(),
+        ..Setup::default()
+    })
+    .await;
+    let mut session = Session::start(&with_key).await;
+    let deals = session.ok("find_deals", json!({})).await;
+    let structured = deals.structured.as_ref().expect("structured");
+    assert!(!offered(structured).contains(&u64::from(CYBERPUNK)));
+    assert!(!deals.text.contains("STEAM_API_KEY"), "{}", deals.text);
+
+    let rig = keyless(world_owning_a_featured_game()).await;
+    let mut session = Session::start(&rig).await;
+
+    // Every source: the store front answers, the wishlist says it needs
+    // the key, and the call does not fail.
+    let deals = session.ok("find_deals", json!({})).await;
+    let structured = deals.structured.as_ref().expect("structured");
+    assert_eq!(structured["degraded"], json!(true));
+    assert_eq!(
+        strings(&structured["caveats"])[..2],
+        [
+            NO_KEY_LIST,
+            "The wishlist needs that key, so only store games are included."
+        ]
+    );
+    assert!(
+        deals.text.starts_with("Partial result:") && deals.text.contains(NO_KEY_LIST),
+        "{}",
+        deals.text
+    );
+    // The owned game is offered, and not called owned: nothing is known.
+    let items = structured["items"].as_array().expect("items");
+    let cyberpunk = items
+        .iter()
+        .find(|item| item["game"]["app_id"] == json!(CYBERPUNK))
+        .unwrap_or_else(|| panic!("the owned game is not filtered out: {}", deals.text));
+    assert!(cyberpunk["game"].get("owned").is_none());
+    assert!(items.iter().all(|item| item.get("taste_score").is_none()));
+
+    // The store front alone: the one sentence about the library.
+    let deals = session
+        .ok("find_deals", json!({ "include_wishlist": false }))
+        .await;
+    let structured = deals.structured.as_ref().expect("structured");
+    assert!(!offered(structured).is_empty());
+    let caveats = strings(&structured["caveats"]);
+    assert_eq!(caveats[0], NO_KEY_LIST);
+    assert!(
+        caveats.iter().all(|c| !c.contains("wishlist")),
+        "{caveats:?}"
+    );
+
+    // The wishlist alone needs the key: an error that names it.
+    let deals = session
+        .call("find_deals", json!({ "include_store": false }))
+        .await;
+    assert_names_the_key(deals);
+
+    // Saved rules are the server's own data and still apply.
+    session
+        .ok(
+            "save_memory",
+            json!({ "text": "Never more than 10 dollars", "rule": { "type": "budget", "max_price": 10, "currency": "USD" } }),
+        )
+        .await;
+    let deals = session
+        .ok("find_deals", json!({ "include_wishlist": false }))
+        .await;
+    let items = deals.structured.as_ref().expect("structured")["items"]
+        .as_array()
+        .expect("items")
+        .clone();
+    assert!(!items.is_empty(), "{}", deals.text);
+    for item in &items {
+        let price = item["game"]["price"]["final_cents"]
+            .as_u64()
+            .expect("price");
+        assert!(price <= 1000, "over the saved budget: {item}");
+    }
+}
+
+/// The store is all a server without a key has. When it is down, the
+/// answer is the outage, which passes, and not the key.
+#[tokio::test]
+async fn without_a_steam_key_a_store_outage_is_named_as_the_outage() {
+    let rig = keyless(small_world()).await;
+    {
+        let mut world = rig.steam.edit();
+        world.broken.insert(e2e_support::FEATURED, 503);
+        world.broken.insert(e2e_support::MOST_PLAYED, 503);
+    }
+    let mut session = Session::start(&rig).await;
+    for (tool, arguments) in [
+        ("find_deals", json!({})),
+        ("find_deals", json!({ "include_wishlist": false })),
+        ("recommend_games", json!({})),
+        ("recommend_games", json!({ "sources": ["store"] })),
+    ] {
+        let outcome = session.call(tool, arguments).await;
+        assert!(outcome.is_error, "{tool}: {}", outcome.text);
+        assert!(
+            outcome.text.contains("Steam store request failed")
+                && outcome.text.contains("retry")
+                && !outcome.text.contains("missing configuration"),
+            "{tool} {}: {}",
+            outcome.arguments,
+            outcome.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn without_a_steam_key_recommend_games_answers_from_the_store() {
+    let with_key = Rig::start(Setup {
+        world: world_owning_a_featured_game(),
+        ..Setup::default()
+    })
+    .await;
+    let mut session = Session::start(&with_key).await;
+    let picks = session
+        .ok(
+            "recommend_games",
+            json!({ "sources": ["store"], "limit": 20 }),
+        )
+        .await;
+    let structured = picks.structured.as_ref().expect("structured");
+    assert!(!offered(structured).contains(&u64::from(CYBERPUNK)));
+
+    let rig = keyless(world_owning_a_featured_game()).await;
+    let mut session = Session::start(&rig).await;
+
+    // Every source: the store answers, the backlog and the wishlist say
+    // that they need the key, and the call does not fail.
+    let picks = session.ok("recommend_games", json!({ "limit": 20 })).await;
+    let structured = picks.structured.as_ref().expect("structured");
+    assert_eq!(structured["degraded"], json!(true));
+    assert_eq!(
+        strings(&structured["caveats"]),
+        [
+            NO_KEY_LIST,
+            "The backlog and the wishlist need that key, so only store games are included."
+        ]
+    );
+    assert!(
+        picks.text.starts_with("Partial result:") && picks.text.contains(NO_KEY_LIST),
+        "{}",
+        picks.text
+    );
+    let items = structured["items"].as_array().expect("items");
+    assert!(!items.is_empty());
+    assert!(items.iter().all(|item| item["source"] == json!("store")));
+    // The owned game is offered, and not called owned: nothing is known.
+    let cyberpunk = items
+        .iter()
+        .find(|item| item["game"]["app_id"] == json!(CYBERPUNK))
+        .unwrap_or_else(|| panic!("the owned game is not filtered out: {}", picks.text));
+    assert!(cyberpunk["game"].get("owned").is_none());
+    assert_eq!(structured["coverage"]["played_games"], json!(0));
+
+    // The store alone: the one sentence about the library.
+    let picks = session
+        .ok(
+            "recommend_games",
+            json!({ "sources": ["store"], "allow_repeats": true }),
+        )
+        .await;
+    let structured = picks.structured.as_ref().expect("structured");
+    assert!(!offered(structured).is_empty());
+    assert_eq!(strings(&structured["caveats"]), [NO_KEY_LIST]);
+
+    // Sources that only the account has: an error that names the key.
+    for sources in [
+        json!(["backlog"]),
+        json!(["wishlist"]),
+        json!(["backlog", "wishlist"]),
+    ] {
+        let picks = session
+            .call("recommend_games", json!({ "sources": sources }))
+            .await;
+        assert_names_the_key(picks);
+    }
+
+    // Saved rules are the server's own data and still apply.
+    session
+        .ok(
+            "save_memory",
+            json!({ "text": "Never more than 10 dollars", "rule": { "type": "budget", "max_price": 10, "currency": "USD" } }),
+        )
+        .await;
+    let picks = session
+        .ok(
+            "recommend_games",
+            json!({ "sources": ["store"], "allow_repeats": true, "limit": 20 }),
+        )
+        .await;
+    let items = picks.structured.as_ref().expect("structured")["items"]
+        .as_array()
+        .expect("items")
+        .clone();
+    assert!(!items.is_empty(), "{}", picks.text);
+    for item in &items {
+        let price = item["game"]["price"]["final_cents"]
+            .as_u64()
+            .expect("price");
+        assert!(price <= 1000, "over the saved budget: {item}");
+    }
+}
+
+#[tokio::test]
+async fn without_a_steam_key_buy_advice_answers_and_marks_what_is_missing() {
+    let rig = keyless(world_owning_a_featured_game()).await;
+    let mut session = Session::start(&rig).await;
+
+    let advice = session
+        .ok("get_buy_advice", json!({ "games": [CYBERPUNK] }))
+        .await;
+    let structured = advice.structured.as_ref().expect("structured");
+    let item = &structured["advice"][0];
+    assert_eq!(
+        strings(&item["missing"]),
+        [
+            "Ownership could not be checked: no Steam Web API key is set (STEAM_API_KEY), so you may already own this game.",
+            "Play history: no Steam Web API key is set (STEAM_API_KEY), so the taste fit could not be judged.",
+        ]
+    );
+    // The user owns the game; the server cannot know and does not guess.
+    assert_ne!(item["verdict"], json!("already_owned"));
+    assert!(item["game"].get("owned").is_none());
+    assert!(item.get("taste").is_none());
+    // The store page, the reviews and the price history are all used.
+    let signals: Vec<&str> = item["factors"]
+        .as_array()
+        .expect("factors")
+        .iter()
+        .filter_map(|factor| factor["signal"].as_str())
+        .collect();
+    for signal in ["price", "reviews", "price_history"] {
+        assert!(signals.contains(&signal), "{signal} in {signals:?}");
+    }
+    assert!(item.get("price_history").is_some());
+    assert!(
+        advice.text.contains("Data that was unavailable: Ownership could not be checked: no Steam Web API key is set (STEAM_API_KEY)"),
+        "{}",
+        advice.text
+    );
+
+    // The facts about a game come the same way.
+    let report = session.ok("get_game", json!({ "game": CYBERPUNK })).await;
+    let structured = report.structured.as_ref().expect("structured");
+    assert_eq!(structured["library_unknown"], json!(true));
+    assert_eq!(
+        strings(&structured["caveats"])[0],
+        "No Steam Web API key is set (STEAM_API_KEY), so your library is unknown: whether you own this game and how it fits your taste cannot be said."
+    );
+    assert!(
+        report.text.contains("User: ownership unknown") && !report.text.contains("does not own"),
+        "{}",
+        report.text
+    );
+    assert!(structured.get("price_history").is_some());
+
+    // Search needs nothing but the store.
+    let search = session
+        .ok("search_games", json!({ "query": "portal" }))
+        .await;
+    assert!(!search.text.contains("STEAM_API_KEY"), "{}", search.text);
+}
+
+/// Collects what is logged on this thread.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("lock")).into_owned()
+    }
+}
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The missing key is said once, when the server starts. A call does not
+/// repeat it as a warning: a log full of them would bury real failures.
+#[tokio::test]
+async fn without_a_steam_key_calls_do_not_fill_the_log_with_warnings() {
+    let rig = Rig::start(Setup {
+        world: small_world(),
+        steam_key: false,
+        ..Setup::default()
+    })
+    .await;
+    let mut session = Session::start(&rig).await;
+
+    let log = LogCapture::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // This test's runtime has one thread, so the server's tasks log here.
+    let guard = tracing::subscriber::set_default(subscriber);
+    session.tour().await;
+    drop(guard);
+
+    let text = log.text();
+    let loud: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
+        .collect();
+    assert!(loud.is_empty(), "{loud:#?}");
+    // It is still in the log for whoever asks for detail.
+    assert!(
+        text.lines()
+            .any(|line| line.contains("DEBUG") && line.contains("STEAM_API_KEY")),
+        "{text}"
     );
 }
 

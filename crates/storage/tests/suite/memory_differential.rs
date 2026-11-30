@@ -11,10 +11,10 @@ use steam_mcp_core::memory::{
 };
 use steam_mcp_core::model::UnixSeconds;
 use steam_mcp_core::ports::{Clock, MemoryStore};
-use steam_mcp_core::testing::InMemoryMemoryStore;
 use steam_mcp_core::{Error, SteamId};
 use steam_mcp_storage::SqliteMemoryStore;
 
+use crate::reference_memory::ReferenceMemoryStore;
 use crate::support::{alice, bob, budget_rule, clock, in_memory_db, taste_rule};
 
 const STEPS: usize = 1_500;
@@ -134,7 +134,7 @@ impl Pairs {
 async fn sqlite_and_reference_agree_on_a_long_random_history() {
     let clock = clock();
     let sqlite = SqliteMemoryStore::new(in_memory_db(&clock).await);
-    let reference = InMemoryMemoryStore::new(clock.clone());
+    let reference = ReferenceMemoryStore::new(clock.clone());
     let users: [SteamId; 2] = [alice(), bob()];
     let mut random = Random(0x5EED_CAFE);
     let mut pairs = Pairs::default();

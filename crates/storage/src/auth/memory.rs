@@ -13,10 +13,11 @@ use steam_mcp_core::ports::Clock;
 use steam_mcp_core::{Error, Result, SteamId};
 
 use super::{
-    AuthPurge, AuthStore, AuthorizationCode, CodeRedemption, DEFAULT_MAX_OAUTH_CLIENTS,
-    NewAuthorizationCode, NewOAuthClient, NewPendingAuthorization, NewToken, OAuthClient,
+    AuthPurge, AuthStore, AuthorizationCode, CLIENT_EVICTION_GRACE_SECONDS,
+    CLIENT_IDLE_EVICTION_SECONDS, CodeRedemption, DEFAULT_MAX_OAUTH_CLIENTS, NewAuthorizationCode,
+    NewOAuthClient, NewPendingAuthorization, NewToken, OAuthClient, PURGE_BATCH_ROWS,
     PendingAuthorization, REVOKED_FAMILY_RETENTION_SECONDS, RefreshRotation, RotationOutcome,
-    TokenIssue, TokenKind, TokenRecord,
+    TokenIssue, TokenKind, TokenRecord, registration_refused, registration_retry_after,
 };
 use crate::secret::SecretHash;
 
@@ -65,6 +66,51 @@ impl State {
         revoked
     }
 
+    /// Whether the client still holds a token, code or pending
+    /// authorization that could be used.
+    fn has_live_grant(&self, client_id: &str, now: UnixSeconds) -> bool {
+        self.tokens.values().any(|entry| {
+            entry.record.client_id == client_id
+                && !entry.revoked
+                && !entry.used
+                && entry.record.expires_at > now
+        }) || self.codes.values().any(|entry| {
+            entry.code.client_id == client_id && !entry.redeemed && entry.code.expires_at > now
+        }) || self
+            .transactions
+            .values()
+            .any(|transaction| transaction.client_id == client_id && transaction.expires_at > now)
+    }
+
+    /// The clients that may be evicted, least valuable first. The rules
+    /// are those documented on [`AuthStore::insert_client`].
+    fn evictable_clients(&self, now: UnixSeconds) -> Vec<String> {
+        let young_after = now.saturating_sub_unsigned(CLIENT_EVICTION_GRACE_SECONDS);
+        let idle_before = now.saturating_sub_unsigned(CLIENT_IDLE_EVICTION_SECONDS);
+        let mut candidates: Vec<&ClientEntry> = self
+            .clients
+            .values()
+            .filter(|entry| {
+                let client = &entry.client;
+                client.created_at <= young_after
+                    && client.last_used_at.is_none_or(|used| used <= idle_before)
+                    && !self.has_live_grant(&client.client_id, now)
+            })
+            .collect();
+        candidates.sort_by_key(|entry| {
+            let client = &entry.client;
+            (
+                client.last_used_at.is_some(),
+                client.last_used_at.unwrap_or(client.created_at),
+                entry.seq,
+            )
+        });
+        candidates
+            .into_iter()
+            .map(|entry| entry.client.client_id.clone())
+            .collect()
+    }
+
     fn block_families_of_user(&mut self, user: SteamId, now: UnixSeconds) {
         let token_families = self
             .tokens
@@ -90,9 +136,21 @@ fn duplicate(what: &str) -> Error {
 
 /// Removes the entries `expired` selects and returns how many there were.
 fn purge<K, V>(map: &mut HashMap<K, V>, expired: impl Fn(&V) -> bool) -> u64 {
-    let before = map.len();
-    map.retain(|_, value| !expired(value));
-    (before - map.len()) as u64
+    purge_at_most(map, usize::MAX, expired)
+}
+
+/// Like [`purge`], removing at most `limit` entries.
+fn purge_at_most<K, V>(map: &mut HashMap<K, V>, limit: usize, expired: impl Fn(&V) -> bool) -> u64 {
+    let mut removed = 0;
+    map.retain(|_, value| {
+        if removed < limit && expired(value) {
+            removed += 1;
+            false
+        } else {
+            true
+        }
+    });
+    removed as u64
 }
 
 /// An [`AuthStore`] that forgets everything when dropped.
@@ -128,26 +186,34 @@ impl InMemoryAuthStore {
 #[async_trait]
 impl AuthStore for InMemoryAuthStore {
     async fn insert_client(&self, client: NewOAuthClient) -> Result<OAuthClient> {
+        client.validate()?;
         let now = self.clock.now();
         let mut state = self.state();
         if state.clients.contains_key(&client.client_id) {
             return Err(duplicate("OAuth client id"));
         }
-        while state.clients.len() >= self.max_clients {
-            let victim = state
-                .clients
-                .values()
-                .min_by_key(|entry| {
-                    let client = &entry.client;
-                    (
-                        client.last_used_at.is_some(),
-                        client.last_used_at.unwrap_or(client.created_at),
-                        entry.seq,
-                    )
-                })
-                .map(|entry| entry.client.client_id.clone());
-            let Some(victim) = victim else { break };
-            state.clients.remove(&victim);
+        let excess = (state.clients.len() + 1).saturating_sub(self.max_clients);
+        if excess > 0 {
+            let evictable = state.evictable_clients(now);
+            if evictable.len() < excess {
+                let young_after = now.saturating_sub_unsigned(CLIENT_EVICTION_GRACE_SECONDS);
+                let oldest_young = state
+                    .clients
+                    .values()
+                    .map(|entry| &entry.client)
+                    .filter(|client| {
+                        client.last_used_at.is_none() && client.created_at > young_after
+                    })
+                    .map(|client| client.created_at)
+                    .min();
+                return Err(registration_refused(registration_retry_after(
+                    oldest_young,
+                    now,
+                )));
+            }
+            for victim in evictable.iter().take(excess) {
+                state.clients.remove(victim);
+            }
         }
 
         let stored = OAuthClient {
@@ -192,6 +258,7 @@ impl AuthStore for InMemoryAuthStore {
         &self,
         transaction: NewPendingAuthorization,
     ) -> Result<PendingAuthorization> {
+        transaction.validate()?;
         let now = self.clock.now();
         let mut state = self.state();
         if state.transactions.contains_key(&transaction.id) {
@@ -217,12 +284,16 @@ impl AuthStore for InMemoryAuthStore {
 
     async fn get_transaction(&self, id: &str) -> Result<Option<PendingAuthorization>> {
         let now = self.clock.now();
-        Ok(self
-            .state()
+        let mut state = self.state();
+        if state
             .transactions
             .get(id)
-            .filter(|transaction| transaction.expires_at > now)
-            .cloned())
+            .is_some_and(|transaction| transaction.expires_at <= now)
+        {
+            // Expiry is final, whatever the clock says later.
+            state.transactions.remove(id);
+        }
+        Ok(state.transactions.get(id).cloned())
     }
 
     async fn set_transaction_user(
@@ -231,11 +302,18 @@ impl AuthStore for InMemoryAuthStore {
         steam_id: SteamId,
     ) -> Result<Option<PendingAuthorization>> {
         let now = self.clock.now();
-        Ok(self
-            .state()
+        let mut state = self.state();
+        if state
+            .transactions
+            .get(id)
+            .is_some_and(|transaction| transaction.expires_at <= now)
+        {
+            state.transactions.remove(id);
+        }
+        Ok(state
             .transactions
             .get_mut(id)
-            .filter(|transaction| transaction.expires_at > now)
+            .filter(|transaction| transaction.steam_id.is_none())
             .map(|transaction| {
                 transaction.steam_id = Some(steam_id);
                 transaction.clone()
@@ -252,6 +330,7 @@ impl AuthStore for InMemoryAuthStore {
     }
 
     async fn put_code(&self, code: NewAuthorizationCode) -> Result<()> {
+        code.validate()?;
         let now = self.clock.now();
         let mut state = self.state();
         if state.codes.contains_key(&code.hash) {
@@ -289,6 +368,8 @@ impl AuthStore for InMemoryAuthStore {
             return Ok(CodeRedemption::Replayed { family_id });
         }
         if entry.code.expires_at <= now {
+            // Expiry is final, whatever the clock says later.
+            state.codes.remove(hash);
             return Ok(CodeRedemption::Invalid);
         }
         entry.redeemed = true;
@@ -296,6 +377,9 @@ impl AuthStore for InMemoryAuthStore {
     }
 
     async fn insert_tokens(&self, tokens: Vec<NewToken>) -> Result<TokenIssue> {
+        for token in &tokens {
+            token.validate()?;
+        }
         let now = self.clock.now();
         let mut state = self.state();
         if tokens
@@ -337,17 +421,21 @@ impl AuthStore for InMemoryAuthStore {
 
     async fn find_token(&self, hash: &SecretHash, kind: TokenKind) -> Result<Option<TokenRecord>> {
         let now = self.clock.now();
-        Ok(self
-            .state()
+        let mut state = self.state();
+        let Some(entry) = state
             .tokens
-            .get(hash)
-            .filter(|entry| {
-                entry.record.kind == kind
-                    && !entry.revoked
-                    && !entry.used
-                    && entry.record.expires_at > now
-            })
-            .map(|entry| entry.record.clone()))
+            .get_mut(hash)
+            .filter(|entry| entry.record.kind == kind && !entry.revoked && !entry.used)
+        else {
+            return Ok(None);
+        };
+        if entry.record.expires_at <= now {
+            // Expiry is final: marked dead so that a clock set back
+            // cannot make the token valid again.
+            entry.revoked = true;
+            return Ok(None);
+        }
+        Ok(Some(entry.record.clone()))
     }
 
     async fn rotate_refresh_token(&self, rotation: RefreshRotation) -> Result<RotationOutcome> {
@@ -365,10 +453,17 @@ impl AuthStore for InMemoryAuthStore {
             state.revoke_family(&family_id, now);
             return Ok(RotationOutcome::Reused { family_id });
         }
-        if presented.revoked
-            || presented.record.expires_at <= now
-            || presented.record.client_id != rotation.client_id
-        {
+        if presented.revoked {
+            return Ok(RotationOutcome::Invalid);
+        }
+        if presented.record.expires_at <= now {
+            // Expiry is final, as in `find_token`.
+            if let Some(presented) = state.tokens.get_mut(&rotation.presented) {
+                presented.revoked = true;
+            }
+            return Ok(RotationOutcome::Invalid);
+        }
+        if presented.record.client_id != rotation.client_id {
             return Ok(RotationOutcome::Invalid);
         }
         if rotation.access.hash == rotation.refresh.hash
@@ -425,6 +520,9 @@ impl AuthStore for InMemoryAuthStore {
         state
             .codes
             .retain(|_, entry| entry.code.steam_id != steam_id || entry.redeemed);
+        purge(&mut state.transactions, |transaction| {
+            transaction.steam_id == Some(steam_id)
+        });
         Ok(revoked)
     }
 
@@ -451,14 +549,19 @@ impl AuthStore for InMemoryAuthStore {
 
     async fn purge_expired(&self, now: UnixSeconds) -> Result<AuthPurge> {
         let mut state = self.state();
+        let limit = PURGE_BATCH_ROWS;
         let removed = AuthPurge {
-            transactions: purge(&mut state.transactions, |t| t.expires_at <= now),
-            codes: purge(&mut state.codes, |entry| entry.code.expires_at <= now),
-            tokens: purge(&mut state.tokens, |entry| entry.record.expires_at <= now),
-            nonces: purge(&mut state.nonces, |expires_at| *expires_at <= now),
+            transactions: purge_at_most(&mut state.transactions, limit, |t| t.expires_at <= now),
+            codes: purge_at_most(&mut state.codes, limit, |entry| {
+                entry.code.expires_at <= now
+            }),
+            tokens: purge_at_most(&mut state.tokens, limit, |entry| {
+                entry.record.expires_at <= now
+            }),
+            nonces: purge_at_most(&mut state.nonces, limit, |expires_at| *expires_at <= now),
         };
         let blocked_before = now.saturating_sub_unsigned(REVOKED_FAMILY_RETENTION_SECONDS);
-        purge(&mut state.revoked_families, |revoked_at| {
+        purge_at_most(&mut state.revoked_families, limit, |revoked_at| {
             *revoked_at <= blocked_before
         });
         Ok(removed)

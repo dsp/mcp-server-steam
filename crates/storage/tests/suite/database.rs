@@ -4,20 +4,25 @@ use std::path::Path;
 use std::sync::Arc;
 
 use steam_mcp_core::memory::{
-    Memory, MemoryFilter, NewMemory, RecommendationLogEntry, RecommendationOutcome, Sentiment,
+    Memory, MemoryFilter, MemoryPatch, NewMemory, RecommendationLogEntry, RecommendationOutcome,
+    Rule, Sentiment,
 };
 use steam_mcp_core::ports::{KeyValueCache, MemoryStore};
 use steam_mcp_core::testing::FixedClock;
 use steam_mcp_core::{AppId, Error};
 use steam_mcp_storage::{
-    AuthStore, CodeRedemption, Database, DeletedUser, MemoryPurge, MemoryRetention,
-    NewAuthorizationCode, NewOAuthClient, NewPendingAuthorization, NewToken, SCHEMA_VERSION,
-    SecretHash, SqliteAuthStore, SqliteCache, SqliteMemoryStore, TokenIssue, TokenKind,
+    AuthPurge, AuthStore, CodeRedemption, DEFAULT_CACHE_PURGE_GRACE_SECONDS,
+    DEFAULT_EXPIRED_MEMORY_GRACE_SECONDS, DEFAULT_RECOMMENDATION_LOG_RETENTION_SECONDS, Database,
+    DeletedUser, MAX_CACHE_KEY_BYTES, MAX_CACHE_VALUE_BYTES, MAX_MEMORY_RULE_BYTES, MemoryPurge,
+    MemoryRetention, NewAuthorizationCode, NewOAuthClient, NewPendingAuthorization, NewToken,
+    PurgePolicy, PurgeReport, REVOKED_FAMILY_RETENTION_SECONDS, SCHEMA_VERSION, SecretHash,
+    SqliteAuthStore, SqliteCache, SqliteMemoryStore, TokenIssue, TokenKind,
 };
 use tempfile::TempDir;
 
 use crate::support::{
-    T0, alice, bob, budget_rule, clock, everything, in_memory_db, note, taste, with_rule,
+    T0, alice, assert_invalid_input, bob, budget_rule, clock, everything, in_memory_db, note,
+    taste, with_rule,
 };
 
 fn temp_dir() -> TempDir {
@@ -118,21 +123,229 @@ async fn new_files_and_directories_are_private_to_the_owner() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn permissions_of_an_existing_file_are_left_alone() {
+fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    let dir = temp_dir();
-    let path = dir.path().join("steam.db");
-    drop(open(&path, &clock()).await);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
-
-    drop(open(&path, &clock()).await);
-    let mode = std::fs::metadata(&path)
+    std::fs::metadata(path)
         .expect("metadata")
         .permissions()
         .mode()
-        & 0o777;
-    assert_eq!(mode, 0o640);
+        & 0o7777
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// A database that already exists with lax permissions (created by an
+/// older build, copied from a backup, or pre-created by someone else) must
+/// not stay readable by other users.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_existing_database_and_its_companions_are_made_private() {
+    let dir = temp_dir();
+    let path = dir.path().join("steam.db");
+    let wal = dir.path().join("steam.db-wal");
+    let shm = dir.path().join("steam.db-shm");
+    {
+        let db = open(&path, &clock()).await;
+        SqliteMemoryStore::new(db.clone())
+            .save(alice(), note("personal"))
+            .await
+            .expect("save");
+        // Copied while `db` keeps the connection open, then put back after
+        // it closed: what a crash leaves behind, the log holding the row.
+        std::fs::copy(&wal, dir.path().join("wal.copy")).expect("copy");
+        std::fs::copy(&shm, dir.path().join("shm.copy")).expect("copy");
+    }
+    std::fs::copy(dir.path().join("wal.copy"), &wal).expect("restore");
+    std::fs::copy(dir.path().join("shm.copy"), &shm).expect("restore");
+    for file in [&path, &wal, &shm] {
+        set_mode(file, 0o666);
+    }
+
+    let db = open(&path, &clock()).await;
+    for file in [&path, &wal, &shm] {
+        if file.exists() {
+            assert_eq!(mode_of(file), 0o600, "{}", file.display());
+        }
+    }
+    assert_eq!(mode_of(&path), 0o600);
+    // The data is still there.
+    let listed = SqliteMemoryStore::new(db)
+        .list(alice(), &MemoryFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+}
+
+/// An empty, world-writable file planted where the
+/// database is going to be.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_precreated_world_writable_file_is_made_private() {
+    let dir = temp_dir();
+    let path = dir.path().join("steam.db");
+    std::fs::write(&path, b"").expect("create");
+    set_mode(&path, 0o666);
+
+    drop(open(&path, &clock()).await);
+    assert_eq!(mode_of(&path), 0o600);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_existing_data_directory_is_made_private() {
+    let dir = temp_dir();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).expect("mkdir");
+    set_mode(&data, 0o755);
+
+    drop(open(&data.join("steam.db"), &clock()).await);
+    assert_eq!(mode_of(&data), 0o700);
+}
+
+/// A shared directory such as `/tmp` must not be closed to its other
+/// users; the database inside is private all the same.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shared_sticky_directory_is_left_as_it_is() {
+    let dir = temp_dir();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).expect("mkdir");
+    set_mode(&shared, 0o1777);
+
+    let path = shared.join("steam.db");
+    drop(open(&path, &clock()).await);
+    assert_eq!(mode_of(&shared), 0o1777);
+    assert_eq!(mode_of(&path), 0o600);
+}
+
+/// A link planted at the database path would make the server write its
+/// data wherever the link points.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symbolic_link_at_the_database_path_is_refused() {
+    let dir = temp_dir();
+    let path = dir.path().join("steam.db");
+
+    // Dangling: following it would create the database at the target.
+    let elsewhere = dir.path().join("attacker-readable.db");
+    std::os::unix::fs::symlink(&elsewhere, &path).expect("symlink");
+    let message = storage_message(Database::open(&path, clock()).await);
+    assert!(message.contains("symbolic link"), "{message}");
+    assert!(message.contains("steam.db"), "{message}");
+    assert!(
+        !elsewhere.exists(),
+        "the database was created at the target"
+    );
+
+    // Pointing at an existing file: it must be neither opened nor chmod-ed.
+    std::fs::write(&elsewhere, b"").expect("create");
+    set_mode(&elsewhere, 0o644);
+    let message = storage_message(Database::open(&path, clock()).await);
+    assert!(message.contains("symbolic link"), "{message}");
+    assert_eq!(std::fs::read(&elsewhere).expect("read"), b"");
+    assert_eq!(mode_of(&elsewhere), 0o644);
+
+    // Without the link the same path opens.
+    std::fs::remove_file(&path).expect("unlink");
+    drop(open(&path, &clock()).await);
+    assert!(path.is_file());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symbolic_link_at_a_companion_path_is_refused() {
+    let dir = temp_dir();
+    let path = dir.path().join("steam.db");
+    let elsewhere = dir.path().join("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, dir.path().join("steam.db-wal")).expect("symlink");
+
+    let message = storage_message(Database::open(&path, clock()).await);
+    assert!(message.contains("symbolic link"), "{message}");
+    assert!(!elsewhere.exists());
+}
+
+/// Only the last component must be a real file: a data directory reached
+/// through a link (a mounted volume, `/var` on macOS) is ordinary.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_data_directory_reached_through_a_link_still_opens() {
+    let dir = temp_dir();
+    let real = dir.path().join("volume");
+    std::fs::create_dir(&real).expect("mkdir");
+    let link = dir.path().join("data");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+    let db = open(&link.join("nested").join("steam.db"), &clock()).await;
+    SqliteMemoryStore::new(db)
+        .save(alice(), note("hello"))
+        .await
+        .expect("save");
+    assert!(real.join("nested").join("steam.db").is_file());
+}
+
+#[tokio::test]
+async fn a_bare_file_name_opens_in_the_current_directory() {
+    // Relative to the working directory of the test, which cargo sets to
+    // the crate; the name is unique so parallel runs cannot collide.
+    let name = format!("bare-name-test-{}.db", std::process::id());
+    let db = Database::open(&name, clock()).await;
+    let created = Path::new(&name).is_file();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{name}{suffix}"));
+    }
+    drop(db.expect("open"));
+    assert!(created);
+}
+
+/// Two MCP hosts, or two sessions of one, start the stdio server at the
+/// same moment on a data directory that does not exist yet. Every one of
+/// them must come up; none may fail because another was migrating.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn simultaneous_first_starts_on_a_fresh_directory_all_succeed() {
+    const STARTERS: usize = 12;
+    const ROUNDS: usize = 25;
+    for round in 0..ROUNDS {
+        let dir = temp_dir();
+        let path = dir.path().join("fresh").join("steam.db");
+        let barrier = Arc::new(tokio::sync::Barrier::new(STARTERS));
+        let mut starters = tokio::task::JoinSet::new();
+        for starter in 0..STARTERS {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            starters.spawn(async move {
+                barrier.wait().await;
+                // Each starter has its own connection, like its own process.
+                let db = Database::open(&path, clock())
+                    .await
+                    .unwrap_or_else(|error| panic!("round {round} starter {starter}: {error}"));
+                let version = db.schema_version().await.expect("version");
+                SqliteMemoryStore::new(db.clone())
+                    .save(alice(), note(&format!("starter {starter}")))
+                    .await
+                    .unwrap_or_else(|error| panic!("round {round} starter {starter}: {error}"));
+                (db, version)
+            });
+        }
+        let started =
+            tokio::time::timeout(std::time::Duration::from_secs(120), starters.join_all())
+                .await
+                .expect("the starters did not finish in time");
+        assert!(
+            started
+                .iter()
+                .all(|(_, version)| *version == SCHEMA_VERSION)
+        );
+        let (db, _) = &started[0];
+        let saved = SqliteMemoryStore::new(db.clone())
+            .list(alice(), &MemoryFilter::default())
+            .await
+            .expect("list");
+        assert_eq!(saved.len(), STARTERS, "round {round}");
+    }
 }
 
 #[tokio::test]
@@ -567,6 +780,357 @@ async fn purge_removes_lapsed_memories_and_old_log_rows() {
             .await
             .expect("log")
             .is_empty()
+    );
+}
+
+fn transaction(id: &str, expires_at: i64) -> NewPendingAuthorization {
+    NewPendingAuthorization {
+        id: id.to_owned(),
+        client_id: "client-1".to_owned(),
+        client_name: "Claude".to_owned(),
+        redirect_uri: "https://claude.ai/api/mcp/auth_callback".to_owned(),
+        state: None,
+        code_challenge: "challenge".to_owned(),
+        scope: "steam".to_owned(),
+        resource: None,
+        csrf_secret: "csrf".to_owned(),
+        expires_at,
+    }
+}
+
+fn code(secret: &str, expires_at: i64) -> NewAuthorizationCode {
+    NewAuthorizationCode {
+        hash: SecretHash::of(secret),
+        family_id: format!("family-of-{secret}"),
+        client_id: "client-1".to_owned(),
+        steam_id: alice(),
+        redirect_uri: "https://claude.ai/api/mcp/auth_callback".to_owned(),
+        code_challenge: "challenge".to_owned(),
+        scope: "steam".to_owned(),
+        resource: None,
+        expires_at,
+    }
+}
+
+fn expiring_token(secret: &str, expires_at: i64) -> NewToken {
+    NewToken {
+        expires_at,
+        ..token(
+            secret,
+            TokenKind::Access,
+            &format!("family-of-{secret}"),
+            alice(),
+        )
+    }
+}
+
+fn rows(path: &Path, table: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .expect("open raw connection")
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .expect("count")
+}
+
+/// One call clears what has expired in every table that holds rows with a
+/// lifetime, and leaves everything that is still needed.
+#[tokio::test]
+async fn purge_all_covers_every_table_that_holds_expiring_rows() {
+    let dir = temp_dir();
+    let path = dir.path().join("steam.db");
+    let clock = clock();
+    let db = open(&path, &clock).await;
+    let memories = SqliteMemoryStore::new(db.clone());
+    let cache = SqliteCache::new(db.clone());
+    let auth = SqliteAuthStore::new(db.clone());
+
+    // Each table gets one row that will be due and one that will not.
+    for (name, expires_at) in [("due", T0 + 100), ("kept", T0 + 1_000_000_000)] {
+        auth.put_transaction(transaction(&format!("tx-{name}"), expires_at))
+            .await
+            .expect("transaction");
+        auth.put_code(code(&format!("code-{name}"), expires_at))
+            .await
+            .expect("code");
+        let issued = auth
+            .insert_tokens(vec![expiring_token(&format!("token-{name}"), expires_at)])
+            .await
+            .expect("token");
+        assert_eq!(issued, TokenIssue::Stored);
+        assert!(
+            auth.remember_nonce(&format!("nonce-{name}"), expires_at)
+                .await
+                .expect("nonce")
+        );
+        memories
+            .save(
+                alice(),
+                NewMemory {
+                    expires_at: Some(expires_at),
+                    ..note(&format!("memory {name}"))
+                },
+            )
+            .await
+            .expect("memory");
+    }
+    cache.put("app", "due", "{}", 100).await.expect("cache");
+    cache
+        .put("app", "kept", "{}", 1_000_000_000)
+        .await
+        .expect("cache");
+    memories
+        .log_recommendations(alice(), &[shown(1, T0), shown(2, T0 + 900_000_000)])
+        .await
+        .expect("log");
+    auth.revoke_family("family-due").await.expect("revoke");
+
+    // Nothing is due yet.
+    assert_eq!(
+        db.purge_all(T0 + 99).await.expect("purge"),
+        PurgeReport::default()
+    );
+
+    // Past every retention period of the rows that expire at T0 + 100.
+    let longest = DEFAULT_EXPIRED_MEMORY_GRACE_SECONDS
+        .max(DEFAULT_RECOMMENDATION_LOG_RETENTION_SECONDS)
+        .max(DEFAULT_CACHE_PURGE_GRACE_SECONDS)
+        .max(REVOKED_FAMILY_RETENTION_SECONDS) as i64;
+    let later = T0 + 101 + longest;
+    clock.set(later);
+    auth.revoke_family("family-kept").await.expect("revoke");
+    let report = db.purge_all(later).await.expect("purge");
+    assert_eq!(
+        report,
+        PurgeReport {
+            auth: AuthPurge {
+                transactions: 1,
+                codes: 1,
+                tokens: 1,
+                nonces: 1,
+            },
+            revoked_families: 1,
+            memories: MemoryPurge {
+                memories: 1,
+                recommendations: 1,
+            },
+            cache_entries: 1,
+            more: false,
+        }
+    );
+    for table in [
+        "authorization_transactions",
+        "authorization_codes",
+        "tokens",
+        "openid_nonces",
+        "revoked_families",
+        "memories",
+        "recommendation_log",
+        "cache",
+    ] {
+        assert_eq!(rows(&path, table), 1, "{table}");
+    }
+    assert_eq!(
+        db.purge_all(later).await.expect("purge"),
+        PurgeReport::default()
+    );
+}
+
+/// A purge after a long time without one must not hold the write lock
+/// while it deletes a whole table: it works in batches and says when more
+/// is waiting.
+#[tokio::test]
+async fn purge_all_deletes_in_bounded_batches() {
+    let clock = clock();
+    let db = in_memory_db(&clock).await;
+    let cache = SqliteCache::new(db.clone());
+    let auth = SqliteAuthStore::new(db.clone());
+    for n in 0..25 {
+        cache
+            .put("app", &n.to_string(), "{}", 10)
+            .await
+            .expect("put");
+        assert!(
+            auth.remember_nonce(&format!("nonce-{n}"), T0 + 10)
+                .await
+                .expect("nonce")
+        );
+    }
+    for n in 0..7 {
+        auth.put_transaction(transaction(&format!("tx-{n}"), T0 + 10))
+            .await
+            .expect("transaction");
+    }
+
+    let policy = PurgePolicy {
+        cache_grace_seconds: 0,
+        max_rows_per_table: 10,
+        ..PurgePolicy::default()
+    };
+    let now = T0 + 10;
+    let first = db.purge_all_with(now, policy).await.expect("purge");
+    assert_eq!(
+        (
+            first.cache_entries,
+            first.auth.nonces,
+            first.auth.transactions
+        ),
+        (10, 10, 7)
+    );
+    assert!(first.more);
+    let second = db.purge_all_with(now, policy).await.expect("purge");
+    assert_eq!((second.cache_entries, second.auth.nonces), (10, 10));
+    assert!(second.more);
+    let third = db.purge_all_with(now, policy).await.expect("purge");
+    assert_eq!((third.cache_entries, third.auth.nonces), (5, 5));
+    assert!(!third.more);
+    assert_eq!(
+        db.purge_all_with(now, policy).await.expect("purge"),
+        PurgeReport::default()
+    );
+
+    // The single-store purges are bounded in the same way by default and
+    // still remove everything that is due when it fits in one batch.
+    for n in 0..25 {
+        assert!(
+            auth.remember_nonce(&format!("again-{n}"), T0 + 20)
+                .await
+                .expect("nonce")
+        );
+    }
+    assert_eq!(auth.purge_expired(T0 + 20).await.expect("purge").nonces, 25);
+}
+
+/// Expired rows are only ever removed by a purge: a year of them is gone
+/// after one call, and what they blocked or served is free again.
+#[tokio::test]
+async fn a_year_of_expired_rows_is_removed_by_one_purge() {
+    let clock = clock();
+    let db = in_memory_db(&clock).await;
+    let cache = SqliteCache::new(db.clone());
+    let auth = SqliteAuthStore::new(db.clone());
+    for n in 0..500 {
+        cache
+            .put("steam.app.v1", &format!("US:english:{n}"), "{}", 900)
+            .await
+            .expect("put");
+        assert!(
+            auth.remember_nonce(&format!("nonce-{n}"), T0 + 600)
+                .await
+                .expect("nonce")
+        );
+    }
+
+    clock.advance(365 * 86_400);
+    // Until someone purges, the rows are all still there.
+    assert!(
+        cache
+            .get("steam.app.v1", "US:english:0")
+            .await
+            .expect("get")
+            .is_some()
+    );
+    assert!(
+        !auth
+            .remember_nonce("nonce-0", T0 + 600)
+            .await
+            .expect("nonce")
+    );
+
+    let report = db.purge_all(T0 + 365 * 86_400).await.expect("purge");
+    assert_eq!(report.cache_entries, 500);
+    assert_eq!(report.auth.nonces, 500);
+    assert!(!report.more);
+    assert_eq!(
+        cache
+            .get("steam.app.v1", "US:english:0")
+            .await
+            .expect("get"),
+        None
+    );
+}
+
+/// Rows of absurd size are refused instead of stored: one bug or one
+/// hostile upstream must not be able to fill the disk through a single row.
+#[tokio::test]
+async fn oversized_cache_entries_and_rules_are_refused() {
+    let clock = clock();
+    let db = in_memory_db(&clock).await;
+    let cache = SqliteCache::new(db.clone());
+    let memories = SqliteMemoryStore::new(db.clone());
+
+    let long_key = "k".repeat(MAX_CACHE_KEY_BYTES + 1);
+    let big_value = "v".repeat(MAX_CACHE_VALUE_BYTES + 1);
+    assert_invalid_input(cache.put("app", &long_key, "{}", 60).await);
+    assert_invalid_input(cache.put(&long_key, "620", "{}", 60).await);
+    assert_invalid_input(cache.put("app", "620", &big_value, 60).await);
+    // One bad entry refuses the whole batch.
+    assert_invalid_input(
+        cache
+            .put_many(
+                "app",
+                &[
+                    ("400".to_owned(), "{}".to_owned()),
+                    ("620".to_owned(), big_value),
+                ],
+                60,
+            )
+            .await,
+    );
+    assert_invalid_input(
+        cache
+            .put_many("app", &[(long_key, "{}".to_owned())], 60)
+            .await,
+    );
+    assert_eq!(cache.get("app", "400").await.expect("get"), None);
+    assert_eq!(cache.get("app", "620").await.expect("get"), None);
+
+    // The limits themselves are accepted.
+    let key = "k".repeat(MAX_CACHE_KEY_BYTES);
+    let value = "v".repeat(MAX_CACHE_VALUE_BYTES);
+    cache.put(&key, &key, &value, 60).await.expect("put");
+    assert_eq!(
+        cache
+            .get(&key, &key)
+            .await
+            .expect("get")
+            .expect("stored")
+            .value
+            .len(),
+        MAX_CACHE_VALUE_BYTES
+    );
+
+    // A rule is stored as JSON next to its text; the text has its own
+    // limit in the core, the rule has one here.
+    let huge = Rule::Taste {
+        subject: "x".repeat(MAX_MEMORY_RULE_BYTES),
+        sentiment: Sentiment::Like,
+    };
+    assert_invalid_input(
+        memories
+            .save(alice(), with_rule("likes x", huge.clone()))
+            .await,
+    );
+    let saved = memories
+        .save(alice(), taste("Puzzle", Sentiment::Like))
+        .await
+        .expect("save")
+        .memory;
+    assert_invalid_input(
+        memories
+            .update(
+                alice(),
+                &saved.id,
+                MemoryPatch {
+                    rule: Some(Some(huge)),
+                    ..MemoryPatch::default()
+                },
+            )
+            .await,
+    );
+    assert_eq!(
+        memories.list(alice(), &everything()).await.expect("list"),
+        [saved]
     );
 }
 

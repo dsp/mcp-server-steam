@@ -4,6 +4,25 @@
 //! the contract tests in `tests/suite/memory_contract.rs` run every scenario
 //! against both stores, and `tests/suite/memory_differential.rs` replays a
 //! long random history on both, so they cannot drift apart.
+//!
+//! # Replacing and shadowing
+//!
+//! Memories "on the same subject" share a key: the rule's dedup key, or
+//! for a note its text compared without regard to ASCII case. Saving one:
+//!
+//! - A lasting memory (no expiry) replaces every older memory with its
+//!   key, lasting or temporary.
+//! - A temporary memory never replaces a lasting one, nor a temporary one
+//!   that expires later. It is stored next to them and, being newer, takes
+//!   precedence while it is live; when it expires the older one counts
+//!   again. It does replace temporary memories that expire no later than
+//!   it does, since those could never surface again.
+//!
+//! So "not in the mood for roguelikes today" cannot erase "I love
+//! roguelikes". At most one lasting memory exists per key (a unique index
+//! holds that), and `SavedMemory::replaced` only ever names a memory that
+//! was really removed: the lasting one if there was one, otherwise the
+//! temporary one that would have counted longest.
 
 use async_trait::async_trait;
 use rusqlite::{Connection, Params, Row, params};
@@ -19,6 +38,22 @@ use crate::db::{Database, DbError, DbResult, corrupt, steam_id_to_sql};
 use crate::id::new_memory_id;
 
 const DAY_SECONDS: u64 = 24 * 60 * 60;
+
+/// How long a memory stays stored after it expired, by default.
+pub const DEFAULT_EXPIRED_MEMORY_GRACE_SECONDS: u64 = 30 * DAY_SECONDS;
+
+/// How long a recommendation-log row is kept, by default: 200 days.
+///
+/// The advisor looks 180 days back to avoid repeating a suggestion the
+/// user dismissed; older rows serve no purpose, and a record of what
+/// somebody was shown should not be kept without one. The margin covers
+/// the interval between purges.
+pub const DEFAULT_RECOMMENDATION_LOG_RETENTION_SECONDS: u64 = 200 * DAY_SECONDS;
+
+/// Largest rule, as stored JSON, that a memory may carry. Rules are small
+/// structures; core validates their fields, and this bound keeps a caller
+/// that skipped validation from storing an arbitrarily large row.
+pub const MAX_MEMORY_RULE_BYTES: usize = 2_048;
 
 /// A random 80-bit id colliding once is already beyond belief; a few more
 /// attempts turn "practically never" into a bound on the loop.
@@ -46,8 +81,8 @@ pub struct MemoryRetention {
 impl Default for MemoryRetention {
     fn default() -> Self {
         MemoryRetention {
-            expired_memory_grace_seconds: 30 * DAY_SECONDS,
-            recommendation_log_seconds: 365 * DAY_SECONDS,
+            expired_memory_grace_seconds: DEFAULT_EXPIRED_MEMORY_GRACE_SECONDS,
+            recommendation_log_seconds: DEFAULT_RECOMMENDATION_LOG_RETENTION_SECONDS,
         }
     }
 }
@@ -89,29 +124,51 @@ impl SqliteMemoryStore {
     /// Deletes, for all users, memories whose expiry lies further back than
     /// the grace period and recommendation-log rows older than the
     /// retention window. Meant to be called periodically with the current
-    /// time; nothing else ever removes these rows.
+    /// time (see also [`Database::purge_all`], which covers every table).
+    /// Both deletions go through an index and remove at most
+    /// [`PURGE_BATCH_ROWS`](crate::PURGE_BATCH_ROWS) rows per call.
     pub async fn purge(&self, now: UnixSeconds) -> Result<MemoryPurge> {
-        let memories_before =
-            now.saturating_sub_unsigned(self.retention.expired_memory_grace_seconds);
-        let log_before = now.saturating_sub_unsigned(self.retention.recommendation_log_seconds);
+        let retention = self.retention;
         self.db
             .write("purge memories", move |tx| {
-                let memories = tx
-                    .prepare_cached(
-                        "DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-                    )?
-                    .execute([memories_before])?;
-                let recommendations = tx
-                    .prepare_cached("DELETE FROM recommendation_log WHERE at < ?1")?
-                    .execute([log_before])?;
-                Ok(MemoryPurge {
-                    memories: memories as u64,
-                    recommendations: recommendations as u64,
-                })
+                purge_in(tx, now, retention, crate::auth::PURGE_BATCH_ROWS)
             })
             .await
     }
 }
+
+/// What [`SqliteMemoryStore::purge`] does, shared with
+/// [`Database::purge_all`].
+pub(crate) fn purge_in(
+    connection: &Connection,
+    now: UnixSeconds,
+    retention: MemoryRetention,
+    limit: usize,
+) -> DbResult<MemoryPurge> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let memories_before = now.saturating_sub_unsigned(retention.expired_memory_grace_seconds);
+    let log_before = now.saturating_sub_unsigned(retention.recommendation_log_seconds);
+    let memories = connection
+        .prepare_cached(PURGE_MEMORIES)?
+        .execute(params![memories_before, limit])?;
+    let recommendations = connection
+        .prepare_cached(PURGE_RECOMMENDATIONS)?
+        .execute(params![log_before, limit])?;
+    Ok(MemoryPurge {
+        memories: memories as u64,
+        recommendations: recommendations as u64,
+    })
+}
+
+// Cutoff as ?1, row limit as ?2; both find their rows through an index,
+// which a test checks on the query plan.
+const PURGE_MEMORIES: &str = "DELETE FROM memories WHERE seq IN (
+     SELECT seq FROM memories WHERE expires_at IS NOT NULL AND expires_at <= ?1 LIMIT ?2)";
+const PURGE_RECOMMENDATIONS: &str = "DELETE FROM recommendation_log WHERE seq IN (
+     SELECT seq FROM recommendation_log WHERE at < ?1 LIMIT ?2)";
+
+#[cfg(test)]
+pub(crate) const PURGE_STATEMENTS: &[&str] = &[PURGE_MEMORIES, PURGE_RECOMMENDATIONS];
 
 /// A memory together with its insertion sequence number, which addresses
 /// the row in follow-up statements of the same transaction.
@@ -151,10 +208,34 @@ fn query_optional(
     rows.next()?.map(stored_from_row).transpose()
 }
 
+fn query_all(
+    connection: &Connection,
+    sql: &'static str,
+    params: impl Params,
+) -> DbResult<Vec<Stored>> {
+    let mut statement = connection.prepare_cached(sql)?;
+    let mut rows = statement.query(params)?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        found.push(stored_from_row(row)?);
+    }
+    Ok(found)
+}
+
 fn rule_to_sql(rule: Option<&Rule>) -> DbResult<Option<String>> {
-    rule.map(serde_json::to_string)
-        .transpose()
-        .map_err(|_| DbError::Domain(Error::Storage("a memory rule could not be encoded".into())))
+    let json = rule.map(serde_json::to_string).transpose().map_err(|_| {
+        DbError::Domain(Error::Storage("a memory rule could not be encoded".into()))
+    })?;
+    if json
+        .as_ref()
+        .is_some_and(|json| json.len() > MAX_MEMORY_RULE_BYTES)
+    {
+        return Err(Error::InvalidInput(format!(
+            "the memory's rule is larger than {MAX_MEMORY_RULE_BYTES} bytes"
+        ))
+        .into());
+    }
+    Ok(json)
 }
 
 // The enum names are spelled out instead of going through serde so that a
@@ -272,52 +353,90 @@ impl MemoryStore for SqliteMemoryStore {
         self.db
             .write("save memory", move |tx| {
                 let dedup_key = new.rule.as_ref().map(Rule::dedup_key);
-                let replaced = match &dedup_key {
-                    Some(key) => query_optional(
+                let rule_json = rule_to_sql(new.rule.as_ref())?;
+                // Every memory on the same subject, oldest first.
+                let same_subject = match &dedup_key {
+                    Some(key) => query_all(
                         tx,
                         concat!(
                             "SELECT ",
                             memory_columns!(),
-                            " FROM memories WHERE steam_id = ?1 AND dedup_key = ?2"
+                            " FROM memories WHERE steam_id = ?1 AND dedup_key = ?2 ORDER BY seq"
                         ),
                         params![steam_id_to_sql(user), key],
                     )?,
-                    // Notes have no key; saving the same sentence twice
-                    // replaces the earlier note. NOCASE folds exactly the
-                    // ASCII letters, like the reference store does.
-                    None => query_optional(
+                    // Notes have no key; the same sentence is the same
+                    // subject. NOCASE folds exactly the ASCII letters, like
+                    // the reference store does.
+                    None => query_all(
                         tx,
                         concat!(
                             "SELECT ",
                             memory_columns!(),
                             " FROM memories
                              WHERE steam_id = ?1 AND rule IS NULL AND text = ?2 COLLATE NOCASE
-                             ORDER BY seq LIMIT 1"
+                             ORDER BY seq"
                         ),
                         params![steam_id_to_sql(user), text],
                     )?,
                 };
+                // A lasting memory supersedes all of them. A temporary one
+                // supersedes only temporary ones that expire no later than
+                // it does; the rest stay and count again once it expired.
+                let superseded: Vec<Stored> = same_subject
+                    .into_iter()
+                    .filter(|old| match new.expires_at {
+                        None => true,
+                        Some(expires_at) => old
+                            .memory
+                            .expires_at
+                            .is_some_and(|old_expiry| old_expiry <= expires_at),
+                    })
+                    .collect();
+                for old in &superseded {
+                    tx.prepare_cached("DELETE FROM memories WHERE seq = ?1 AND steam_id = ?2")?
+                        .execute(params![old.seq, steam_id_to_sql(user)])?;
+                }
+                // Reported as replaced: the lasting one if there was one,
+                // otherwise the temporary one that would have counted
+                // longest (the later save among equals).
+                let replaced = superseded
+                    .into_iter()
+                    .max_by_key(|old| (old.memory.expires_at.is_none(), old.memory.expires_at))
+                    .map(|old| old.memory);
 
-                match &replaced {
-                    Some(old) => {
-                        tx.prepare_cached("DELETE FROM memories WHERE seq = ?1 AND steam_id = ?2")?
-                            .execute(params![old.seq, steam_id_to_sql(user)])?;
+                if replaced.is_none() {
+                    // Only memories that still count are held against the
+                    // limit: lapsed ones are invisible to the user, who
+                    // could not make room by forgetting them.
+                    let (total, live): (i64, i64) = tx
+                        .prepare_cached(
+                            "SELECT COUNT(*),
+                                    COALESCE(SUM(expires_at IS NULL OR expires_at > ?2), 0)
+                             FROM memories WHERE steam_id = ?1",
+                        )?
+                        .query_row(params![steam_id_to_sql(user), now], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })?;
+                    if live >= MAX_MEMORIES_PER_USER as i64 {
+                        return Err(Error::InvalidInput(format!(
+                            "memory limit of {MAX_MEMORIES_PER_USER} reached; forget some first"
+                        ))
+                        .into());
                     }
-                    None => {
-                        let count: i64 = tx
-                            .prepare_cached("SELECT COUNT(*) FROM memories WHERE steam_id = ?1")?
-                            .query_row([steam_id_to_sql(user)], |row| row.get(0))?;
-                        if count >= MAX_MEMORIES_PER_USER as i64 {
-                            return Err(Error::InvalidInput(format!(
-                                "memory limit of {MAX_MEMORIES_PER_USER} reached; forget some first"
-                            ))
-                            .into());
-                        }
+                    // The rows of one user never exceed the limit either:
+                    // when lapsed memories fill it, they go now instead of
+                    // waiting for the purge.
+                    if total >= MAX_MEMORIES_PER_USER as i64 {
+                        tx.prepare_cached(
+                            "DELETE FROM memories
+                             WHERE steam_id = ?1 AND expires_at IS NOT NULL AND expires_at <= ?2",
+                        )?
+                        .execute(params![steam_id_to_sql(user), now])?;
                     }
                 }
 
-                let rule_json = rule_to_sql(new.rule.as_ref())?;
-                let created_at = replaced.as_ref().map_or(now, |old| old.memory.created_at);
+                let created_at = replaced.as_ref().map_or(now, |old| old.created_at);
                 let mut insert = tx.prepare_cached(
                     "INSERT INTO memories
                          (id, steam_id, text, rule, dedup_key, source, created_at, updated_at,
@@ -349,7 +468,7 @@ impl MemoryStore for SqliteMemoryStore {
                                 updated_at: now,
                                 expires_at: new.expires_at,
                             },
-                            replaced: replaced.map(|old| old.memory),
+                            replaced,
                         });
                     }
                 }
@@ -393,17 +512,21 @@ impl MemoryStore for SqliteMemoryStore {
                 memory.updated_at = now;
 
                 let dedup_key = memory.rule.as_ref().map(Rule::dedup_key);
-                if let Some(key) = &dedup_key {
+                let rule_json = rule_to_sql(memory.rule.as_ref())?;
+                if let Some(key) = dedup_key.as_ref().filter(|_| memory.expires_at.is_none()) {
                     // Unlike `save`, an update never replaces: silently
                     // deleting a different memory as a side effect of
-                    // editing this one would surprise the user. The unique
-                    // index would reject the write too; asking first turns
-                    // that into an actionable error.
+                    // editing this one would surprise the user. Only one
+                    // lasting memory may exist per subject (temporary ones
+                    // may sit next to it). The unique index would reject
+                    // the write too; asking first turns that into an
+                    // actionable error.
                     let clash: bool = tx
                         .prepare_cached(
                             "SELECT EXISTS (
                                  SELECT 1 FROM memories
-                                 WHERE steam_id = ?1 AND dedup_key = ?2 AND seq <> ?3)",
+                                 WHERE steam_id = ?1 AND dedup_key = ?2 AND seq <> ?3
+                                   AND expires_at IS NULL)",
                         )?
                         .query_row(params![steam_id_to_sql(user), key, seq], |row| row.get(0))?;
                     if clash {
@@ -422,7 +545,7 @@ impl MemoryStore for SqliteMemoryStore {
                 )?
                 .execute(params![
                     memory.text,
-                    rule_to_sql(memory.rule.as_ref())?,
+                    rule_json,
                     dedup_key,
                     memory.updated_at,
                     memory.expires_at,

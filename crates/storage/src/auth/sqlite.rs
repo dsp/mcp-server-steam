@@ -10,10 +10,11 @@ use steam_mcp_core::model::UnixSeconds;
 use steam_mcp_core::{Error, Result, SteamId};
 
 use super::{
-    AuthPurge, AuthStore, AuthorizationCode, CodeRedemption, DEFAULT_MAX_OAUTH_CLIENTS,
-    NewAuthorizationCode, NewOAuthClient, NewPendingAuthorization, NewToken, OAuthClient,
+    AuthPurge, AuthStore, AuthorizationCode, CLIENT_EVICTION_GRACE_SECONDS,
+    CLIENT_IDLE_EVICTION_SECONDS, CodeRedemption, DEFAULT_MAX_OAUTH_CLIENTS, NewAuthorizationCode,
+    NewOAuthClient, NewPendingAuthorization, NewToken, OAuthClient, PURGE_BATCH_ROWS,
     PendingAuthorization, REVOKED_FAMILY_RETENTION_SECONDS, RefreshRotation, RotationOutcome,
-    TokenIssue, TokenKind, TokenRecord,
+    TokenIssue, TokenKind, TokenRecord, registration_refused, registration_retry_after,
 };
 use crate::db::{Database, DbError, DbResult, corrupt, steam_id_from_sql, steam_id_to_sql};
 use crate::secret::SecretHash;
@@ -117,6 +118,74 @@ fn revoke_family_in(connection: &Connection, family_id: &str, now: UnixSeconds) 
     Ok(revoked as u64)
 }
 
+/// Deletes one pending authorization. Used when a lookup finds it expired:
+/// expiry is final, whatever the clock says later.
+fn delete_transaction(connection: &Connection, id: &str) -> DbResult<()> {
+    connection
+        .prepare_cached("DELETE FROM authorization_transactions WHERE id = ?1")?
+        .execute([id])?;
+    Ok(())
+}
+
+/// Deletes the pending authorizations a user is signed in to.
+fn delete_transactions_of_user(connection: &Connection, user: SteamId) -> DbResult<()> {
+    connection
+        .prepare_cached("DELETE FROM authorization_transactions WHERE steam_id = ?1")?
+        .execute([steam_id_to_sql(user)])?;
+    Ok(())
+}
+
+/// What [`AuthStore::purge_expired`] does, as a function so that
+/// [`Database::purge_all`] can run it too. Every statement finds its rows
+/// through the index on the expiry column and deletes at most `limit` of
+/// them. Returns the counts and how many family blocks were lifted.
+pub(crate) fn purge_expired_in(
+    connection: &Connection,
+    now: UnixSeconds,
+    limit: usize,
+) -> DbResult<(AuthPurge, u64)> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let delete = |sql: &'static str, before: UnixSeconds| -> DbResult<u64> {
+        Ok(connection
+            .prepare_cached(sql)?
+            .execute(params![before, limit])? as u64)
+    };
+    let purge = AuthPurge {
+        transactions: delete(PURGE_TRANSACTIONS, now)?,
+        codes: delete(PURGE_CODES, now)?,
+        tokens: delete(PURGE_TOKENS, now)?,
+        nonces: delete(PURGE_NONCES, now)?,
+    };
+    let families = delete(
+        PURGE_REVOKED_FAMILIES,
+        now.saturating_sub_unsigned(REVOKED_FAMILY_RETENTION_SECONDS),
+    )?;
+    Ok((purge, families))
+}
+
+// Each purge statement takes the cutoff as ?1 and the row limit as ?2, and
+// finds its rows through the index on the expiry column. A test checks the
+// query plan of every one of them.
+const PURGE_TRANSACTIONS: &str = "DELETE FROM authorization_transactions WHERE id IN (
+     SELECT id FROM authorization_transactions WHERE expires_at <= ?1 LIMIT ?2)";
+const PURGE_CODES: &str = "DELETE FROM authorization_codes WHERE code_hash IN (
+     SELECT code_hash FROM authorization_codes WHERE expires_at <= ?1 LIMIT ?2)";
+const PURGE_TOKENS: &str = "DELETE FROM tokens WHERE token_hash IN (
+     SELECT token_hash FROM tokens WHERE expires_at <= ?1 LIMIT ?2)";
+const PURGE_NONCES: &str = "DELETE FROM openid_nonces WHERE nonce_hash IN (
+     SELECT nonce_hash FROM openid_nonces WHERE expires_at <= ?1 LIMIT ?2)";
+const PURGE_REVOKED_FAMILIES: &str = "DELETE FROM revoked_families WHERE family_id IN (
+     SELECT family_id FROM revoked_families WHERE revoked_at <= ?1 LIMIT ?2)";
+
+#[cfg(test)]
+pub(crate) const PURGE_STATEMENTS: &[&str] = &[
+    PURGE_TRANSACTIONS,
+    PURGE_CODES,
+    PURGE_TOKENS,
+    PURGE_NONCES,
+    PURGE_REVOKED_FAMILIES,
+];
+
 /// Blocks every family the user has tokens or codes in. Codes are included
 /// because a redeemed code whose tokens are not stored yet is exactly the
 /// request in flight that the block exists for.
@@ -151,9 +220,7 @@ pub(crate) fn delete_user_in(
     connection
         .prepare_cached("DELETE FROM authorization_codes WHERE steam_id = ?1")?
         .execute([steam_id_to_sql(user)])?;
-    connection
-        .prepare_cached("DELETE FROM authorization_transactions WHERE steam_id = ?1")?
-        .execute([steam_id_to_sql(user)])?;
+    delete_transactions_of_user(connection, user)?;
     Ok(tokens as u64)
 }
 
@@ -208,6 +275,14 @@ fn insert_token(
     })
 }
 
+/// Marks one token as no longer usable, for good.
+fn kill_token(connection: &Connection, hash: &SecretHash) -> DbResult<()> {
+    connection
+        .prepare_cached("UPDATE tokens SET revoked = 1 WHERE token_hash = ?1")?
+        .execute([hash.as_bytes()])?;
+    Ok(())
+}
+
 fn is_family_blocked(connection: &Connection, family_id: &str) -> DbResult<bool> {
     Ok(connection
         .prepare_cached("SELECT EXISTS (SELECT 1 FROM revoked_families WHERE family_id = ?1)")?
@@ -217,47 +292,88 @@ fn is_family_blocked(connection: &Connection, family_id: &str) -> DbResult<bool>
 #[async_trait]
 impl AuthStore for SqliteAuthStore {
     async fn insert_client(&self, client: NewOAuthClient) -> Result<OAuthClient> {
+        client.validate()?;
         let now = self.db.now();
         let max_clients = self.max_clients as i64;
         self.db
             .write("register client", move |tx| {
+                // Checked first, so that a registration that is going to
+                // be rejected anyway costs nobody their place.
+                let taken: bool = tx
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM oauth_clients WHERE client_id = ?1)",
+                    )?
+                    .query_row([&client.client_id], |row| row.get(0))?;
+                if taken {
+                    return Err(duplicate("OAuth client id"));
+                }
+
                 let count: i64 = tx
                     .prepare_cached("SELECT COUNT(*) FROM oauth_clients")?
                     .query_row([], |row| row.get(0))?;
                 let excess = count + 1 - max_clients;
                 if excess > 0 {
-                    // Never-used clients sort first (oldest registration
-                    // first), then used ones by least recent use.
-                    tx.prepare_cached(
-                        "DELETE FROM oauth_clients WHERE rowid IN (
-                             SELECT rowid FROM oauth_clients
-                             ORDER BY last_used_at IS NOT NULL,
-                                      COALESCE(last_used_at, created_at),
-                                      rowid
-                             LIMIT ?1)",
-                    )?
-                    .execute([excess])?;
+                    let young_after = now.saturating_sub_unsigned(CLIENT_EVICTION_GRACE_SECONDS);
+                    let idle_before = now.saturating_sub_unsigned(CLIENT_IDLE_EVICTION_SECONDS);
+                    // Only clients that hold nothing live, are past the
+                    // grace period and were not used lately. Never-used
+                    // ones sort first (oldest registration first), then
+                    // used ones by least recent use. The table is capped,
+                    // so the scan is bounded, and each NOT EXISTS is one
+                    // probe of an index on `client_id`.
+                    let evicted = tx
+                        .prepare_cached(
+                            "DELETE FROM oauth_clients WHERE rowid IN (
+                                 SELECT c.rowid FROM oauth_clients AS c
+                                 WHERE c.created_at <= ?1
+                                   AND (c.last_used_at IS NULL OR c.last_used_at <= ?2)
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM tokens AS t
+                                       WHERE t.client_id = c.client_id AND t.revoked = 0
+                                         AND t.used_at IS NULL AND t.expires_at > ?3)
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM authorization_codes AS a
+                                       WHERE a.client_id = c.client_id
+                                         AND a.redeemed_at IS NULL AND a.expires_at > ?3)
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM authorization_transactions AS p
+                                       WHERE p.client_id = c.client_id AND p.expires_at > ?3)
+                                 ORDER BY c.last_used_at IS NOT NULL,
+                                          COALESCE(c.last_used_at, c.created_at),
+                                          c.rowid
+                                 LIMIT ?4)",
+                        )?
+                        .execute(params![young_after, idle_before, now, excess])?;
+                    if (evicted as i64) < excess {
+                        // Returning an error rolls the evictions back: a
+                        // refused registration changes nothing.
+                        let oldest_young: Option<UnixSeconds> = tx
+                            .prepare_cached(
+                                "SELECT MIN(created_at) FROM oauth_clients
+                                 WHERE last_used_at IS NULL AND created_at > ?1",
+                            )?
+                            .query_row([young_after], |row| row.get(0))?;
+                        return Err(registration_refused(registration_retry_after(
+                            oldest_young,
+                            now,
+                        ))
+                        .into());
+                    }
                 }
 
                 let redirect_uris = serde_json::to_string(&client.redirect_uris).map_err(|_| {
                     Error::Storage("client redirect URIs could not be encoded".to_owned())
                 })?;
-                let inserted = tx
-                    .prepare_cached(
-                        "INSERT INTO oauth_clients
-                             (client_id, client_name, redirect_uris, created_at)
-                         VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT (client_id) DO NOTHING",
-                    )?
-                    .execute(params![
-                        client.client_id,
-                        client.client_name,
-                        redirect_uris,
-                        now
-                    ])?;
-                if inserted == 0 {
-                    return Err(duplicate("OAuth client id"));
-                }
+                tx.prepare_cached(
+                    "INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![
+                    client.client_id,
+                    client.client_name,
+                    redirect_uris,
+                    now
+                ])?;
                 Ok(OAuthClient {
                     client_id: client.client_id,
                     client_name: client.client_name,
@@ -302,6 +418,7 @@ impl AuthStore for SqliteAuthStore {
         &self,
         transaction: NewPendingAuthorization,
     ) -> Result<PendingAuthorization> {
+        transaction.validate()?;
         let now = self.db.now();
         self.db
             .write("store pending authorization", move |tx| {
@@ -352,15 +469,23 @@ impl AuthStore for SqliteAuthStore {
         let now = self.db.now();
         self.db
             .read("read pending authorization", move |connection| {
-                query_transaction(
+                let found = query_transaction(
                     connection,
                     concat!(
                         "SELECT ",
                         transaction_columns!(),
-                        " FROM authorization_transactions WHERE id = ?1 AND expires_at > ?2"
+                        " FROM authorization_transactions WHERE id = ?1"
                     ),
-                    params![id, now],
-                )
+                    [&id],
+                )?;
+                match found {
+                    Some(transaction) if transaction.expires_at > now => Ok(Some(transaction)),
+                    Some(_) => {
+                        delete_transaction(connection, &id)?;
+                        Ok(None)
+                    }
+                    None => Ok(None),
+                }
             })
             .await
     }
@@ -374,15 +499,21 @@ impl AuthStore for SqliteAuthStore {
         let now = self.db.now();
         self.db
             .write("record login on pending authorization", move |tx| {
+                tx.prepare_cached(
+                    "DELETE FROM authorization_transactions WHERE id = ?1 AND expires_at <= ?2",
+                )?
+                .execute(params![id, now])?;
+                // `steam_id IS NULL` makes the binding happen once: the
+                // second of two logins for one transaction changes nothing.
                 query_transaction(
                     tx,
                     concat!(
                         "UPDATE authorization_transactions SET steam_id = ?1
-                         WHERE id = ?2 AND expires_at > ?3
+                         WHERE id = ?2 AND steam_id IS NULL
                          RETURNING ",
                         transaction_columns!()
                     ),
-                    params![steam_id_to_sql(steam_id), id, now],
+                    params![steam_id_to_sql(steam_id), id],
                 )
             })
             .await
@@ -408,6 +539,7 @@ impl AuthStore for SqliteAuthStore {
     }
 
     async fn put_code(&self, code: NewAuthorizationCode) -> Result<()> {
+        code.validate()?;
         let now = self.db.now();
         self.db
             .write("store authorization code", move |tx| {
@@ -480,6 +612,10 @@ impl AuthStore for SqliteAuthStore {
                     });
                 }
                 if code.expires_at <= now {
+                    // Expiry is final: the row goes, so the code cannot
+                    // come back to life if the clock is set back.
+                    tx.prepare_cached("DELETE FROM authorization_codes WHERE code_hash = ?1")?
+                        .execute([hash.as_bytes()])?;
                     return Ok(CodeRedemption::Invalid);
                 }
                 tx.prepare_cached(
@@ -492,6 +628,9 @@ impl AuthStore for SqliteAuthStore {
     }
 
     async fn insert_tokens(&self, tokens: Vec<NewToken>) -> Result<TokenIssue> {
+        for token in &tokens {
+            token.validate()?;
+        }
         let now = self.db.now();
         self.db
             .write("store tokens", move |tx| {
@@ -520,26 +659,36 @@ impl AuthStore for SqliteAuthStore {
         let now = self.db.now();
         self.db
             .read("look up token", move |connection| {
-                let mut statement = connection.prepare_cached(
-                    "SELECT family_id, client_id, steam_id, scope, resource, issued_at, expires_at
-                     FROM tokens
-                     WHERE token_hash = ?1 AND kind = ?2 AND revoked = 0 AND used_at IS NULL
-                       AND expires_at > ?3",
-                )?;
-                let mut rows = statement.query(params![hash.as_bytes(), kind_to_sql(kind), now])?;
-                let Some(row) = rows.next()? else {
-                    return Ok(None);
+                let record = {
+                    let mut statement = connection.prepare_cached(
+                        "SELECT family_id, client_id, steam_id, scope, resource, issued_at,
+                                expires_at
+                         FROM tokens
+                         WHERE token_hash = ?1 AND kind = ?2 AND revoked = 0 AND used_at IS NULL",
+                    )?;
+                    let mut rows = statement.query(params![hash.as_bytes(), kind_to_sql(kind)])?;
+                    let Some(row) = rows.next()? else {
+                        return Ok(None);
+                    };
+                    TokenRecord {
+                        kind,
+                        family_id: row.get(0)?,
+                        client_id: row.get(1)?,
+                        steam_id: steam_id_from_sql(row.get(2)?)?,
+                        scope: row.get(3)?,
+                        resource: row.get(4)?,
+                        issued_at: row.get(5)?,
+                        expires_at: row.get(6)?,
+                    }
                 };
-                Ok(Some(TokenRecord {
-                    kind,
-                    family_id: row.get(0)?,
-                    client_id: row.get(1)?,
-                    steam_id: steam_id_from_sql(row.get(2)?)?,
-                    scope: row.get(3)?,
-                    resource: row.get(4)?,
-                    issued_at: row.get(5)?,
-                    expires_at: row.get(6)?,
-                }))
+                if record.expires_at > now {
+                    return Ok(Some(record));
+                }
+                // Expiry is final. Without this write the token would be
+                // accepted again whenever the clock is set back before a
+                // purge removed it. The row stays until then, marked dead.
+                kill_token(connection, &hash)?;
+                Ok(None)
             })
             .await
     }
@@ -588,10 +737,15 @@ impl AuthStore for SqliteAuthStore {
                         family_id: presented.family_id,
                     });
                 }
-                if presented.revoked
-                    || presented.expires_at <= now
-                    || presented.client_id != rotation.client_id
-                {
+                if presented.revoked {
+                    return Ok(RotationOutcome::Invalid);
+                }
+                if presented.expires_at <= now {
+                    // Expiry is final, as in `find_token`.
+                    kill_token(tx, &rotation.presented)?;
+                    return Ok(RotationOutcome::Invalid);
+                }
+                if presented.client_id != rotation.client_id {
                     return Ok(RotationOutcome::Invalid);
                 }
 
@@ -651,6 +805,9 @@ impl AuthStore for SqliteAuthStore {
                     "DELETE FROM authorization_codes WHERE steam_id = ?1 AND redeemed_at IS NULL",
                 )?
                 .execute([steam_id_to_sql(steam_id)])?;
+                // A consent page that is still open for this user must not
+                // turn into a fresh family after the sign-out.
+                delete_transactions_of_user(tx, steam_id)?;
                 Ok(revoked as u64)
             })
             .await
@@ -686,25 +843,7 @@ impl AuthStore for SqliteAuthStore {
     async fn purge_expired(&self, now: UnixSeconds) -> Result<AuthPurge> {
         self.db
             .write("purge auth data", move |tx| {
-                let delete = |sql: &'static str, before: UnixSeconds| -> DbResult<u64> {
-                    Ok(tx.prepare_cached(sql)?.execute([before])? as u64)
-                };
-                let purge = AuthPurge {
-                    transactions: delete(
-                        "DELETE FROM authorization_transactions WHERE expires_at <= ?1",
-                        now,
-                    )?,
-                    codes: delete(
-                        "DELETE FROM authorization_codes WHERE expires_at <= ?1",
-                        now,
-                    )?,
-                    tokens: delete("DELETE FROM tokens WHERE expires_at <= ?1", now)?,
-                    nonces: delete("DELETE FROM openid_nonces WHERE expires_at <= ?1", now)?,
-                };
-                delete(
-                    "DELETE FROM revoked_families WHERE revoked_at <= ?1",
-                    now.saturating_sub_unsigned(REVOKED_FAMILY_RETENTION_SECONDS),
-                )?;
+                let (purge, _families) = purge_expired_in(tx, now, PURGE_BATCH_ROWS)?;
                 Ok(purge)
             })
             .await

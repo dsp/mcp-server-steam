@@ -196,9 +196,13 @@ Design rules for every tool:
 
 - **Intent-level, few.** Fifteen tools that each answer a question, rather than a wrapper per Steam endpoint.
 - **Games by reference.** Anywhere a game is needed the model may pass an app id, a store URL or a name; the server resolves it and says which game it chose.
-- **Two renderings.** `structuredContent` with a declared `outputSchema` for programs and UI views, and a compact Markdown text block that contains every decision-relevant fact, because some clients show the model only the text. Text is not a JSON dump.
-- **Actionable errors.** Domain failures are tool results with `isError` that say what to do next (a private library explains the Steam privacy setting). Protocol errors are reserved for malformed requests.
-- **Honest annotations.** Reads are `readOnlyHint`; deletion is `destructiveHint`.
+- **Two renderings.** `structuredContent` with a declared `outputSchema` for programs and UI views, and a compact Markdown text block that contains every decision-relevant fact, because some clients show the model only the text. Text is not a JSON dump. The two say the same: when a game given by name was resolved, both say to which game and whether the match was exact (`resolved` in the structured content). Absent values are omitted from structured content rather than sent as `null`.
+- **Untrusted text is a value.** Everything that comes from Steam or from a memory passes one sanitiser on its way into the text: one line, invisible characters dropped, the characters the format uses as delimiters replaced, length capped. Game names are quoted, and what the engine computed (verdict, scores) comes before them on a line, so a store page cannot write its own verdict. Caveats about a failed source come before the list they qualify. Structured content keeps the data as it is and only cuts absurd lengths.
+- **Bounded inputs.** Every string, array and number has a limit, declared in the schema and enforced in code; a value outside it is an error result, not a silent clamp. A name is a store search, and the store's rate limit is shared by all users.
+- **Schemas every consumer accepts.** Input schemas are flat objects without `oneOf`, `anyOf`, `type` arrays or generator-specific `format` values; an optional parameter is simply not required. A memory rule is one object with a `type` and the fields of that type. Output schemas carry no descriptions: they are for validators, the text is for the model.
+- **Actionable errors.** Domain failures are tool results with `isError` that say what to do next (a private library explains the Steam privacy setting). A call that outlasts the per-call deadline (100 seconds by default, set below the transport's own) ends the same way. Protocol errors are reserved for malformed requests.
+- **Honest annotations.** Reads are `readOnlyHint`. `recommend_games` is not: it records what it showed so that the next call shows other games. Saving or updating a memory can replace an older one and may look a game up in the store, so both are `destructiveHint` and `openWorldHint`. Deletion is destructive and idempotent.
+- **One call per question.** The instructions and prompts name the tool that answers a question and no warm-up calls: the advice tools apply the user's memories and taste themselves and return the ones that mattered.
 
 ### Resources and prompts
 
@@ -219,14 +223,16 @@ One binary, three auth modes for `mcp-server-steam http`:
 
 | Mode | Who can use it | How |
 |---|---|---|
-| `none` | One configured user | Loopback only unless explicitly overridden. For local HTTP use. |
+| `none` | One configured user | Loopback only unless explicitly overridden. Refused behind `--public-url`. For local HTTP use. |
 | `token` | One configured user | Static bearer tokens. For private deployments behind clients that accept a header. |
 | `oauth` | Steam accounts | The server is an OAuth 2.1 resource server with an embedded authorization server that signs users in through Steam. |
 
 `oauth` covers both deployments the owner asked for:
 
-- **Public:** anyone can sign in with Steam and gets their own library and memories.
-- **Private:** the server is reachable from the internet (so hosted clients such as Claude can connect) but `STEAM_ALLOWED_IDS` restricts sign-in to listed SteamIDs. Everyone else is refused at the consent step and never receives a token.
+- **Public** (`--oauth-public`): anyone can sign in with Steam and gets their own library and memories.
+- **Private** (`STEAM_ALLOWED_IDS`, plus `STEAM_ID` if set): the server is reachable from the internet (so hosted clients such as Claude can connect) but only listed SteamIDs can sign in. Everyone else is refused as soon as Steam has confirmed who they are, on a page that names their SteamID, and never reaches the consent page or receives a code.
+
+The mode has no default policy. With neither an allow-list nor `--oauth-public` the server refuses to start, and with both it refuses as well. It also needs `--public-url` (https, or http on a loopback address for development) and `STEAM_API_KEY`. The issuer is the origin of the public URL and the protected resource is that origin plus `/mcp`; a public URL with a path is rejected. The server itself speaks plain HTTP and expects a reverse proxy to terminate TLS. `docs/HOSTING.md` is the operator's guide.
 
 ### Flow
 
@@ -235,24 +241,31 @@ client ──POST /mcp──────────────► 401 + WWW-Au
 client ──GET /.well-known/oauth-protected-resource/mcp──► { resource, authorization_servers }
 client ──GET /.well-known/oauth-authorization-server────► endpoints, S256, CIMD + DCR
 client ──(browser) GET /authorize?client_id&redirect_uri&code_challenge&resource&state
-server ──302──► steamcommunity.com/openid/login            (Steam is the identity provider)
-steam  ──302──► /auth/steam/callback                       (verified server-side with Steam)
-server ──consent page: "<client> on <redirect host> wants access as <persona>"
-server ──302──► redirect_uri?code&state&iss
-client ──POST /token (code + PKCE verifier + resource)──► access token (1 h) + refresh token
+server ──302 + sign-in cookie──► steamcommunity.com/openid/login   (Steam is the identity provider)
+steam  ──302──► /auth/steam/callback?tx=…                  (verified server-side with Steam)
+server ──303──► /authorize/consent?tx=…   "<client>, sending the sign-in to <redirect host>, as <persona>"
+user   ──POST /authorize/decision (form token)
+server ──page that sends the browser to redirect_uri?code&state&iss
+client ──POST /token (code + PKCE verifier + resource)──► access token (1 h) + refresh token (30 d)
 ```
 
 Why an embedded authorization server: the MCP spec forbids using URL elicitation as the server's own login, Steam offers only OpenID 2.0, and no off-the-shelf identity provider federates to Steam in a way MCP clients can discover. The server therefore federates to Steam inside `/authorize` and issues its own tokens.
 
 Security decisions:
 
-- PKCE S256 required; exact redirect URI matching (loopback ports ignored per RFC 8252); `iss` on every authorization response (RFC 9207).
-- Client registration by Client ID Metadata Document (preferred) and Dynamic Client Registration (fallback). Metadata fetches are SSRF-guarded: HTTPS only, public addresses only, no redirects, size and time limits.
-- A consent page on every authorization, naming the client and the redirect host, with a CSRF token. Steam's own session would otherwise approve silently for any registered client.
-- Tokens are opaque random values, stored only as SHA-256 hashes, bound to the audience (`resource` must be this server's canonical MCP URL), access tokens short-lived, refresh tokens rotated with reuse detection that revokes the family.
-- Steam OpenID assertions are verified server-side with `check_authentication`, with a hardcoded endpoint, strict `claimed_id` matching, `return_to` equality and single-use nonces.
-- The allow-list is enforced when the code is issued and again on every request, so removing an id takes effect immediately.
-- Host allow-list, Origin validation, body limits, timeouts, per-user and per-IP rate limits. The Steam API key never leaves the server and is redacted from logs and errors.
+- PKCE S256 required; exact redirect URI matching (loopback ports ignored per RFC 8252); `iss` on every authorization response (RFC 9207); `resource` required at `/authorize` and equal to this server's MCP URL (RFC 8707).
+- Errors before the client and its redirect URI are established are shown on a page and redirect nowhere. Errors after that go to the registered redirect URI with `error`, `state` and `iss`.
+- Clients are public: no secrets are issued, and a request that sends client credentials is refused. Registration is by Client ID Metadata Document (preferred) and Dynamic Client Registration (fallback, bounded in size, rate and number of clients). Metadata fetches are SSRF-guarded: HTTPS on the default port only, a host name and never an address, public addresses only (checked on the address actually connected to), no redirects, no proxy, size and time limits, and a global rate.
+- A sign-in belongs to the browser that started it. `/authorize` sets a random cookie (`__Host-` prefixed, `HttpOnly`, `SameSite=Lax`) and stores its hash with the pending authorization; the callback, the consent page and the decision all require it. A link to somebody else's half-finished sign-in therefore does nothing.
+- A consent page on every authorization, naming the client (marked as self-reported unless its identity is a fetched metadata document), the host the sign-in is sent to, and the Steam account. The decision needs a form token derived from the transaction and the cookie. Steam's own session would otherwise approve silently for any registered client.
+- The decision is answered with a page that forwards the browser to the client (a refresh and a link), not with a redirect: the pages' `form-action 'self'` policy also applies to redirects that follow a form post, and would block it.
+- Tokens are opaque 256-bit random values, stored only as SHA-256 hashes, bound to the audience (`resource` must be this server's canonical MCP URL), access tokens short-lived, refresh tokens rotated with reuse detection that revokes the family. A code is good for 60 seconds and one use; a second use revokes what the first obtained. Refresh tokens are issued whether or not `offline_access` was requested, because hosted clients do not reliably ask for it.
+- `/mcp` accepts a token only from the `Authorization` header, and only if it is a current access token for this audience, its client is still registered, its account is still allowed and it carries the `steam` scope. Everything else is answered before the MCP service is reached.
+- Steam OpenID assertions are verified server-side with `check_authentication`, with a hardcoded endpoint, strict `claimed_id` matching, `return_to` equality (rebuilt from configuration and the stored transaction, never taken from the request) and single-use nonces. Each pending authorization gets one verification attempt.
+- The allow-list is enforced when Steam confirms the sign-in, when the code is redeemed, on every refresh and on every request, so removing an id and restarting takes effect immediately.
+- Host allow-list and Origin validation on `/mcp`, body limits, header and request timeouts, a connection cap, and rate limits per client address on every OAuth endpoint and on failed bearer tokens. Behind a proxy the address comes from the header named by `--client-ip-header` (right-most entry only). Pending authorizations are capped per address and in total.
+- Tokens, codes, cookies, verifiers and query strings are never logged. SteamIDs are logged at info only for sign-in decisions. The Steam API key never leaves the server and is redacted from logs and errors.
+- A maintenance task removes expired authorizations, codes, tokens and nonces, memories and recommendation-log rows past their retention, and stale cache rows, at startup and hourly.
 
 The hosted server uses one server-owned Steam API key. Steam has no delegated access, so in public mode a user's library is visible only if their "Game details" privacy setting is public; the server detects this and explains it. In private mode the owner's own key sees the owner's library regardless.
 
@@ -262,18 +275,30 @@ Each is used where it earns its place, and each has a fallback that needs nothin
 
 ### Skills (`io.modelcontextprotocol/skills`)
 
-The server ships a small set of skills (`skills/` in the repository): how to give buy advice, how to recommend, how to curate memories, how to review a backlog. They teach the model the workflow and the etiquette that tool descriptions are too short for: read memories first, present the engine's verdict with its evidence, ask before saving a memory, never invent prices.
+The server ships a small set of skills (`skills/` in the repository): how to give buy advice, how to recommend, how to curate memories, how to review a backlog. They teach the model the workflow and the etiquette that tool descriptions are too short for: which tool answers which question, present the engine's verdict with its evidence, ask before saving a memory, never invent prices.
 
-- With the extension: served through `skills/list`, `skills/get` and `skill://` resources.
-- Without it: the same content is reachable as prompts and as plain resources, and the essentials are in the server instructions.
+The four files are compiled into the binary. The client declares nothing for this extension, so nothing here depends on the request.
+
+- With the extension: `skills/list` and `skills/get` return each skill with its frontmatter and a manifest (URI, SHA-256 digest, size) of its one file, and the client reads `skill://<name>/SKILL.md` through `resources/read` and verifies it against the manifest. The frontmatter is parsed by a deliberately small reader that refuses any YAML it could read differently from a real parser; a skill that does not pass fails the build's tests, not a client.
+- Without it: the essentials are in the server instructions (a few sentences, not the skills pasted in) and the prompts follow the same rules. The files are still readable as plain resources, and a resource template, `skill://{name}/SKILL.md`, names them. They are not entries of `resources/list`: that list is the user's own data, which is what a client offers to attach to a conversation.
 - The same directory installs directly as Agent Skills for clients that load skills from disk.
+
+A test checks that every tool and every rule a skill mentions exists, so the prose cannot drift from the server.
 
 ### Tasks (`io.modelcontextprotocol/tasks`)
 
 Most calls finish in a second or two thanks to batched store requests and caching. One does not: a full taste analysis of a large, uncached library. That call returns a task when the client declares the extension, so the client can poll instead of holding a request open.
 
-- With the extension: `get_taste_profile` with `depth: full` returns `resultType: "task"`; progress is reported through the task status.
-- Without it: the same call runs inline with progress notifications, bounded by a time budget. If the budget runs out it returns a partial profile with `coverage.complete: false`; the metadata it fetched is cached, so calling again finishes the job.
+- With the extension: `get_taste_profile` with `depth: full` returns `resultType: "task"`. The analysis runs in the background, its progress is the task's status message, `tasks/get` returns the finished tool result, and `tasks/cancel` stops the work. A client that did not declare the extension never receives a task, and neither does a quick analysis.
+- Without it: the same call runs inline with progress notifications, bounded by a time budget (45 seconds). If the budget runs out the call returns the quick profile, says so in the first line of the text, and sets `partial: { reason: "time_budget", message }` in the structured content, next to `coverage`, which says how much of the library the profile rests on. What was fetched is cached, so calling again gets further. A task has a budget too (five minutes) and settles the same way.
+
+A task result is a user's data, so the registry is built for that rather than taken from the SDK:
+
+- A task belongs to the user who started it. The id is 192 random bits. For any other user, and for a request without a user, `tasks/get` and `tasks/cancel` answer exactly as for an id that never existed, and the id is not echoed.
+- A user asking for the same analysis while one runs gets the running task. Beyond that a user may have two tasks running, the server sixteen; past the limit the call returns an error result that says to wait or use the quick depth.
+- A task lives ten minutes from its creation, finished or not. Then it is removed, result included; a user keeps at most four finished results.
+- A failure of the tool (a private library) is a completed task whose result has `isError`, as the same call would have returned inline. Only a failure of the server itself is a failed task.
+- Task state is in process memory. A restart loses running tasks, and `tasks/get` for a lost id returns the same not-found error as for an expired one, which tells the client to call the tool again. Several server processes behind one address would each see only their own tasks; a deployment like that needs sticky routing or should not declare the extension.
 
 Tasks are not used anywhere else. Making every tool a task would add polling latency for no benefit.
 
@@ -287,8 +312,12 @@ Three views where a picture beats a paragraph:
 
 Views are single self-contained HTML files with inline vanilla JavaScript that speak the Apps `postMessage` protocol directly, embedded in the binary. No build step, no JavaScript dependencies. Artwork loads from Steam's CDN, declared in the resource's CSP metadata.
 
-- With the extension: tools carry `_meta.ui.resourceUri`; the host renders the view from the same `structuredContent` the model sees.
-- Without it: the tool result is unchanged. The text and structured content are always complete, so the UI is purely additive.
+- With the extension: the host renders the view from the same `structuredContent` the model sees, the three `ui://` resources appear in `resources/list`, and the tool's text starts with one sentence telling the model that the user is looking at a view. The rest of the text stays complete, because the model does not see the view.
+- Without it: the tool result is the plain one. The text and structured content are always complete, so the UI is purely additive.
+
+What is advertised to whom follows from the stateless protocol: `tools/list` is the same for every client and cached publicly, so the three tools always carry `_meta.ui.resourceUri` (and the older flat key). A client that does not know the key ignores it. The views are listed in `resources/list` only for a client that declared the extension, so that other clients do not offer three HTML files as attachable context; they can be read by URI either way. Each view is served as `text/html;profile=mcp-app` with its CSP and border preference on the content item.
+
+A test holds the views to the server: the tools a view calls exist and are the ones its manifest declares, the arguments it sends are accepted, and the samples it is developed against validate against the tools' output schemas.
 
 ## 9. Operations
 

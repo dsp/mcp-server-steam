@@ -9,21 +9,22 @@ use std::process::{Command, Output, Stdio};
 const USER: &str = "76561197960287930";
 const STEAM_KEY: &str = "0123456789ABCDEF0123456789ABCDEF";
 const TOKEN: &str = "cli-test-token-0123456789abcdef0123456789abcdef";
+const PUBLIC_URL: &str = "https://steam.example.com";
 
 type Args = &'static [&'static str];
 type Env = &'static [(&'static str, &'static str)];
 
-/// Runs the binary with exactly the given environment.
+/// Runs the binary with exactly the given environment, and a data
+/// directory of its own that is removed afterwards: a shared one would
+/// carry a database from one run, or one branch, into the next.
 fn run(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let data_dir = tempfile::tempdir().expect("a temporary directory");
     Command::new(env!("CARGO_BIN_EXE_mcp-server-steam"))
         .args(args)
         .env_clear()
         .envs(env.iter().copied())
         // A data directory must be derivable without HOME.
-        .env(
-            "STEAM_MCP_DATA_DIR",
-            std::env::temp_dir().join("mcp-server-steam-cli-test"),
-        )
+        .env("STEAM_MCP_DATA_DIR", data_dir.path())
         .stdin(Stdio::null())
         .output()
         .expect("the binary runs")
@@ -76,16 +77,21 @@ fn help_is_the_documentation() {
         "MCP_AUTH_TOKENS",
         "/mcp",
         "/healthz",
+        "oauth",
+        "--allowed-steam-id",
+        "[env: STEAM_ALLOWED_IDS",
+        "--oauth-public",
+        "[env: MCP_OAUTH_PUBLIC",
+        "--client-ip-header",
+        "[env: MCP_CLIENT_IP_HEADER",
+        "--max-connections",
+        "reverse proxy that terminates TLS",
     ] {
         assert!(
             help.contains(needle),
             "http --help lacks `{needle}`:\n{help}"
         );
     }
-    assert!(
-        !help.contains("oauth"),
-        "modes that do not exist are not advertised"
-    );
 
     let version = run(&["--version"], &[]);
     assert_eq!(
@@ -96,7 +102,7 @@ fn help_is_the_documentation() {
 
 #[test]
 fn configuration_errors_are_precise() {
-    let cases: [(Args, Env, &str); 9] = [
+    let cases: [(Args, Env, &str); 19] = [
         (&[], &[], "STEAM_ID is not set"),
         (&[], &[("STEAM_ID", "12345")], "17-digit steamid64"),
         (
@@ -125,9 +131,83 @@ fn configuration_errors_are_precise() {
             "MCP_AUTH_TOKENS is set but --auth is `none`",
         ),
         (
-            &["http", "--auth", "oauth"],
+            &["http", "--auth", "saml"],
             &[("STEAM_ID", USER)],
-            "invalid value 'oauth'",
+            "invalid value 'saml'",
+        ),
+        // A public URL means outside traffic arrives, whatever the listen
+        // address says.
+        (
+            &["http", "--public-url", "https://steam.example.com"],
+            &[("STEAM_ID", USER)],
+            "refusing to serve without authentication behind --public-url",
+        ),
+        (
+            &["http", "--auth", "oauth"],
+            &[("STEAM_ID", USER), ("STEAM_API_KEY", STEAM_KEY)],
+            "--auth oauth needs --public-url",
+        ),
+        (
+            &["http", "--auth", "oauth"],
+            &[
+                ("STEAM_ID", USER),
+                ("STEAM_API_KEY", STEAM_KEY),
+                ("MCP_PUBLIC_URL", "http://steam.example.com"),
+            ],
+            "must use https for --auth oauth",
+        ),
+        (
+            &["http", "--auth", "oauth"],
+            &[
+                ("STEAM_ID", USER),
+                ("STEAM_API_KEY", STEAM_KEY),
+                ("MCP_PUBLIC_URL", "https://example.com/steam"),
+            ],
+            "no path",
+        ),
+        (
+            &["http", "--auth", "oauth", "--public-url", PUBLIC_URL],
+            &[("STEAM_ID", USER)],
+            "--auth oauth needs STEAM_API_KEY",
+        ),
+        // Neither an allow-list nor the public flag: no default.
+        (
+            &["http", "--auth", "oauth", "--public-url", PUBLIC_URL],
+            &[("STEAM_API_KEY", STEAM_KEY)],
+            "--auth oauth needs to know who may sign in",
+        ),
+        // Both: a contradiction, not a union.
+        (
+            &["http", "--auth", "oauth", "--public-url", PUBLIC_URL],
+            &[
+                ("STEAM_API_KEY", STEAM_KEY),
+                ("STEAM_ALLOWED_IDS", USER),
+                ("MCP_OAUTH_PUBLIC", "1"),
+            ],
+            "--oauth-public opens sign-in to every Steam account, but STEAM_ALLOWED_IDS",
+        ),
+        (
+            &[
+                "http",
+                "--auth",
+                "oauth",
+                "--public-url",
+                PUBLIC_URL,
+                "--oauth-public",
+            ],
+            &[("STEAM_API_KEY", STEAM_KEY), ("STEAM_ID", USER)],
+            "but STEAM_ID",
+        ),
+        (
+            &["http", "--auth", "oauth", "--public-url", PUBLIC_URL],
+            &[("STEAM_API_KEY", STEAM_KEY), ("STEAM_ALLOWED_IDS", "gabe")],
+            "--allowed-steam-id",
+        ),
+        // An allow-list nobody enforces is refused instead of ignored.
+        (
+            &["http"],
+            &[("STEAM_ID", USER), ("STEAM_ALLOWED_IDS", USER)],
+            "only has an effect with --auth oauth",
         ),
         (
             &["http", "--public-url", "steam.example.com/mcp"],
@@ -150,6 +230,10 @@ fn configuration_errors_are_precise() {
         );
         assert!(
             !message.contains(TOKEN),
+            "secrets are not echoed:\n{message}"
+        );
+        assert!(
+            !message.contains(STEAM_KEY),
             "secrets are not echoed:\n{message}"
         );
     }

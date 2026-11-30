@@ -86,6 +86,8 @@ type Failure = Box<dyn Fn() -> Error + Send + Sync>;
 struct Script {
     failure: Option<Failure>,
     delay: Option<Duration>,
+    full_analysis_delay: Option<Duration>,
+    taste_profile: Option<TasteProfile>,
     search_results: Option<Vec<GameCard>>,
     calls: Vec<(SteamId, StubCall)>,
     answered: usize,
@@ -125,6 +127,18 @@ impl StubAdvisor {
         self.script().delay = Some(delay);
     }
 
+    /// Makes a full taste analysis take this long after its first progress
+    /// report, while quick ones stay instant: a large, uncached library.
+    pub fn stall_full_analysis(&self, delay: Duration) {
+        self.script().full_analysis_delay = Some(delay);
+    }
+
+    /// Replaces the taste profile returned at every depth. By default it is
+    /// [`fixtures::taste_profile`], a quick profile of a large library.
+    pub fn set_taste_profile(&self, profile: TasteProfile) {
+        self.script().taste_profile = Some(profile);
+    }
+
     /// Replaces what store search returns, whatever the term. By default it
     /// returns Hades and Hades II.
     pub fn set_search_results(&self, results: Vec<GameCard>) {
@@ -147,7 +161,9 @@ impl StubAdvisor {
         self.script().answered
     }
 
-    async fn enter(&self, user: SteamId, call: StubCall) -> Result<()> {
+    /// Records a call, waits as scripted and returns the scripted failure,
+    /// without counting the call as answered yet.
+    async fn arrive(&self, user: SteamId, call: StubCall) -> Option<Error> {
         let (delay, failure) = {
             let mut script = self.script();
             script.calls.push((user, call));
@@ -156,8 +172,17 @@ impl StubAdvisor {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        failure
+    }
+
+    fn leave(&self, failure: Option<Error>) -> Result<()> {
         self.script().answered += 1;
         failure.map_or(Ok(()), Err)
+    }
+
+    async fn enter(&self, user: SteamId, call: StubCall) -> Result<()> {
+        let failure = self.arrive(user, call).await;
+        self.leave(failure)
     }
 }
 
@@ -199,11 +224,23 @@ impl Advisor for StubAdvisor {
         depth: AnalysisDepth,
         progress: &dyn ProgressSink,
     ) -> Result<TasteProfile> {
-        self.enter(user, StubCall::TasteProfile(depth)).await?;
+        let failure = self.arrive(user, StubCall::TasteProfile(depth)).await;
+        if failure.is_some() {
+            return self.leave(failure).map(|()| fixtures::taste_profile());
+        }
         progress.report(1, 3, "Loading library");
+        let stall = match depth {
+            AnalysisDepth::Full => self.script().full_analysis_delay,
+            AnalysisDepth::Quick => None,
+        };
+        if let Some(delay) = stall {
+            tokio::time::sleep(delay).await;
+        }
+        self.leave(None)?;
         progress.report(2, 3, "Fetching store data");
         progress.report(3, 3, "Scoring traits");
-        Ok(fixtures::taste_profile())
+        let scripted = self.script().taste_profile.clone();
+        Ok(scripted.unwrap_or_else(fixtures::taste_profile))
     }
 
     async fn search_games(&self, user: SteamId, term: &str, limit: usize) -> Result<Vec<GameCard>> {

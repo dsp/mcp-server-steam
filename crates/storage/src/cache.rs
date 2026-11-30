@@ -4,11 +4,25 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use rusqlite::{Connection, params, params_from_iter};
-use steam_mcp_core::Result;
 use steam_mcp_core::model::UnixSeconds;
 use steam_mcp_core::ports::{CacheEntry, KeyValueCache};
+use steam_mcp_core::{Error, Result};
 
+use crate::auth::PURGE_BATCH_ROWS;
 use crate::db::{Database, DbResult};
+
+/// How long [`Database::purge_all`] keeps an expired cache entry: a week.
+/// Expired entries are what the Steam clients fall back to while Steam is
+/// unreachable, so they are worth keeping for a while, but not forever.
+pub const DEFAULT_CACHE_PURGE_GRACE_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// Longest cache namespace or key, in bytes. Keys are built from app ids
+/// and locale codes; nothing legitimate comes near this.
+pub const MAX_CACHE_KEY_BYTES: usize = 256;
+
+/// Largest cached document, in bytes (4 MiB). The largest legitimate one
+/// is a tag dictionary of some tens of kilobytes.
+pub const MAX_CACHE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Keys per `IN (...)` list. SQLite caps the number of bound parameters in
 /// one statement (999 in older builds, 32766 in current ones); staying well
@@ -39,6 +53,44 @@ impl SqliteCache {
 fn expiry(now: UnixSeconds, ttl_seconds: u64) -> UnixSeconds {
     now.saturating_add_unsigned(ttl_seconds)
 }
+
+/// Refuses entries of absurd size, so that a caller's bug or a hostile
+/// upstream cannot make the shared file grow without bound.
+fn check_size(namespace: &str, key: &str, value: &str) -> Result<()> {
+    if namespace.len() > MAX_CACHE_KEY_BYTES || key.len() > MAX_CACHE_KEY_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "a cache key is longer than {MAX_CACHE_KEY_BYTES} bytes"
+        )));
+    }
+    if value.len() > MAX_CACHE_VALUE_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "a cached value is larger than {MAX_CACHE_VALUE_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Deletes up to `limit` entries that expired at or before `cutoff`,
+/// found through the index on `expires_at`.
+pub(crate) fn purge_in(
+    connection: &Connection,
+    cutoff: UnixSeconds,
+    limit: usize,
+) -> DbResult<u64> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let removed = connection
+        .prepare_cached(PURGE_ENTRIES)?
+        .execute(params![cutoff, limit])?;
+    Ok(removed as u64)
+}
+
+// Cutoff as ?1, row limit as ?2. A test checks that the plan uses the
+// index on `expires_at`.
+const PURGE_ENTRIES: &str = "DELETE FROM cache WHERE (namespace, key) IN (
+     SELECT namespace, key FROM cache WHERE expires_at <= ?1 LIMIT ?2)";
+
+#[cfg(test)]
+pub(crate) const PURGE_STATEMENTS: &[&str] = &[PURGE_ENTRIES];
 
 fn select_chunk(
     connection: &Connection,
@@ -128,6 +180,7 @@ impl KeyValueCache for SqliteCache {
     }
 
     async fn put(&self, namespace: &str, key: &str, value: &str, ttl_seconds: u64) -> Result<()> {
+        check_size(namespace, key, value)?;
         let namespace = namespace.to_owned();
         let key = key.to_owned();
         let value = value.to_owned();
@@ -155,6 +208,9 @@ impl KeyValueCache for SqliteCache {
         if entries.is_empty() {
             return Ok(());
         }
+        for (key, value) in entries {
+            check_size(namespace, key, value)?;
+        }
         let namespace = namespace.to_owned();
         let entries = entries.to_vec();
         let now = self.db.now();
@@ -172,14 +228,13 @@ impl KeyValueCache for SqliteCache {
             .await
     }
 
+    /// Removes at most [`PURGE_BATCH_ROWS`] entries per call; a result
+    /// of that size means more may be waiting.
     async fn purge_expired(&self, grace_seconds: u64) -> Result<u64> {
         let cutoff = self.db.now().saturating_sub_unsigned(grace_seconds);
         self.db
             .write("purge cache", move |tx| {
-                let removed = tx
-                    .prepare_cached("DELETE FROM cache WHERE expires_at <= ?1")?
-                    .execute([cutoff])?;
-                Ok(removed as u64)
+                purge_in(tx, cutoff, PURGE_BATCH_ROWS)
             })
             .await
     }

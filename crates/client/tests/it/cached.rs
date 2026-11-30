@@ -1,11 +1,15 @@
 //! The caching decorators, over the core crate's in-memory fakes.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use steam_mcp_client::{CachedCatalog, CachedPlayerData, CachedPriceHistory};
+use steam_mcp_client::{
+    AppLookup, AppPage, AppSource, Availability, CachedCatalog, CachedPlayerData,
+    CachedPriceHistory,
+};
 use steam_mcp_core::model::{
     AchievementProgress, FeaturedLists, OwnedGame, PlayerSummary, PriceHistory, PricePoint, Region,
     SearchHit, StoreApp, WishlistItem,
@@ -27,6 +31,7 @@ const HOUR: i64 = 3600;
 #[derive(Clone, Copy)]
 enum Outage {
     Throttled,
+    Down,
     BadRequest,
 }
 
@@ -37,8 +42,144 @@ impl Outage {
                 service: "Fake",
                 retry_after: None,
             },
+            Outage::Down => Error::Upstream {
+                service: "Fake",
+                status: None,
+                message: "connection refused".to_owned(),
+            },
             Outage::BadRequest => Error::InvalidInput("bad".to_owned()),
         }
+    }
+}
+
+/// A working cache that records everything written to it.
+struct Recording {
+    inner: InMemoryCache<Arc<FixedClock>>,
+    written: Mutex<Vec<(String, String, String)>>,
+}
+
+impl Recording {
+    fn new(clock: Arc<FixedClock>) -> Arc<Self> {
+        Arc::new(Recording {
+            inner: InMemoryCache::new(clock),
+            written: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Every (namespace, key, value) written so far.
+    fn written(&self) -> Vec<(String, String, String)> {
+        self.written.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl KeyValueCache for Recording {
+    async fn get(&self, namespace: &str, key: &str) -> Result<Option<CacheEntry>> {
+        self.inner.get(namespace, key).await
+    }
+
+    async fn get_many(
+        &self,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<Vec<(String, CacheEntry)>> {
+        self.inner.get_many(namespace, keys).await
+    }
+
+    async fn put(&self, namespace: &str, key: &str, value: &str, ttl: u64) -> Result<()> {
+        self.written
+            .lock()
+            .unwrap()
+            .push((namespace.to_owned(), key.to_owned(), value.to_owned()));
+        self.inner.put(namespace, key, value, ttl).await
+    }
+
+    async fn put_many(
+        &self,
+        namespace: &str,
+        entries: &[(String, String)],
+        ttl: u64,
+    ) -> Result<()> {
+        for (key, value) in entries {
+            self.put(namespace, key, value, ttl).await?;
+        }
+        Ok(())
+    }
+
+    async fn purge_expired(&self, grace: u64) -> Result<u64> {
+        self.inner.purge_expired(grace).await
+    }
+}
+
+/// A store that can say, per app, that it could not look it up: what the
+/// real store reports when a batch fails for more apps than the per-app
+/// fallback may serve.
+#[derive(Default)]
+struct PartlyDown {
+    steam: FakeSteam,
+    unreachable: Mutex<HashSet<AppId>>,
+    asked: Mutex<Vec<Vec<u32>>>,
+    availability: Mutex<Availability>,
+}
+
+impl PartlyDown {
+    fn outage() -> Error {
+        Error::Upstream {
+            service: "Fake",
+            status: Some(503),
+            message: "busy".to_owned(),
+        }
+    }
+
+    fn asked(&self) -> Vec<Vec<u32>> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl AppSource for PartlyDown {
+    async fn lookup(&self, ids: &[AppId], region: &Region) -> Result<AppLookup> {
+        let mut asked: Vec<u32> = ids.iter().map(|id| id.0).collect();
+        asked.sort_unstable();
+        self.asked.lock().unwrap().push(asked);
+
+        let unreachable = self.unreachable.lock().unwrap().clone();
+        let (unresolved, reachable): (Vec<AppId>, Vec<AppId>) =
+            ids.iter().partition(|id| unreachable.contains(id));
+        let found = self.steam.apps(&reachable, region).await?;
+        let availability = *self.availability.lock().unwrap();
+        Ok(AppLookup {
+            missing: reachable
+                .iter()
+                .copied()
+                .filter(|id| found.iter().all(|app| app.app_id != *id))
+                .collect(),
+            found: found
+                .into_iter()
+                .map(|app| AppPage { app, availability })
+                .collect(),
+            failure: (!unresolved.is_empty()).then(Self::outage),
+            unresolved,
+        })
+    }
+}
+
+#[async_trait]
+impl Catalog for PartlyDown {
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+        let lookup = self.lookup(ids, region).await?;
+        match lookup.failure {
+            Some(error) => Err(error),
+            None => Ok(lookup.found.into_iter().map(|page| page.app).collect()),
+        }
+    }
+
+    async fn search(&self, term: &str, region: &Region, limit: usize) -> Result<Vec<SearchHit>> {
+        self.steam.search(term, region, limit).await
+    }
+
+    async fn featured(&self, region: &Region) -> Result<FeaturedLists> {
+        self.steam.featured(region).await
     }
 }
 
@@ -304,7 +445,7 @@ async fn store_pages_are_cached_per_country_and_language() {
 }
 
 #[tokio::test]
-async fn unknown_apps_are_remembered_but_only_briefly() {
+async fn apps_the_store_has_no_page_for_are_remembered_like_pages() {
     let rig = Rig::with_games();
     let catalog = rig.catalog();
 
@@ -318,15 +459,21 @@ async fn unknown_apps_are_remembered_but_only_briefly() {
     );
     assert_eq!(rig.upstream.apps_asked(), [vec![404]]);
 
-    // The app gets listed; the negative entry expires well before a
-    // positive one would.
+    // The app gets listed. A delisted game sits in a library for good, so
+    // the answer is kept as long as a page: asked again after an hour.
     rig.upstream
         .steam
         .apps
         .lock()
         .unwrap()
         .insert(AppId(404), store_app(404, "Late Arrival", &[]));
-    rig.clock.advance(15 * 60);
+    rig.clock.advance(HOUR - 1);
+    assert_eq!(
+        catalog.app(AppId(404), &us()).await.expect("answered"),
+        None
+    );
+    assert_eq!(rig.upstream.apps_asked().len(), 1);
+    rig.clock.advance(1);
     let app = catalog.app(AppId(404), &us()).await.expect("answered");
     assert_eq!(app.expect("now listed").name, "Late Arrival");
 }
@@ -355,6 +502,179 @@ async fn stale_pages_are_served_while_the_store_is_down() {
         .insert(AppId(1), store_app(1, "Hades II", &[]));
     let fresh = catalog.apps(&ids(&[1]), &us()).await.expect("apps");
     assert_eq!(fresh[0].name, "Hades II");
+}
+
+/// A page may be served past its freshness while the store is down, but
+/// not forever, and a price much sooner stops being worth showing than a
+/// description does: a sale ends, and advice to buy at last week's price
+/// is wrong advice.
+#[tokio::test]
+async fn stale_pages_are_served_for_a_week_and_their_prices_for_a_day() {
+    let rig = Rig::with_games();
+    let catalog = rig.catalog();
+    let fresh = catalog.lookup(&ids(&[1]), &us()).await.expect("lookup");
+    assert_eq!(fresh.found.len(), 1);
+    assert!(!fresh.found[0].stale);
+    assert_eq!(fresh.found[0].fetched_at, START);
+    assert!(fresh.failure.is_none());
+
+    rig.upstream.fail(Outage::Down);
+
+    // Two hours old: served, marked stale, with its price and its age.
+    rig.clock.set(START + 2 * HOUR);
+    let lookup = catalog.lookup(&ids(&[1]), &us()).await.expect("lookup");
+    assert!(lookup.found[0].stale);
+    assert_eq!(lookup.found[0].fetched_at, START);
+    assert!(lookup.found[0].page.app.price.is_some());
+    assert!(lookup.unresolved.is_empty());
+    assert!(lookup.failure.is_some(), "the caller is told why");
+
+    // A day old: still with its price. One second more: without.
+    rig.clock.set(START + 24 * HOUR);
+    let apps = catalog.apps(&ids(&[1]), &us()).await.expect("stale");
+    assert!(apps[0].price.is_some());
+    rig.clock.set(START + 24 * HOUR + 1);
+    let apps = catalog.apps(&ids(&[1]), &us()).await.expect("stale");
+    assert_eq!(apps[0].name, "Hades");
+    assert_eq!(apps[0].price, None, "a day-old price is not shown");
+    let lookup = catalog.lookup(&ids(&[1]), &us()).await.expect("lookup");
+    assert!(lookup.found[0].stale);
+    assert_eq!(lookup.found[0].page.app.price, None);
+
+    // A week old: still served. One second more: not at all, and the
+    // app is "not looked up", never "does not exist".
+    rig.clock.set(START + 7 * 24 * HOUR);
+    assert_eq!(
+        catalog.apps(&ids(&[1]), &us()).await.expect("stale").len(),
+        1
+    );
+    rig.clock.set(START + 7 * 24 * HOUR + 1);
+    let lookup = catalog.lookup(&ids(&[1]), &us()).await.expect("lookup");
+    assert!(lookup.found.is_empty());
+    assert!(lookup.missing.is_empty());
+    assert_eq!(lookup.unresolved, ids(&[1]));
+    assert!(catalog.apps(&ids(&[1]), &us()).await.is_err());
+    assert!(catalog.app(AppId(1), &us()).await.is_err());
+
+    // The stored price itself was never altered: recovery is not needed
+    // to see it again within the day.
+    rig.clock.set(START + 3 * HOUR);
+    let apps = catalog.apps(&ids(&[1]), &us()).await.expect("stale");
+    assert!(apps[0].price.is_some());
+}
+
+/// The apps a store could not look up are not apps without a page. They
+/// are reported apart, never written to the cache, and asked about again
+/// on the next call.
+#[tokio::test]
+async fn apps_that_were_not_looked_up_are_never_remembered_as_missing() {
+    let store = Arc::new(PartlyDown {
+        steam: FakeSteam::new().with_apps(vec![
+            store_app(1, "Hades", &[]),
+            store_app(2, "Celeste", &[]),
+            store_app(9, "Portal", &[]),
+        ]),
+        ..PartlyDown::default()
+    });
+    store.unreachable.lock().unwrap().extend(ids(&[2, 9]));
+    let clock = Arc::new(FixedClock::new(START));
+    let cache = Recording::new(clock.clone());
+    let catalog = CachedCatalog::over(store.clone(), cache.clone(), clock.clone());
+
+    let lookup = catalog
+        .lookup(&ids(&[1, 2, 9, 404]), &us())
+        .await
+        .expect("lookup");
+    assert_eq!(lookup.found.len(), 1);
+    assert_eq!(lookup.found[0].page.app.name, "Hades");
+    assert_eq!(lookup.missing, ids(&[404]));
+    let mut unresolved = lookup.unresolved.clone();
+    unresolved.sort();
+    assert_eq!(unresolved, ids(&[2, 9]));
+    assert!(matches!(
+        lookup.failure,
+        Some(Error::Upstream {
+            status: Some(503),
+            ..
+        })
+    ));
+
+    // Only what the store answered was written.
+    let mut written: Vec<(String, String)> = cache
+        .written()
+        .into_iter()
+        .map(|(namespace, key, _)| (namespace, key))
+        .collect();
+    written.sort();
+    assert_eq!(
+        written,
+        [
+            ("steam.app.v2".to_owned(), "1:US:english".to_owned()),
+            ("steam.app.v2".to_owned(), "404:US:english".to_owned()),
+        ]
+    );
+
+    // Through the port: a partial answer for the batch, and for a single
+    // app an error, not "no such app".
+    let apps = catalog
+        .apps(&ids(&[1, 2, 9, 404]), &us())
+        .await
+        .expect("partial");
+    assert_eq!(sorted_ids(&apps), [1]);
+    assert!(catalog.app(AppId(2), &us()).await.is_err());
+    assert_eq!(
+        catalog.app(AppId(404), &us()).await.expect("answered"),
+        None
+    );
+
+    // Each of those calls asked the store again, and only for the apps
+    // it had not answered for.
+    assert_eq!(store.asked(), [vec![1, 2, 9, 404], vec![2, 9], vec![2]]);
+
+    // The store recovers: the apps turn out to exist.
+    store.unreachable.lock().unwrap().clear();
+    let lookup = catalog
+        .lookup(&ids(&[1, 2, 9, 404]), &us())
+        .await
+        .expect("lookup");
+    assert_eq!(lookup.found.len(), 3);
+    assert_eq!(lookup.missing, ids(&[404]));
+    assert!(lookup.unresolved.is_empty());
+    assert!(lookup.failure.is_none());
+}
+
+/// What the store said about a page's availability is kept in the cache
+/// with the page and comes back with it.
+#[tokio::test]
+async fn availability_is_cached_with_the_page() {
+    let store = Arc::new(PartlyDown {
+        steam: FakeSteam::new().with_apps(vec![store_app(1, "Region Locked", &[])]),
+        ..PartlyDown::default()
+    });
+    let locked = Availability {
+        visible: Some(false),
+        restricted_in_country: true,
+    };
+    *store.availability.lock().unwrap() = locked;
+    let clock = Arc::new(FixedClock::new(START));
+    let cache = Recording::new(clock.clone());
+    let catalog = CachedCatalog::over(store.clone(), cache.clone(), clock.clone());
+
+    for _ in 0..2 {
+        let lookup = catalog.lookup(&ids(&[1]), &us()).await.expect("lookup");
+        assert_eq!(lookup.found[0].page.availability, locked);
+    }
+    assert_eq!(
+        store.asked().len(),
+        1,
+        "the second answer came from the cache"
+    );
+    let (_, _, value) = &cache.written()[0];
+    let stored: serde_json::Value = serde_json::from_str(value).expect("json");
+    assert_eq!(
+        stored["page"]["availability"],
+        serde_json::json!({"visible": false, "restricted_in_country": true})
+    );
 }
 
 #[tokio::test]
@@ -394,9 +714,11 @@ async fn a_bad_request_is_not_papered_over_with_stale_data() {
     let catalog = rig.catalog();
     catalog.apps(&ids(&[1]), &us()).await.expect("apps");
     catalog.search("hades", &us(), 5).await.expect("search");
+    let before = rig.upstream.calls();
 
     rig.clock.advance(2 * HOUR);
     rig.upstream.fail(Outage::BadRequest);
+    assert_eq!(rig.upstream.calls(), before);
     assert!(matches!(
         catalog.apps(&ids(&[1]), &us()).await,
         Err(Error::InvalidInput(_))
@@ -412,7 +734,12 @@ async fn entries_that_no_longer_parse_are_fetched_again() {
     let rig = Rig::with_games();
     // What an older release with a different model might have left behind.
     rig.cache
-        .put("steam.app.v1", "1:US:english", r#"{"app_id": "one"}"#, 3600)
+        .put(
+            "steam.app.v2",
+            "1:US:english",
+            r#"{"page": {"app_id": "one"}}"#,
+            3600,
+        )
         .await
         .expect("put");
 
@@ -431,22 +758,38 @@ async fn store_pages_are_stored_under_a_versioned_namespace() {
 
     let known = rig
         .cache
-        .get("steam.app.v1", "1:US:english")
+        .get("steam.app.v2", "1:US:english")
         .await
         .expect("get")
         .expect("stored");
-    let app: StoreApp = serde_json::from_str(&known.value).expect("a store page");
+    let stored: serde_json::Value = serde_json::from_str(&known.value).expect("json");
+    let app: StoreApp =
+        serde_json::from_value(stored["page"]["app"].clone()).expect("a store page");
     assert_eq!(app.name, "Hades");
+    // The store's availability flags are kept next to the page.
+    assert_eq!(
+        stored["page"]["availability"],
+        serde_json::json!({"visible": null, "restricted_in_country": false})
+    );
+    assert_eq!(known.stored_at, START, "the fetch time is the entry's");
     assert_eq!(known.expires_at - known.stored_at, HOUR);
 
     let unknown = rig
         .cache
-        .get("steam.app.v1", "404:US:english")
+        .get("steam.app.v2", "404:US:english")
         .await
         .expect("get")
         .expect("stored");
-    assert_eq!(unknown.value, "null");
-    assert_eq!(unknown.expires_at - unknown.stored_at, 15 * 60);
+    assert_eq!(unknown.value, r#"{"page":null}"#);
+    assert_eq!(unknown.expires_at - unknown.stored_at, HOUR);
+
+    // Entries of the previous format are not read as anything.
+    rig.cache
+        .put("steam.app.v2", "2:US:english", "null", 3_600)
+        .await
+        .expect("put");
+    let apps = rig.catalog().apps(&ids(&[2]), &us()).await.expect("apps");
+    assert_eq!(apps[0].name, "Celeste");
 }
 
 #[tokio::test]
@@ -468,7 +811,8 @@ async fn a_broken_cache_costs_speed_not_answers() {
         );
         catalog.featured(&us()).await.expect("featured");
     }
-    assert_eq!(upstream.calls(), 6, "every call went upstream");
+    // Search results live in process memory, not in the broken cache.
+    assert_eq!(upstream.calls(), 5, "every other call went upstream");
 
     let history = CachedPriceHistory::new(upstream.clone(), Arc::new(BrokenCache), clock);
     assert_eq!(
@@ -481,9 +825,10 @@ async fn a_broken_cache_costs_speed_not_answers() {
 }
 
 #[tokio::test]
-async fn search_results_are_cached_per_query() {
+async fn search_results_are_remembered_in_memory_and_never_written_down() {
     let rig = Rig::with_games();
-    let catalog = rig.catalog();
+    let cache = Recording::new(rig.clock.clone());
+    let catalog = CachedCatalog::new(rig.upstream.clone(), cache.clone(), rig.clock.clone());
 
     let hits = catalog.search("hades", &us(), 5).await.expect("search");
     assert_eq!(hits.len(), 1);
@@ -502,11 +847,39 @@ async fn search_results_are_cached_per_query() {
     catalog.search("hades", &us(), 5).await.expect("search");
     assert_eq!(rig.upstream.calls(), 5, "expired after fifteen minutes");
 
+    // Nothing a user typed is ever written to the shared, persistent
+    // cache: not as a key, not as a value, under no namespace.
+    assert_eq!(cache.written(), [], "a search wrote to the durable cache");
+
+    // What is written for the pages a search leads to is keyed by app
+    // id, country and language, and by nothing else.
+    catalog.apps(&ids(&[1, 404]), &us()).await.expect("apps");
+    catalog.featured(&us()).await.expect("featured");
+    for (namespace, key, value) in cache.written() {
+        let allowed = match namespace.as_str() {
+            "steam.app.v2" => ["1:US:english", "404:US:english"].contains(&key.as_str()),
+            "steam.featured.v2" => key == "US:english",
+            _ => false,
+        };
+        assert!(allowed, "{namespace} {key}");
+        assert!(!value.to_lowercase().contains("celeste"), "{value}");
+    }
+
+    // So there is no stale copy to fall back on either.
     rig.clock.advance(HOUR);
     rig.upstream.fail(Outage::Throttled);
-    let stale = catalog.search("hades", &us(), 5).await.expect("stale");
-    assert_eq!(stale, hits);
+    assert!(catalog.search("hades", &us(), 5).await.is_err());
     assert!(catalog.search("never searched", &us(), 5).await.is_err());
+
+    // Terms that could never be searched are refused before anything is
+    // remembered or sent.
+    rig.upstream.recover();
+    let before = rig.upstream.calls();
+    for term in ["", " \u{200b} ", &"x".repeat(201)] {
+        let err = catalog.search(term, &us(), 5).await.expect_err("refused");
+        assert!(matches!(err, Error::InvalidInput(_)), "{term:?}: {err:?}");
+    }
+    assert_eq!(rig.upstream.calls(), before);
 }
 
 #[tokio::test]
@@ -527,6 +900,12 @@ async fn featured_lists_are_cached_and_served_stale() {
     rig.upstream.fail(Outage::Throttled);
     assert_eq!(catalog.featured(&us()).await.expect("stale"), lists);
     assert!(catalog.featured(&region("JP", "japanese")).await.is_err());
+
+    // For a week, and no longer.
+    rig.clock.set(START + 7 * 24 * HOUR);
+    assert_eq!(catalog.featured(&us()).await.expect("stale"), lists);
+    rig.clock.advance(1);
+    assert!(catalog.featured(&us()).await.is_err());
 }
 
 fn history() -> PriceHistory {
@@ -581,11 +960,15 @@ async fn price_history_is_cached_for_six_hours_per_country() {
         .expect("history");
     assert_eq!(rig.upstream.calls(), 3);
 
+    // Prices are served stale for a day after they were fetched, and no
+    // longer: an old "lowest price ever" is worse than none.
     rig.clock.advance(24 * HOUR);
     rig.upstream.fail(Outage::Throttled);
     let stale = cached.price_history(AppId(1), &us()).await.expect("stale");
     assert_eq!(stale, Some(history()));
     assert!(cached.price_history(AppId(2), &us()).await.is_err());
+    rig.clock.advance(1);
+    assert!(cached.price_history(AppId(1), &us()).await.is_err());
 }
 
 #[tokio::test]
@@ -714,19 +1097,62 @@ async fn account_data_is_never_shared_between_users() {
 }
 
 #[tokio::test]
-async fn a_private_profile_is_asked_again_right_away() {
+async fn a_private_profile_is_remembered_for_a_minute() {
     let rig = players_rig();
     let players = rig.players();
     rig.upstream.steam.make_private(test_user());
 
-    for _ in 0..2 {
+    // A tool that is called again and again for a private profile asks
+    // Steam once, not every time.
+    for _ in 0..5 {
         let err = players.owned_games(test_user()).await.expect_err("private");
         assert!(matches!(err, Error::PrivateProfile));
     }
-    assert_eq!(rig.upstream.calls(), 2, "errors are not remembered");
+    assert_eq!(rig.upstream.calls(), 1, "the answer is remembered");
 
-    // The user fixes their privacy settings and retries.
+    // Per kind of data: the wishlist has its own answer, asked once too.
+    for _ in 0..3 {
+        let err = players.wishlist(test_user()).await.expect_err("private");
+        assert!(matches!(err, Error::PrivateProfile));
+    }
+    assert_eq!(rig.upstream.calls(), 2);
+
+    // Per account: nobody else is affected.
+    assert_eq!(
+        players
+            .owned_games(other_user())
+            .await
+            .expect("library")
+            .len(),
+        1
+    );
+
+    // The user fixes their privacy settings; within the minute the old
+    // answer still stands, after it the library is read.
     rig.upstream.steam.private.lock().unwrap().clear();
+    rig.clock.advance(59);
+    assert!(players.owned_games(test_user()).await.is_err());
+    rig.clock.advance(1);
+    assert_eq!(
+        players
+            .owned_games(test_user())
+            .await
+            .expect("library")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn other_errors_about_an_account_are_never_remembered() {
+    let rig = players_rig();
+    let players = rig.players();
+    rig.upstream.fail(Outage::Down);
+    for _ in 0..2 {
+        assert!(players.owned_games(test_user()).await.is_err());
+    }
+    assert_eq!(rig.upstream.calls(), 2, "an outage is asked about again");
+    rig.upstream.recover();
     assert_eq!(
         players
             .owned_games(test_user())

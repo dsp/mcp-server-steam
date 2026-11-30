@@ -1344,6 +1344,7 @@ dependencies = [
  "clap",
  "dirs",
  "futures-util",
+ "getrandom 0.4.3",
  "http",
  "jiff",
  "jsonschema",

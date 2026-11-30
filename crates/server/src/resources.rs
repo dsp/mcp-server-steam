@@ -157,8 +157,15 @@ pub(crate) async fn read(
         .with_cache_scope(CacheScope::Private))
 }
 
+/// A JSON resource: the same data a tool returns as structured output,
+/// with the same cap on the length of any one string.
 fn json<T: Serialize>(uri: &str, value: &T) -> Result<ResourceContents, ErrorData> {
-    let text = serde_json::to_string(value).map_err(|error| {
+    let encoded = serde_json::to_value(value).and_then(|mut value| {
+        crate::schema::drop_nulls(&mut value);
+        render::cap_lengths(&mut value);
+        serde_json::to_string(&value)
+    });
+    let text = encoded.map_err(|error| {
         tracing::error!(uri, %error, "resource could not be serialized");
         ErrorData::internal_error("the resource could not be encoded", None)
     })?;

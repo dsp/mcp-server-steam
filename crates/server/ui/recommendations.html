@@ -464,7 +464,7 @@ function card(rec) {
   act(dismiss, async () => {
     const saved = await bridge.callTool('save_memory', {
       text: `Not interested in ${name}`,
-      rule: { type: 'game_feedback', app_id: appId, name, verdict: 'not_interested' },
+      rule: { type: 'game_feedback', game: String(appId), verdict: 'not_interested' },
     });
     const data = saved.structuredContent || {};
     memoryId = (data.memory && data.memory.id) || data.id || null;

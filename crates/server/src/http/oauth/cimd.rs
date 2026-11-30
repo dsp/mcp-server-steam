@@ -47,7 +47,7 @@ pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 /// Total time for one fetch: connect, TLS, headers and body.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Most redirect URIs one client may list.
-pub(crate) const MAX_REDIRECT_URIS: usize = 20;
+pub(crate) const MAX_REDIRECT_URIS: usize = steam_mcp_storage::MAX_REDIRECT_URIS;
 
 /// A document is reused for at least this long, whatever its headers say,
 /// so that a client cannot make every authorization request cost a fetch.

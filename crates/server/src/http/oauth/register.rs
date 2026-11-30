@@ -12,28 +12,20 @@
 //!
 //! ## What a registration flood can and cannot do
 //!
-//! The store keeps a bounded number of clients (1,000 by default) and
-//! decides which one goes when it is full: a client that never obtained a
-//! token first (oldest first), and only when there is none, the one unused
-//! for the longest. A client counts as used when a token is issued to it,
-//! which takes a sign-in by an account that is allowed here (see
-//! `clients::mark_client_used`). Merely registering, or starting an
-//! authorization, does not count.
+//! The store keeps a bounded number of clients (1,000 by default). When it
+//! is full it evicts only clients nobody depends on: ones that never
+//! obtained a token and are past a short grace period, or ones idle for a
+//! long time with no live codes, tokens or sign-ins under way. When no
+//! client can go, the registration is refused and answered with `429`.
 //!
-//! - A flood cannot evict a client somebody uses: it churns through its
-//!   own never-used registrations first.
+//! - A flood cannot evict a client somebody uses or one that is in the
+//!   middle of its first sign-in.
 //! - A flood is slow: registrations are limited per caller address, so
 //!   filling the table takes many addresses.
-//! - Residual risk: a client that has registered but has not finished its
-//!   first sign-in is evicted if about a thousand registrations arrive in
-//!   between. Because `/token` and `/mcp` require the client to still be
-//!   registered, that sign-in then fails with "unknown client" and the
-//!   client has to register again. A store that refuses new registrations
-//!   instead of evicting a client with a sign-in under way closes this;
-//!   its refusal belongs here as `429`.
-//! - In public mode an attacker who completes real sign-ins can mark their
-//!   own clients as used, which with enough of them evicts honest idle
-//!   clients. Those register again on their next sign-in.
+//! - Residual risk: while the table is full of fresh registrations, new
+//!   clients cannot register until the grace period of the oldest ones
+//!   ends. Clients that already registered keep working, and clients with
+//!   a Client ID Metadata Document do not register at all.
 
 use std::sync::Arc;
 
@@ -42,7 +34,7 @@ use axum::response::Response;
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
-use steam_mcp_storage::NewOAuthClient;
+use steam_mcp_storage::{ClientRegistration, NewOAuthClient};
 
 use super::cimd::MAX_REDIRECT_URIS;
 use super::pages::{MAX_CLIENT_NAME_CHARS, display_text};
@@ -121,7 +113,7 @@ pub(crate) async fn register(State(server): State<Arc<OAuthServer>>, request: Re
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_redirect_uri",
-            "redirect_uris must list between 1 and 20 URIs.",
+            &format!("redirect_uris must list between 1 and {MAX_REDIRECT_URIS} URIs."),
         );
     }
     for uri in &redirect_uris {
@@ -146,14 +138,27 @@ pub(crate) async fn register(State(server): State<Arc<OAuthServer>>, request: Re
     };
     let stored = match server
         .store
-        .insert_client(NewOAuthClient {
+        .register_client(NewOAuthClient {
             client_id,
             client_name,
             redirect_uris,
         })
         .await
     {
-        Ok(stored) => stored,
+        Ok(ClientRegistration::Registered(stored)) => stored,
+        Ok(ClientRegistration::AtCapacity { retry_after }) => {
+            tracing::warn!("OAuth client registration refused: the client table is full");
+            let mut response = oauth_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "temporarily_unavailable",
+                "Client registration is full at the moment. Try again later.",
+            );
+            response.headers_mut().insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from(retry_after.as_secs().max(1)),
+            );
+            return response;
+        }
         Err(error) => return internal_error("cannot store an OAuth client", &error),
     };
     tracing::debug!(

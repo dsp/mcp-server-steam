@@ -2,14 +2,51 @@
 //!
 //! Two different caches are used on purpose:
 //!
-//! - Store pages, search results, featured lists and price history are
-//!   public and identical for every user, so they go into the shared,
-//!   persistent [`KeyValueCache`]. Expired entries stay readable there,
-//!   which lets these decorators answer from stale data while Steam is
-//!   down or throttling.
-//! - Libraries, wishlists and achievements are personal. They are kept in
-//!   process memory only, briefly and in bounded number, so they are never
-//!   written to disk and disappear with the process.
+//! - Store pages, featured lists and price history are public and
+//!   identical for every user, so they go into the shared, persistent
+//!   [`KeyValueCache`]. Expired entries stay readable there, which lets
+//!   these decorators answer from stale data, within limits, while Steam
+//!   is down or throttling.
+//! - Libraries, wishlists and achievements are personal, and search terms
+//!   are typed by users. Both are kept in process memory only, briefly and
+//!   in bounded number, so they are never written to disk and disappear
+//!   with the process.
+//!
+//! # What is written to the persistent cache
+//!
+//! | Namespace | Key | Value |
+//! |---|---|---|
+//! | `steam.app.v2` | `{app id}:{COUNTRY}:{language}` | a store page with its availability, or "the store has no page" |
+//! | `steam.featured.v2` | `{COUNTRY}:{language}` | the featured lists (app ids) |
+//! | `itad.price_history.v2` | `{app id}:{COUNTRY}` | price history, or "not tracked" |
+//! | `steam.tags.v2` | `{language}` | the tag dictionary |
+//!
+//! Every key is made of an app id, a two-letter country and one of Steam's
+//! language names, which together are every dimension the answer depends
+//! on. Nothing a user typed and nothing about a user is part of a key or
+//! a value; the set of possible keys is finite.
+//!
+//! # What is known about each app
+//!
+//! For every app and region the catalog keeps one of three states, and
+//! [`CachedCatalog::lookup`] reports them as such:
+//!
+//! - **found**: a cache entry holding the page ([`AppPage`]: the store
+//!   page plus the store's availability flags), with the time it was
+//!   fetched (`stored_at` of the entry);
+//! - **missing**: a cache entry holding "no page", written only when the
+//!   store was asked and said so, with the time it said so;
+//! - **not looked up**: no entry. An app whose lookup failed is never
+//!   given an entry, so an outage or a skipped lookup cannot be
+//!   remembered as "does not exist".
+//!
+//! # Stale data
+//!
+//! When the store cannot be reached, an expired page is served instead,
+//! but only up to [`CacheTtls::max_stale_app`] after it was fetched, and
+//! without its price once it is older than [`CacheTtls::max_stale_price`]:
+//! an old description is still a description, an old price is a wrong
+//! price. Expired "no page" entries are never used that way.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -18,8 +55,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use steam_mcp_core::model::{
     AchievementProgress, FeaturedLists, OwnedGame, PlayerSummary, PriceHistory, Region, SearchHit,
     StoreApp, UnixSeconds, WishlistItem,
@@ -28,27 +65,36 @@ use steam_mcp_core::ports::{Catalog, Clock, KeyValueCache, PlayerData, PriceHist
 use steam_mcp_core::{AppId, Error, Result, SteamId};
 
 use crate::region::Locale;
-use crate::store::DEFAULT_TAG_TTL;
+use crate::store::{AppLookup, AppPage, AppSource, Availability, DEFAULT_TAG_TTL, search_term};
 
 // Cache namespaces. The suffix is bumped whenever the stored JSON changes
 // incompatibly; entries that no longer parse are treated as missing, so a
-// forgotten bump costs a refetch, not an error.
-const APPS: &str = "steam.app.v1";
-const SEARCH: &str = "steam.search.v1";
-const FEATURED: &str = "steam.featured.v1";
-const PRICE_HISTORY: &str = "itad.price_history.v1";
+// forgotten bump costs a refetch, not an error. `v2`: pages are stored
+// with their availability, and every text in them has been cleaned and
+// bounded, which `v1` entries were not.
+const APPS: &str = "steam.app.v2";
+const FEATURED: &str = "steam.featured.v2";
+const PRICE_HISTORY: &str = "itad.price_history.v2";
 
-/// How long each kind of data is considered fresh.
+/// Search results remembered at once, in process memory.
+const SEARCH_CAPACITY: usize = 512;
+
+/// How long each kind of data is considered fresh, and how long it may
+/// stand in after that while the upstream is failing.
+///
+/// Build one from [`CacheTtls::default`] and change the fields that
+/// matter; fields are added over time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheTtls {
     /// A store page. Bounded by how stale a displayed price may be.
     pub app: Duration,
-    /// "This app does not exist." Short, so a newly listed app shows up
-    /// soon, but long enough that delisted games in a library are not
-    /// looked up again on every request.
+    /// "The store has no page for this app." As long as a page by
+    /// default: libraries are full of delisted games, and each would
+    /// otherwise be asked about again on every analysis.
     pub unknown_app: Duration,
     /// The tag dictionary, which changes a few times a year.
     pub tags: Duration,
+    /// Search results, kept in process memory only.
     pub search: Duration,
     pub featured: Duration,
     /// Historic lows only move when a new low happens.
@@ -57,21 +103,37 @@ pub struct CacheTtls {
     pub unknown_price_history: Duration,
     /// Per-account data, held in process memory only.
     pub player: Duration,
+    /// How long "this profile is private" is remembered per account and
+    /// kind of data, in process memory. Short, so that a user who has
+    /// just made their game details public does not wait long, but long
+    /// enough that a private profile is not asked about on every call.
+    pub private_profile: Duration,
+    /// Oldest store page or featured list, counted from when it was
+    /// fetched, that may be served while the store is failing.
+    pub max_stale_app: Duration,
+    /// Oldest price, counted from when it was fetched, that may be served
+    /// while its source is failing. A page older than this is served
+    /// without its price; price history older than this is not served.
+    pub max_stale_price: Duration,
 }
 
 impl Default for CacheTtls {
     fn default() -> Self {
         const MINUTE: u64 = 60;
         const HOUR: u64 = 60 * MINUTE;
+        const DAY: u64 = 24 * HOUR;
         CacheTtls {
             app: Duration::from_secs(HOUR),
-            unknown_app: Duration::from_secs(15 * MINUTE),
+            unknown_app: Duration::from_secs(HOUR),
             tags: DEFAULT_TAG_TTL,
             search: Duration::from_secs(15 * MINUTE),
             featured: Duration::from_secs(15 * MINUTE),
             price_history: Duration::from_secs(6 * HOUR),
             unknown_price_history: Duration::from_secs(HOUR),
             player: Duration::from_secs(5 * MINUTE),
+            private_profile: Duration::from_secs(MINUTE),
+            max_stale_app: Duration::from_secs(7 * DAY),
+            max_stale_price: Duration::from_secs(DAY),
         }
     }
 }
@@ -80,6 +142,11 @@ impl Default for CacheTtls {
 /// fix a request that was wrong to begin with.
 fn may_serve_stale(error: &Error) -> bool {
     !matches!(error, Error::InvalidInput(_) | Error::Cancelled)
+}
+
+/// Whether something stored at `stored_at` is at most `max_age` old.
+fn within(stored_at: UnixSeconds, now: UnixSeconds, max_age: Duration) -> bool {
+    now.saturating_sub(stored_at) <= i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX)
 }
 
 /// Read-through access to single JSON documents in the shared cache.
@@ -91,7 +158,8 @@ struct Documents {
 impl Documents {
     /// Returns the cached document while fresh; otherwise runs `fetch`,
     /// stores its result for `ttl_for(result)`, and falls back to the
-    /// expired document if `fetch` fails.
+    /// expired document if `fetch` fails and the document was stored no
+    /// longer than `max_stale` ago.
     ///
     /// The cache is an optimisation: when it cannot be read or written the
     /// call still succeeds from upstream, and the problem is logged.
@@ -100,6 +168,7 @@ impl Documents {
         namespace: &'static str,
         key: &str,
         ttl_for: impl FnOnce(&T) -> Duration,
+        max_stale: Duration,
         fetch: F,
     ) -> Result<T>
     where
@@ -110,10 +179,13 @@ impl Documents {
         match self.cache.get(namespace, key).await {
             Ok(Some(entry)) => {
                 if let Ok(value) = serde_json::from_str::<T>(&entry.value) {
-                    if entry.is_fresh(self.clock.now()) {
+                    let now = self.clock.now();
+                    if entry.is_fresh(now) {
                         return Ok(value);
                     }
-                    stale = Some(value);
+                    if within(entry.stored_at, now, max_stale) {
+                        stale = Some(value);
+                    }
                 }
             }
             Ok(None) => {}
@@ -147,32 +219,134 @@ impl Documents {
     }
 }
 
+/// What is stored per app and region: the page, or `None` for "the store
+/// was asked and has no page".
+#[derive(Serialize, Deserialize)]
+struct StoredApp {
+    page: Option<AppPage>,
+}
+
+/// A store page as the cache has it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedApp {
+    pub page: AppPage,
+    /// When the page was fetched from the store.
+    pub fetched_at: UnixSeconds,
+    /// The page is past its freshness and is served only because the
+    /// store could not be asked. Its price has been removed if it is
+    /// older than [`CacheTtls::max_stale_price`].
+    pub stale: bool,
+}
+
+/// What [`CachedCatalog::lookup`] knows about each requested app. Every id
+/// is in exactly one of the three lists.
+#[derive(Debug, Default)]
+pub struct CatalogLookup {
+    pub found: Vec<CachedApp>,
+    /// The store was asked, now or within [`CacheTtls::unknown_app`], and
+    /// has no page for the app in this country.
+    pub missing: Vec<AppId>,
+    /// Not looked up: the store could not be asked and nothing usable is
+    /// cached. These apps may well exist.
+    pub unresolved: Vec<AppId>,
+    /// Why, when `unresolved` is not empty or stale pages were served.
+    pub failure: Option<Error>,
+}
+
+/// An [`AppSource`] over a plain [`Catalog`], whose contract is that an
+/// app left out of a successful answer has no page.
+struct PortSource(Arc<dyn Catalog>);
+
+#[async_trait]
+impl AppSource for PortSource {
+    async fn lookup(&self, ids: &[AppId], region: &Region) -> Result<AppLookup> {
+        Ok(match self.0.apps(ids, region).await {
+            Ok(apps) => {
+                let found: HashSet<AppId> = apps.iter().map(|app| app.app_id).collect();
+                AppLookup {
+                    missing: ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !found.contains(id))
+                        .collect(),
+                    found: apps
+                        .into_iter()
+                        .map(|app| AppPage {
+                            app,
+                            availability: Availability::default(),
+                        })
+                        .collect(),
+                    unresolved: Vec::new(),
+                    failure: None,
+                }
+            }
+            Err(error) => AppLookup {
+                unresolved: ids.to_vec(),
+                failure: Some(error),
+                ..AppLookup::default()
+            },
+        })
+    }
+}
+
 /// A [`Catalog`] that remembers store data in the shared cache.
 ///
 /// # Degraded mode
 ///
-/// When the wrapped catalog fails, [`Catalog::apps`] answers with whatever
-/// it has cached, expired or not. Apps it has never seen are then missing
-/// from the result even though they may exist. It only returns the error
-/// when it has nothing at all for the request, which is always the case for
-/// a single app that was never cached, so [`Catalog::app`] does not turn an
-/// outage into "no such app".
+/// When the store fails, [`Catalog::apps`] answers with whatever it has
+/// cached: fresh pages, and expired ones within the limits described in
+/// the module documentation. Apps it has nothing for are then missing from
+/// the result even though they may exist; the port cannot say so, but
+/// [`CachedCatalog::lookup`] can. It only returns the error when it has no
+/// page at all for the request, which is always the case for a single app
+/// that was never cached, so [`Catalog::app`] does not turn an outage into
+/// "no such app".
 pub struct CachedCatalog {
     inner: Arc<dyn Catalog>,
+    source: Arc<dyn AppSource>,
     documents: Documents,
     ttls: CacheTtls,
+    /// Search results by (country, language, limit, term). In process
+    /// memory only: a term is something a user typed.
+    searches: TtlMap<(String, String, usize, String), Vec<SearchHit>>,
 }
 
 impl CachedCatalog {
+    /// Caches a plain [`Catalog`]. An app that `inner` leaves out of a
+    /// successful answer is remembered as having no page, as the port's
+    /// contract says. For a source that can tell "no page" from "could
+    /// not look it up", use [`CachedCatalog::over`].
     pub fn new(
         inner: Arc<dyn Catalog>,
         cache: Arc<dyn KeyValueCache>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let source = Arc::new(PortSource(inner.clone()));
+        Self::assemble(inner, source, cache, clock)
+    }
+
+    /// Caches a store that reports per app whether it was found, has no
+    /// page, or could not be looked up (such as [`crate::SteamStore`]).
+    /// Only "has no page" is remembered as such.
+    pub fn over<S>(store: Arc<S>, cache: Arc<dyn KeyValueCache>, clock: Arc<dyn Clock>) -> Self
+    where
+        S: Catalog + AppSource + 'static,
+    {
+        Self::assemble(store.clone(), store, cache, clock)
+    }
+
+    fn assemble(
+        inner: Arc<dyn Catalog>,
+        source: Arc<dyn AppSource>,
+        cache: Arc<dyn KeyValueCache>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         CachedCatalog {
             inner,
+            source,
             documents: Documents { cache, clock },
             ttls: CacheTtls::default(),
+            searches: TtlMap::new(SEARCH_CAPACITY),
         }
     }
 
@@ -196,35 +370,66 @@ impl CachedCatalog {
             tracing::warn!(namespace = APPS, %error, "cache write failed");
         }
     }
-}
 
-#[async_trait]
-impl Catalog for CachedCatalog {
-    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+    /// What is known about each of `ids` in `region`, asking the store
+    /// only for apps without a fresh cache entry.
+    ///
+    /// This is [`Catalog::apps`] without the loss of information: it
+    /// keeps apps the store has no page for apart from apps that could
+    /// not be looked up, and says how old each page is and whether it is
+    /// served stale.
+    pub async fn lookup(&self, ids: &[AppId], region: &Region) -> Result<CatalogLookup> {
         let locale = Locale::new(region)?;
         let key_of = |id: AppId| format!("{id}:{}:{}", locale.country, locale.language);
         let mut seen = HashSet::new();
         let ids: Vec<AppId> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
         let keys: HashMap<String, AppId> = ids.iter().map(|id| (key_of(*id), *id)).collect();
+        let now = self.documents.clock.now();
 
-        // `None` is a remembered "does not exist".
-        let mut fresh: HashMap<AppId, Option<StoreApp>> = HashMap::new();
-        let mut stale: HashMap<AppId, Option<StoreApp>> = HashMap::new();
+        let mut result = CatalogLookup::default();
+        let mut settled: HashSet<AppId> = HashSet::new();
+        // Expired pages, for when the store cannot be asked.
+        let mut stale: HashMap<AppId, CachedApp> = HashMap::new();
         let wanted: Vec<String> = keys.keys().cloned().collect();
         match self.documents.cache.get_many(APPS, &wanted).await {
             Ok(entries) => {
-                let now = self.documents.clock.now();
                 for (key, entry) in entries {
-                    let (Some(id), Ok(app)) = (
+                    let (Some(id), Ok(stored)) = (
                         keys.get(&key),
-                        serde_json::from_str::<Option<StoreApp>>(&entry.value),
+                        serde_json::from_str::<StoredApp>(&entry.value),
                     ) else {
                         continue;
                     };
-                    if entry.is_fresh(now) {
-                        fresh.insert(*id, app);
-                    } else {
-                        stale.insert(*id, app);
+                    let fresh = entry.is_fresh(now);
+                    match stored.page {
+                        Some(page) if fresh => {
+                            settled.insert(*id);
+                            result.found.push(CachedApp {
+                                page,
+                                fetched_at: entry.stored_at,
+                                stale: false,
+                            });
+                        }
+                        None if fresh => {
+                            settled.insert(*id);
+                            result.missing.push(*id);
+                        }
+                        Some(mut page) if within(entry.stored_at, now, self.ttls.max_stale_app) => {
+                            if !within(entry.stored_at, now, self.ttls.max_stale_price) {
+                                page.app.price = None;
+                            }
+                            stale.insert(
+                                *id,
+                                CachedApp {
+                                    page,
+                                    fetched_at: entry.stored_at,
+                                    stale: true,
+                                },
+                            );
+                        }
+                        // Too old to serve, or an expired "no page": as
+                        // good as not cached.
+                        _ => {}
                     }
                 }
             }
@@ -234,76 +439,102 @@ impl Catalog for CachedCatalog {
         let misses: Vec<AppId> = ids
             .iter()
             .copied()
-            .filter(|id| !fresh.contains_key(id))
+            .filter(|id| !settled.contains(id))
             .collect();
-        let mut apps: Vec<StoreApp> = fresh.into_values().flatten().collect();
         if misses.is_empty() {
-            return Ok(apps);
+            return Ok(result);
         }
 
-        match self.inner.apps(&misses, region).await {
-            Ok(fetched) => {
-                let mut unknown: HashSet<AppId> = misses.iter().copied().collect();
-                let mut known = Vec::with_capacity(fetched.len());
-                for app in &fetched {
-                    unknown.remove(&app.app_id);
-                    match serde_json::to_string(&Some(app)) {
-                        Ok(json) => known.push((key_of(app.app_id), json)),
-                        Err(error) => {
-                            tracing::warn!(namespace = APPS, %error, "cache write failed");
-                        }
-                    }
-                }
-                self.remember(known, self.ttls.app).await;
-                self.remember(
-                    unknown
-                        .into_iter()
-                        .map(|id| (key_of(id), "null".to_owned()))
-                        .collect(),
-                    self.ttls.unknown_app,
-                )
-                .await;
-                apps.extend(fetched);
-                Ok(apps)
+        let fetched = self.source.lookup(&misses, region).await?;
+        let mut found = Vec::with_capacity(fetched.found.len());
+        for page in fetched.found {
+            match serde_json::to_string(&StoredApp {
+                page: Some(page.clone()),
+            }) {
+                Ok(json) => found.push((key_of(page.app.app_id), json)),
+                Err(error) => tracing::warn!(namespace = APPS, %error, "cache write failed"),
             }
-            Err(error) if may_serve_stale(&error) => {
-                let recovered: Vec<StoreApp> = misses
-                    .iter()
-                    .filter_map(|id| stale.remove(id).flatten())
-                    .collect();
-                if apps.is_empty() && recovered.is_empty() {
-                    return Err(error);
+            result.found.push(CachedApp {
+                page,
+                fetched_at: now,
+                stale: false,
+            });
+        }
+        self.remember(found, self.ttls.app).await;
+        // Only what the store confirmed is remembered as "no page".
+        self.remember(
+            fetched
+                .missing
+                .iter()
+                .map(|id| (key_of(*id), r#"{"page":null}"#.to_owned()))
+                .collect(),
+            self.ttls.unknown_app,
+        )
+        .await;
+        result.missing.extend(fetched.missing);
+
+        let recoverable = fetched.failure.as_ref().is_none_or(may_serve_stale);
+        let mut recovered = 0usize;
+        for id in fetched.unresolved {
+            match stale.remove(&id).filter(|_| recoverable) {
+                Some(page) => {
+                    recovered += 1;
+                    result.found.push(page);
                 }
-                tracing::warn!(
-                    %error,
-                    wanted = misses.len(),
-                    stale = recovered.len(),
-                    "store lookup failed; serving cached data only"
-                );
-                apps.extend(recovered);
-                Ok(apps)
+                None => result.unresolved.push(id),
             }
-            Err(error) => Err(error),
+        }
+        if let Some(error) = &fetched.failure {
+            tracing::warn!(
+                %error,
+                unresolved = result.unresolved.len(),
+                stale = recovered,
+                "store lookup failed; serving cached data only"
+            );
+        }
+        result.failure = fetched.failure;
+        Ok(result)
+    }
+}
+
+#[async_trait]
+impl Catalog for CachedCatalog {
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+        let lookup = self.lookup(ids, region).await?;
+        match lookup.failure {
+            // A request that was wrong is not papered over with what
+            // happens to be cached.
+            Some(error) if !may_serve_stale(&error) => Err(error),
+            // Nothing at all to show for a failed lookup: an error, so
+            // that an outage does not read as "none of these exist".
+            Some(error) if lookup.found.is_empty() && !lookup.unresolved.is_empty() => Err(error),
+            _ => Ok(lookup.found.into_iter().map(|app| app.page.app).collect()),
         }
     }
 
+    /// Search results are remembered in process memory only, never in the
+    /// persistent cache: a search term is typed by a user. There is no
+    /// stale fallback for searches.
     async fn search(&self, term: &str, region: &Region, limit: usize) -> Result<Vec<SearchHit>> {
         let locale = Locale::new(region)?;
-        let key = format!(
-            "{}:{}:{limit}:{}",
+        let key = (
             locale.country,
             locale.language,
-            term.trim().to_lowercase()
+            limit,
+            search_term(term)?.to_lowercase(),
         );
-        let ttl = self.ttls.search;
-        self.documents
-            .read_through(
-                SEARCH,
-                &key,
-                |_| ttl,
-                self.inner.search(term, region, limit),
-            )
-            .await
+        let now = self.documents.clock.now();
+        if let Some(hits) = self.searches.get(&key, now) {
+            return Ok(hits);
+        }
+        let hits = self.inner.search(term, region, limit).await?;
+        self.searches.insert(
+            key,
+            hits.clone(),
+            self.documents.clock.now(),
+            self.ttls.search,
+        );
+        Ok(hits)
     }
 
     async fn featured(&self, region: &Region) -> Result<FeaturedLists> {
@@ -311,7 +542,13 @@ impl Catalog for CachedCatalog {
         let key = format!("{}:{}", locale.country, locale.language);
         let ttl = self.ttls.featured;
         self.documents
-            .read_through(FEATURED, &key, |_| ttl, self.inner.featured(region))
+            .read_through(
+                FEATURED,
+                &key,
+                |_| ttl,
+                self.ttls.max_stale_app,
+                self.inner.featured(region),
+            )
             .await
     }
 }
@@ -357,6 +594,7 @@ impl PriceHistoryProvider for CachedPriceHistory {
                     Some(_) => ttls.price_history,
                     None => ttls.unknown_price_history,
                 },
+                ttls.max_stale_price,
                 self.inner.price_history(app, region),
             )
             .await
@@ -423,19 +661,34 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlMap<K, V> {
 /// The data is personal, so it deliberately has no way to reach the shared
 /// persistent cache: this type is never given one.
 ///
-/// Errors are not remembered. In particular a [`Error::PrivateProfile`] is
-/// asked again on the next call, so a user who has just made their game
-/// details public does not have to wait for an entry to expire.
+/// Errors are not remembered, with one exception: "this profile is
+/// private" is remembered per account and kind of data for
+/// [`CacheTtls::private_profile`] (a minute by default). Finding out costs
+/// Steam two or three requests, and a tool that is called again and again
+/// for a private profile would otherwise spend them every time. A user who
+/// has just made their game details public waits at most that long.
 pub struct CachedPlayerData {
     inner: Arc<dyn PlayerData>,
     clock: Arc<dyn Clock>,
     ttl: Duration,
+    private_ttl: Duration,
+    /// Accounts whose data of one kind was private when last asked.
+    private: TtlMap<(SteamId, Kind), ()>,
     summaries: TtlMap<SteamId, PlayerSummary>,
     libraries: TtlMap<SteamId, Vec<OwnedGame>>,
     recent: TtlMap<SteamId, Vec<OwnedGame>>,
     wishlists: TtlMap<SteamId, Vec<WishlistItem>>,
     achievements: TtlMap<(SteamId, AppId), Option<AchievementProgress>>,
     vanity: TtlMap<String, Option<SteamId>>,
+}
+
+/// The kinds of per-account data whose privacy is remembered separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Library,
+    Recent,
+    Wishlist,
+    Achievements(AppId),
 }
 
 impl CachedPlayerData {
@@ -463,6 +716,8 @@ impl CachedPlayerData {
             inner,
             clock,
             ttl,
+            private_ttl: CacheTtls::default().private_profile,
+            private: TtlMap::new(capacity.saturating_mul(4)),
             summaries: TtlMap::new(capacity),
             libraries: TtlMap::new(capacity),
             recent: TtlMap::new(capacity),
@@ -470,6 +725,13 @@ impl CachedPlayerData {
             achievements: TtlMap::new(capacity),
             vanity: TtlMap::new(capacity),
         }
+    }
+
+    /// Sets how long "this profile is private" is remembered; zero turns
+    /// that off.
+    pub fn with_private_profile_ttl(mut self, ttl: Duration) -> Self {
+        self.private_ttl = ttl;
+        self
     }
 
     async fn through<K, V>(
@@ -489,6 +751,34 @@ impl CachedPlayerData {
         map.insert(key, value.clone(), self.clock.now(), self.ttl);
         Ok(value)
     }
+
+    /// [`through`](Self::through) for data that a privacy setting can
+    /// hide: a private answer is remembered briefly too.
+    async fn through_private<K, V>(
+        &self,
+        map: &TtlMap<K, V>,
+        key: K,
+        whose: (SteamId, Kind),
+        fetch: impl Future<Output = Result<V>>,
+    ) -> Result<V>
+    where
+        K: Eq + Hash + Clone,
+        V: Clone,
+    {
+        if self.private.get(&whose, self.clock.now()).is_some() {
+            return Err(Error::PrivateProfile);
+        }
+        match self.through(map, key, fetch).await {
+            Err(Error::PrivateProfile) => {
+                if !self.private_ttl.is_zero() {
+                    self.private
+                        .insert(whose, (), self.clock.now(), self.private_ttl);
+                }
+                Err(Error::PrivateProfile)
+            }
+            other => other,
+        }
+    }
 }
 
 #[async_trait]
@@ -499,24 +789,40 @@ impl PlayerData for CachedPlayerData {
     }
 
     async fn owned_games(&self, user: SteamId) -> Result<Vec<OwnedGame>> {
-        self.through(&self.libraries, user, self.inner.owned_games(user))
-            .await
+        self.through_private(
+            &self.libraries,
+            user,
+            (user, Kind::Library),
+            self.inner.owned_games(user),
+        )
+        .await
     }
 
     async fn recently_played(&self, user: SteamId) -> Result<Vec<OwnedGame>> {
-        self.through(&self.recent, user, self.inner.recently_played(user))
-            .await
+        self.through_private(
+            &self.recent,
+            user,
+            (user, Kind::Recent),
+            self.inner.recently_played(user),
+        )
+        .await
     }
 
     async fn wishlist(&self, user: SteamId) -> Result<Vec<WishlistItem>> {
-        self.through(&self.wishlists, user, self.inner.wishlist(user))
-            .await
+        self.through_private(
+            &self.wishlists,
+            user,
+            (user, Kind::Wishlist),
+            self.inner.wishlist(user),
+        )
+        .await
     }
 
     async fn achievements(&self, user: SteamId, app: AppId) -> Result<Option<AchievementProgress>> {
-        self.through(
+        self.through_private(
             &self.achievements,
             (user, app),
+            (user, Kind::Achievements(app)),
             self.inner.achievements(user, app),
         )
         .await

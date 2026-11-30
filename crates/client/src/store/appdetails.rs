@@ -13,6 +13,7 @@ use steam_mcp_core::AppId;
 use steam_mcp_core::model::{AppKind, Platforms, Price, Release, StoreApp};
 
 use crate::de;
+use crate::text;
 
 /// The parts of a store page worth asking for. An unfiltered request was
 /// seen to return a stale price while the filtered one was current, so the
@@ -131,13 +132,13 @@ impl Entry {
     /// endpoint reports unknown and region-blocked apps alike.
     pub(super) fn into_app(self, app_id: AppId) -> Option<StoreApp> {
         let data = self.data.filter(|_| self.success)?;
-        let name = data.name.filter(|name| !name.is_empty())?;
+        let name =
+            Some(text::name(&decode_entities(&data.name?))).filter(|name| !name.is_empty())?;
         let described = |items: Vec<Described>| -> Vec<String> {
-            items
-                .into_iter()
-                .filter_map(|item| item.description)
-                .filter(|text| !text.is_empty())
-                .collect()
+            text::labels(
+                items.into_iter().filter_map(|item| item.description),
+                text::MAX_LIST_ITEMS,
+            )
         };
         let early_access = data
             .genres
@@ -154,10 +155,10 @@ impl Entry {
                 Some("music") => AppKind::Soundtrack,
                 _ => AppKind::Other,
             },
-            short_description: data
-                .short_description
-                .map(|text| decode_entities(&text))
-                .filter(|text| !text.is_empty()),
+            short_description: text::clean_opt(
+                data.short_description.map(|text| decode_entities(&text)),
+                text::MAX_DESCRIPTION_CHARS,
+            ),
             is_free: data.is_free,
             price: data
                 .price_overview
@@ -175,8 +176,8 @@ impl Entry {
                     .is_some_and(|release| release.coming_soon),
                 early_access,
             },
-            developers: data.developers,
-            publishers: data.publishers,
+            developers: text::labels(data.developers, text::MAX_LIST_ITEMS),
+            publishers: text::labels(data.publishers, text::MAX_LIST_ITEMS),
             genres: described(data.genres),
             features: described(data.categories),
             // Not part of this endpoint at all.
@@ -199,7 +200,7 @@ impl Entry {
                 .and_then(|metacritic| metacritic.score)
                 .and_then(|score| u8::try_from(score).ok())
                 .filter(|score| *score <= 100),
-            header_image: data.header_image.filter(|url| !url.is_empty()),
+            header_image: text::https_url(data.header_image),
             parent_app: data.fullgame.and_then(|game| game.appid).map(AppId),
         })
     }
@@ -207,10 +208,7 @@ impl Entry {
     /// The currency of the price shown, for learning which currency a
     /// country is billed in.
     pub(super) fn currency(self) -> Option<String> {
-        self.data?
-            .price_overview?
-            .currency
-            .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()))
+        text::currency_code(self.data?.price_overview?.currency)
     }
 }
 
@@ -218,7 +216,7 @@ impl PriceOverview {
     fn into_price(self) -> Option<Price> {
         let final_cents = self.final_price?;
         Some(Price {
-            currency: self.currency.filter(|code| !code.is_empty())?,
+            currency: text::currency_code(self.currency)?,
             initial_cents: self.initial.unwrap_or(final_cents),
             final_cents,
             discount_percent: u8::try_from(self.discount_percent.min(100)).unwrap_or(100),

@@ -7,12 +7,13 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
-use steam_mcp_client::Url;
 use steam_mcp_client::openid::{
-    NONCE_MAX_AGE, OpenIdError, OpenIdVerifier, Rejection, STEAM_OPENID_ENDPOINT, VerifiedLogin,
-    authorization_url,
+    NONCE_MAX_AGE, NONCE_MAX_CLOCK_SKEW, NONCE_RETENTION, OpenIdError, OpenIdVerifier, Rejection,
+    STEAM_OPENID_ENDPOINT, VerifiedLogin, authorization_url,
 };
+use steam_mcp_client::{RateLimit, Url};
 use steam_mcp_core::Error;
 use steam_mcp_core::testing::FixedClock;
 use wiremock::matchers::{method, path};
@@ -391,24 +392,34 @@ async fn an_assertion_for_another_return_url_is_rejected() {
 async fn stale_and_future_nonces_are_rejected() {
     let steam = Steam::gullible().await;
     let max_age = i64::try_from(NONCE_MAX_AGE.as_secs()).expect("fits");
+    let max_skew = i64::try_from(NONCE_MAX_CLOCK_SKEW.as_secs()).expect("fits");
 
-    // Right at the edge of the window, in both directions: accepted.
+    // Right at the edge of the window, in both directions: accepted. The
+    // window reaches further back (a slow sign-in) than forward (only our
+    // clock running behind Steam's).
     steam.clock.set(now() + max_age);
     steam
         .verify(&genuine())
         .await
         .expect("old but in the window");
-    steam.clock.set(now() - max_age);
+    steam.clock.set(now() - max_skew);
     steam
         .verify(&genuine())
         .await
         .expect("clock skew in the window");
 
     let steam = Steam::gullible().await;
-    for skew in [max_age + 1, -(max_age + 1), 86_400, -86_400] {
+    for skew in [max_age + 1, -(max_skew + 1), -max_age, 86_400, -86_400] {
         steam.clock.set(now() + skew);
         steam.refuses(&genuine(), Rejection::StaleNonce).await;
     }
+
+    // What the caller relies on: a nonce cannot pass the check for longer
+    // than it is told to remember it.
+    assert_eq!(
+        NONCE_RETENTION.as_secs(),
+        NONCE_MAX_AGE.as_secs() + NONCE_MAX_CLOCK_SKEW.as_secs()
+    );
 }
 
 #[tokio::test]
@@ -567,4 +578,371 @@ async fn the_redirect_and_the_verification_agree_on_return_to() {
         .into_owned();
     let params = with(genuine(), "openid.return_to", &sent_return_to);
     steam.verify(&params).await.expect("accepted");
+}
+
+/// `verify` checks ten parameters. Anything else that a provider's request
+/// parser might read as one of them (PHP folds `.`, space and `[` to `_`
+/// and cuts names at NUL; other parsers ignore case or take the last of
+/// two) is refused outright: never ignored, and never sent on to Steam
+/// next to the values that were checked.
+#[tokio::test]
+async fn anything_else_in_the_openid_namespace_is_refused_and_never_forwarded() {
+    let steam = Steam::gullible().await;
+    for (key, value) in [
+        ("openid.claimed.id", claimed_id(VICTIM_ID)),
+        ("openid.claimed id", claimed_id(VICTIM_ID)),
+        ("openid.claimed[id", claimed_id(VICTIM_ID)),
+        ("openid_claimed_id", claimed_id(VICTIM_ID)),
+        ("openid.identity\0", claimed_id(VICTIM_ID)),
+        ("openid.identity[]", claimed_id(VICTIM_ID)),
+        ("openid.Mode", "id_res".to_owned()),
+        ("OpenID.mode", "id_res".to_owned()),
+        ("OPENID.SIG", "attacker-signature".to_owned()),
+        ("openid.sig ", "attacker-signature".to_owned()),
+        (" openid.sig", "attacker-signature".to_owned()),
+        ("\topenid.sig", "attacker-signature".to_owned()),
+        ("\0openid.sig", "attacker-signature".to_owned()),
+        (
+            "openid.ns.sreg",
+            "http://openid.net/extensions/sreg/1.1".to_owned(),
+        ),
+        ("openid.invalidate_handle", "x".to_owned()),
+        ("openid.", "empty-name".to_owned()),
+        ("openid", "bare".to_owned()),
+    ] {
+        let mut params = genuine();
+        params.push((key.to_owned(), value.clone()));
+        steam.refuses(&params, Rejection::UnexpectedField).await;
+
+        // Wherever it stands in the query string.
+        let mut params = vec![(key.to_owned(), value)];
+        params.extend(genuine());
+        steam.refuses(&params, Rejection::UnexpectedField).await;
+    }
+
+    // Parameters that are plainly not OpenID's stay the caller's business.
+    let mut params = genuine();
+    params.push(("utm_source".to_owned(), "openid.claimed_id".to_owned()));
+    params.push(("open".to_owned(), "id".to_owned()));
+    let login = steam.verify(&params).await.expect("accepted");
+    assert_eq!(login.steam_id.to_string(), STEAM_ID);
+    let requests = steam.server.received_requests().await.expect("recorded");
+    let sent: Vec<String> = url::form_urlencoded::parse(&requests[0].body)
+        .map(|(key, _)| key.into_owned())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "openid.ns",
+            "openid.mode",
+            "openid.op_endpoint",
+            "openid.claimed_id",
+            "openid.identity",
+            "openid.return_to",
+            "openid.response_nonce",
+            "openid.assoc_handle",
+            "openid.signed",
+            "openid.sig",
+        ]
+    );
+}
+
+/// The two values that are not compared with anything, only passed on,
+/// must at least look like what Steam issues.
+#[tokio::test]
+async fn handles_and_signatures_that_steam_would_not_issue_are_refused() {
+    let steam = Steam::gullible().await;
+    let long = "A".repeat(4_096);
+    for handle in [
+        "",
+        "12 34",
+        "1234\n5678",
+        "1234\0",
+        "h\u{e4}ndle",
+        long.as_str(),
+    ] {
+        match steam
+            .verify(&with(genuine(), "openid.assoc_handle", handle))
+            .await
+        {
+            Err(OpenIdError::Rejected(
+                Rejection::MalformedField("assoc_handle")
+                | Rejection::MissingField("openid.assoc_handle"),
+            )) => {}
+            other => panic!("{handle:?} -> {other:?}"),
+        }
+    }
+    for signature in [
+        "not base64!",
+        "W0u5DRbt HE1GG0ZKXjerUZDUGmc=",
+        "W0u5DRbtHE1GG0ZKXjerUZDUGmc=\n",
+        "W0u5DRbtHE1GG0ZKXjerUZDUGmc=&x=1",
+        long.as_str(),
+    ] {
+        steam
+            .refuses(
+                &with(genuine(), "openid.sig", signature),
+                Rejection::MalformedField("sig"),
+            )
+            .await;
+    }
+    assert_eq!(steam.calls().await, 0);
+}
+
+/// Spellings of the victim's id that a lax parser would map onto it.
+#[tokio::test]
+async fn claimed_ids_that_only_resemble_an_account_url_are_rejected() {
+    let steam = Steam::gullible().await;
+    for trick in [
+        format!("https://steamcommunity.com/openid/id/{VICTIM_ID}%00"),
+        format!("https://steamcommunity.com/openid/id/{VICTIM_ID}\0"),
+        format!("https://steamcommunity.com/openid/id/{VICTIM_ID}\r"),
+        format!("https://steamcommunity.com/openid/id/{VICTIM_ID}\n{STEAM_ID}"),
+        format!("https://steamcommunity.com/openid/id/%37{}", &VICTIM_ID[1..]),
+        format!("https://steamcommunity.com/openid/id/0{VICTIM_ID}"),
+        format!("https://steamcommunity.com/openid/id/{VICTIM_ID}.0"),
+        // The same digits, full width.
+        "https://steamcommunity.com/openid/id/\u{ff17}\u{ff16}\u{ff15}\u{ff16}\u{ff11}\u{ff11}\u{ff19}\u{ff17}\u{ff19}\u{ff16}\u{ff10}\u{ff12}\u{ff18}\u{ff17}\u{ff19}\u{ff13}\u{ff11}".to_owned(),
+        format!("https://steamcommunity.com:443/openid/id/{VICTIM_ID}"),
+        format!("HTTPS://steamcommunity.com/openid/id/{VICTIM_ID}"),
+        format!("https://steamcommunity.com./openid/id/{VICTIM_ID}"),
+        format!("https://steamcommunity.com/openid/id/{STEAM_ID}/../{VICTIM_ID}"),
+        format!("https://steamcommunity.com/openid//id/{VICTIM_ID}"),
+        format!("https://steamcommunity.com/openid/id/{VICTIM_ID}/?"),
+        format!("https://steamcommunity.com/openid/id/{}", u64::MAX),
+        // Just outside the range of individual accounts, on both sides.
+        "https://steamcommunity.com/openid/id/76561202255233024".to_owned(),
+        "https://steamcommunity.com/openid/id/76561197960265727".to_owned(),
+        format!("https://steamcommunity.com\\@evil.example/openid/id/{VICTIM_ID}"),
+    ] {
+        let params = with(
+            with(genuine(), "openid.claimed_id", &trick),
+            "openid.identity",
+            &trick,
+        );
+        steam.refuses(&params, Rejection::MalformedClaimedId).await;
+    }
+}
+
+#[tokio::test]
+async fn return_urls_and_endpoints_that_only_resemble_ours_are_rejected() {
+    let steam = Steam::gullible().await;
+    for other in [
+        "https://advisor.example/auth/steam/callback?state=k3J9xQ&",
+        "https://advisor.example/auth/steam/callback?state=k3J9xq",
+        "https://advisor.example:443/auth/steam/callback?state=k3J9xQ ",
+        "https://advisor.example/auth/steam/callback/?state=k3J9xQ",
+        "https://advisor.example/auth/steam/callback?state=other",
+    ] {
+        steam
+            .refuses(
+                &with(genuine(), "openid.return_to", other),
+                Rejection::ReturnToMismatch,
+            )
+            .await;
+    }
+    for endpoint in [
+        "https://steamcommunity.com/openid/login/",
+        "https://steamcommunity.com/openid/login?x",
+        "http://steamcommunity.com/openid/login",
+        "https://evil.example/openid/login",
+    ] {
+        steam
+            .refuses(
+                &with(genuine(), "openid.op_endpoint", endpoint),
+                Rejection::WrongEndpoint,
+            )
+            .await;
+    }
+}
+
+/// Answers from the confirmation endpoint that contain a yes without
+/// being one.
+#[tokio::test]
+async fn only_a_clean_yes_from_steam_confirms_an_assertion() {
+    for body in [
+        format!("ns:{NS}\nis_valid:true\nis_valid:false\n"),
+        format!("ns:{NS}\nerror:x is_valid:true\n"),
+        format!("ns:{NS}\ris_valid:true\r"),
+        format!("ns:{NS}\n is_valid:true\n"),
+        format!("ns:{NS}\nis_valid:true\0\n"),
+        format!("<html>ns:{NS}\nis_valid:true</html>"),
+    ] {
+        let steam =
+            Steam::answering(ResponseTemplate::new(200).set_body_string(body.clone())).await;
+        match steam.verify(&genuine()).await {
+            Err(OpenIdError::Rejected(Rejection::NotConfirmed)) => {}
+            other => panic!("expected NotConfirmed for {body:?}, got {other:?}"),
+        }
+    }
+}
+
+/// A nonce stamped five minutes ahead used to be accepted, and then stayed
+/// acceptable for ten minutes: longer than a caller remembering nonces for
+/// `NONCE_MAX_AGE` would have kept it.
+#[tokio::test]
+async fn a_nonce_from_minutes_ahead_is_refused() {
+    let steam = Steam::gullible().await;
+    for nonce in ["2026-11-29T12:05:00Zfuture", "2026-11-29T12:01:01Zfuture"] {
+        steam
+            .refuses(
+                &with(genuine(), "openid.response_nonce", nonce),
+                Rejection::StaleNonce,
+            )
+            .await;
+    }
+    // A minute of clock skew is allowed, and such a nonce stops passing
+    // the check before `NONCE_RETENTION` has gone by.
+    let skewed = with(
+        genuine(),
+        "openid.response_nonce",
+        "2026-11-29T12:01:00Zskewed",
+    );
+    steam.verify(&skewed).await.expect("within the skew");
+    let retention = i64::try_from(NONCE_RETENTION.as_secs()).expect("fits");
+    steam.clock.set(now() + retention);
+    steam.verify(&skewed).await.expect("last acceptable second");
+    steam.clock.set(now() + retention + 1);
+    assert!(matches!(
+        steam.verify(&skewed).await,
+        Err(OpenIdError::Rejected(Rejection::StaleNonce))
+    ));
+}
+
+/// Steam confirming only the one genuine callback of these tests.
+struct ConfirmsOnlyTheGenuineNonce;
+
+impl wiremock::Respond for ConfirmsOnlyTheGenuineNonce {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let genuine = url::form_urlencoded::parse(&request.body)
+            .any(|(key, value)| key == "openid.response_nonce" && value.ends_with("Yx8kPz1aQ=="));
+        ResponseTemplate::new(200).set_body_string(format!("ns:{NS}\nis_valid:{genuine}\n"))
+    }
+}
+
+async fn steam_with_budget(limit: RateLimit) -> Steam {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/openid/login"))
+        .respond_with(ConfirmsOnlyTheGenuineNonce)
+        .mount(&server)
+        .await;
+    let clock = Arc::new(FixedClock::new(now()));
+    let endpoint = Url::parse(&format!("{}/openid/login", server.uri())).expect("url");
+    let verifier =
+        OpenIdVerifier::with_endpoint_and_limit_for_tests(endpoint, clock.clone(), limit)
+            .expect("verifier");
+    Steam {
+        server,
+        verifier,
+        clock,
+    }
+}
+
+/// Sixteen well-formed forgeries at once cost the forger nothing. With the
+/// default budget they must not make the next genuine sign-in fail.
+#[tokio::test]
+async fn a_burst_of_forged_callbacks_does_not_lock_a_genuine_sign_in_out() {
+    let steam = Arc::new(steam_with_budget(RateLimit::STEAM_COMMUNITY).await);
+    let forgeries: Vec<_> = (0..16)
+        .map(|n| {
+            let steam = steam.clone();
+            tokio::spawn(async move {
+                let forged = with(
+                    genuine(),
+                    "openid.response_nonce",
+                    &format!("{NOW}forged{n}"),
+                );
+                steam.verify(&forged).await
+            })
+        })
+        .collect();
+    for forgery in forgeries {
+        let outcome = forgery.await.expect("joined");
+        assert!(
+            matches!(outcome, Err(OpenIdError::Rejected(Rejection::NotConfirmed))),
+            "{outcome:?}"
+        );
+    }
+
+    let login = steam.verify(&genuine()).await.expect("accepted");
+    assert_eq!(login.steam_id.to_string(), STEAM_ID);
+}
+
+/// What can be refused without asking Steam never touches the budget,
+/// however much of it arrives.
+#[tokio::test]
+async fn callbacks_refused_locally_spend_nothing_of_the_budget() {
+    let one_request = RateLimit {
+        burst: 1,
+        per_second: 0.1,
+        max_concurrent: 1,
+        max_wait: Duration::from_millis(20),
+    };
+    let steam = steam_with_budget(one_request).await;
+    for n in 0..200 {
+        let forged = match n % 4 {
+            0 => with(genuine(), "openid.claimed_id", &claimed_id(VICTIM_ID)),
+            1 => with(genuine(), "openid.return_to", "https://evil.example/"),
+            2 => with(
+                genuine(),
+                "openid.response_nonce",
+                "2020-01-01T00:00:00Zold",
+            ),
+            _ => without(genuine(), "openid.sig"),
+        };
+        assert!(matches!(
+            steam.verify(&forged).await,
+            Err(OpenIdError::Rejected(_))
+        ));
+    }
+    assert_eq!(steam.calls().await, 0);
+    steam
+        .verify(&genuine())
+        .await
+        .expect("the one request is still there");
+}
+
+/// When the budget does run out, the caller can tell: it is not a
+/// rejection, it is not Steam's doing, and it comes with a time to retry.
+#[tokio::test]
+async fn an_exhausted_budget_is_reported_as_such() {
+    let one_request = RateLimit {
+        burst: 1,
+        per_second: 0.1,
+        max_concurrent: 1,
+        max_wait: Duration::from_millis(20),
+    };
+    let steam = steam_with_budget(one_request).await;
+    steam.verify(&genuine()).await.expect("accepted");
+
+    let err = steam.verify(&genuine()).await.expect_err("no budget");
+    assert!(matches!(err, OpenIdError::Unavailable(_)), "{err:?}");
+    assert!(err.is_throttled());
+    assert!(err.throttled_by_own_budget());
+    let wait = err.retry_after().expect("a time to retry");
+    assert!(
+        wait > Duration::from_secs(1) && wait <= Duration::from_secs(10),
+        "{wait:?}"
+    );
+    assert_eq!(steam.calls().await, 1, "Steam was not asked again");
+    let as_core: Error = err.into();
+    assert!(as_core.is_transient());
+
+    // Steam saying "too many requests" is throttling too, but not ours.
+    let throttled =
+        Steam::answering(ResponseTemplate::new(429).insert_header("retry-after", "30")).await;
+    let err = throttled.verify(&genuine()).await.expect_err("429");
+    assert!(err.is_throttled());
+    assert!(!err.throttled_by_own_budget());
+    assert_eq!(err.retry_after(), Some(Duration::from_secs(30)));
+
+    // And a rejection is neither.
+    let gullible = Steam::gullible().await;
+    let err = gullible
+        .verify(&without(genuine(), "openid.sig"))
+        .await
+        .expect_err("rejected");
+    assert!(!err.is_throttled() && !err.throttled_by_own_budget());
+    assert_eq!(err.retry_after(), None);
 }

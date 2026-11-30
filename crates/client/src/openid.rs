@@ -10,17 +10,51 @@
 //! general. It implements Steam's one flow, with every value that Steam
 //! always sends compared against a constant.
 //!
-//! What the caller still has to do, because it needs state this crate does
-//! not have:
+//! # What the caller must do
 //!
-//! - Put an unguessable `state` value in `return_to`, bound to the browser
-//!   session, and pass that exact URL to [`OpenIdVerifier::verify`]. OpenID
-//!   2.0 has no protection of its own against login CSRF.
-//! - Record [`VerifiedLogin::nonce`] and reject a nonce seen before. The
-//!   verifier bounds how old a nonce may be ([`NONCE_MAX_AGE`]), so nonces
-//!   only need to be remembered for that long (twice that, to cover clock
-//!   skew in both directions).
-//! - Never log the callback parameters.
+//! [`OpenIdVerifier::verify`] cannot make a sign-in safe on its own. It
+//! needs state this crate does not have, and it spends a budget that all
+//! users share. A caller that skips any of the following has a broken
+//! sign-in, however carefully the assertion itself is checked:
+//!
+//! 1. **Bind the sign-in to the browser, and check that before calling
+//!    `verify`.** Put an unguessable, single-use `state` value in
+//!    `return_to`, remember it server-side together with a cookie or other
+//!    secret held by the browser that started the sign-in, and when the
+//!    callback arrives look the `state` up, compare the browser's secret,
+//!    and reject the request if either is missing or wrong. OpenID 2.0 has
+//!    no protection of its own against login CSRF. Only then call `verify`,
+//!    with the exact `return_to` that was stored for that `state`, never
+//!    one rebuilt from the incoming request.
+//!
+//!    This gate is also what protects the verification budget. Every call
+//!    that passes the local checks costs one request to Steam, drawn from
+//!    one budget for the whole server (see below). A callback without a
+//!    pending sign-in behind it must never reach `verify`: otherwise anyone
+//!    can use up the budget with made-up callbacks and lock real users out.
+//!    Consume the pending sign-in when its callback arrives, so each one
+//!    buys at most one verification.
+//! 2. **Accept each nonce once.** Record [`VerifiedLogin::nonce`] in a
+//!    store shared by all instances of the server and reject a nonce that
+//!    is already there. The verifier bounds the timestamp in a nonce to
+//!    between [`NONCE_MAX_AGE`] in the past and [`NONCE_MAX_CLOCK_SKEW`] in
+//!    the future, so a nonce must be remembered for [`NONCE_RETENTION`]
+//!    after it was accepted; forgetting it sooner allows a replay.
+//! 3. **Never log the callback parameters.** They are a bearer credential
+//!    until the nonce has been recorded.
+//!
+//! # The verification budget
+//!
+//! Requests to Steam are rate limited per verifier
+//! ([`RateLimit::STEAM_COMMUNITY`] unless [`OpenIdVerifier::with_limit`]
+//! says otherwise). Everything that can be checked without Steam is
+//! checked first and costs nothing, so malformed forgeries never touch the
+//! budget; well-formed ones do, which is why the gate in point 1 matters.
+//! When the budget is exhausted, or Steam itself throttles, `verify` fails
+//! with [`OpenIdError::Unavailable`]: [`OpenIdError::is_throttled`] says
+//! so, [`OpenIdError::throttled_by_own_budget`] tells the two apart, and
+//! [`OpenIdError::retry_after`] says when to try again. The assertion was
+//! not judged; the user can simply sign in again.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,24 +63,52 @@ use steam_mcp_core::ports::Clock;
 use steam_mcp_core::{Error, SteamId};
 use url::Url;
 
-use crate::http::{HttpConfig, RateLimit, Request, RetryPolicy, Upstream};
+use crate::http::{self, HttpConfig, RateLimit, Request, RetryPolicy, Upstream};
 
 /// Steam's OpenID provider endpoint: where the browser is sent, and the
 /// only value accepted in `openid.op_endpoint`.
 pub const STEAM_OPENID_ENDPOINT: &str = "https://steamcommunity.com/openid/login";
 
-/// How far a response nonce's timestamp may be from the current time.
+/// How far in the past a response nonce's timestamp may lie.
 pub const NONCE_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// How far in the future a response nonce's timestamp may lie, to allow
+/// for this server's clock running behind Steam's.
+pub const NONCE_MAX_CLOCK_SKEW: Duration = Duration::from_secs(60);
+
+/// How long the caller must remember an accepted nonce: until an assertion
+/// carrying it can no longer pass the timestamp check.
+pub const NONCE_RETENTION: Duration =
+    Duration::from_secs(NONCE_MAX_AGE.as_secs() + NONCE_MAX_CLOCK_SKEW.as_secs());
 
 const NAMESPACE: &str = "http://specs.openid.net/auth/2.0";
 const IDENTIFIER_SELECT: &str = "http://specs.openid.net/auth/2.0/identifier_select";
 const CLAIMED_ID_PREFIX: &str = "https://steamcommunity.com/openid/id/";
 
 /// The fields Steam signs, in the order Steam lists them. Requiring exactly
-/// this list means the signature is known to cover the claimed id, the
-/// return URL and the nonce.
+/// this list means the signature is known to cover the endpoint, the
+/// claimed id, the identity, the return URL, the nonce and the association
+/// handle.
 const SIGNED_FIELDS: &str =
     "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle";
+
+/// Every `openid.*` parameter of a positive assertion from Steam. A
+/// callback must carry each of them exactly once and no other.
+const ASSERTION_FIELDS: [&str; 10] = [
+    "ns",
+    "mode",
+    "op_endpoint",
+    "claimed_id",
+    "identity",
+    "return_to",
+    "response_nonce",
+    "assoc_handle",
+    "signed",
+    "sig",
+];
+
+/// OpenID 2.0 limits a nonce and an association handle to 255 characters.
+const MAX_TOKEN_CHARS: usize = 255;
 
 /// Verification should not hold a browser redirect open for long.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(6);
@@ -92,6 +154,14 @@ pub enum Rejection {
     ReturnToMismatch,
     #[error("the response nonce is malformed")]
     MalformedNonce,
+    /// The callback carries a parameter in or near the `openid.` namespace
+    /// that a Steam assertion does not have. It is refused rather than
+    /// ignored: what Steam's parser would make of it is unknowable from
+    /// here.
+    #[error("the callback carries an OpenID parameter that Steam does not send")]
+    UnexpectedField,
+    #[error("an OpenID parameter has a malformed value: {0}")]
+    MalformedField(&'static str),
     #[error("the assertion is too old or from the future")]
     StaleNonce,
     #[error("Steam did not confirm the assertion")]
@@ -108,6 +178,30 @@ pub enum OpenIdError {
     /// cannot be accepted; the user should try signing in again.
     #[error("Steam sign-in could not be verified: {0}")]
     Unavailable(#[source] Error),
+}
+
+impl OpenIdError {
+    /// Whether the sign-in failed because verification is being rate
+    /// limited, by Steam or by this server's own budget. An HTTP layer
+    /// should answer 429 or 503 with a `Retry-After`, not "sign-in failed".
+    pub fn is_throttled(&self) -> bool {
+        matches!(self, OpenIdError::Unavailable(Error::RateLimited { .. }))
+    }
+
+    /// Whether it was this server's own verification budget that ran out,
+    /// as opposed to Steam answering "too many requests". The first means
+    /// the callback endpoint is being flooded or the budget is too small.
+    pub fn throttled_by_own_budget(&self) -> bool {
+        matches!(self, OpenIdError::Unavailable(error) if http::throttled_by_own_queue(error))
+    }
+
+    /// When trying again may work, if that is known.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            OpenIdError::Unavailable(Error::RateLimited { retry_after, .. }) => *retry_after,
+            _ => None,
+        }
+    }
 }
 
 impl From<OpenIdError> for Error {
@@ -145,11 +239,20 @@ impl std::fmt::Debug for OpenIdVerifier {
 }
 
 impl OpenIdVerifier {
-    /// A verifier that asks Steam Community itself.
+    /// A verifier that asks Steam Community itself, with the default
+    /// verification budget ([`RateLimit::STEAM_COMMUNITY`]).
     pub fn new(clock: Arc<dyn Clock>) -> Result<Self, Error> {
+        Self::with_limit(clock, RateLimit::STEAM_COMMUNITY)
+    }
+
+    /// Like [`OpenIdVerifier::new`] with an explicit verification budget:
+    /// how many confirmation requests may go to Steam, and how long a
+    /// callback may wait for one. See the module documentation for what
+    /// the budget protects and what it cannot.
+    pub fn with_limit(clock: Arc<dyn Clock>, limit: RateLimit) -> Result<Self, Error> {
         let endpoint =
             Url::parse(STEAM_OPENID_ENDPOINT).expect("the endpoint constant is a valid URL");
-        Self::at(endpoint, clock)
+        Self::at(endpoint, clock, limit)
     }
 
     /// A verifier that sends its confirmation request to `endpoint` instead
@@ -157,10 +260,20 @@ impl OpenIdVerifier {
     /// callback must still name the real Steam endpoint.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_endpoint_for_tests(endpoint: Url, clock: Arc<dyn Clock>) -> Result<Self, Error> {
-        Self::at(endpoint, clock)
+        Self::at(endpoint, clock, RateLimit::STEAM_COMMUNITY)
     }
 
-    fn at(endpoint: Url, clock: Arc<dyn Clock>) -> Result<Self, Error> {
+    /// [`OpenIdVerifier::with_endpoint_for_tests`] with an explicit budget.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_endpoint_and_limit_for_tests(
+        endpoint: Url,
+        clock: Arc<dyn Clock>,
+        limit: RateLimit,
+    ) -> Result<Self, Error> {
+        Self::at(endpoint, clock, limit)
+    }
+
+    fn at(endpoint: Url, clock: Arc<dyn Clock>, limit: RateLimit) -> Result<Self, Error> {
         let config = HttpConfig {
             request_timeout: VERIFY_TIMEOUT,
             // The confirmation is never repeated: Steam is believed to
@@ -170,45 +283,37 @@ impl OpenIdVerifier {
             retry: RetryPolicy::NONE,
             ..HttpConfig::default()
         };
-        let steam = Upstream::new(
-            "Steam OpenID",
-            endpoint,
-            RateLimit::STEAM_COMMUNITY,
-            &config,
-        )?;
+        let steam = Upstream::new("Steam OpenID", endpoint, limit, &config)?;
         Ok(OpenIdVerifier { steam, clock })
     }
 
     /// Checks the query parameters of a callback request.
     ///
+    /// Call this only for a callback that belongs to a pending sign-in of
+    /// the browser that sent it (see the module documentation): each call
+    /// that passes the local checks spends one request of a budget shared
+    /// by every user.
+    ///
     /// `callback_params` are all decoded query parameters of the request,
-    /// in any order; parameters outside the `openid.` namespace (such as
-    /// the caller's `state`) are ignored. `expected_return_to` is the URL
-    /// that was given to [`authorization_url`] for this sign-in, taken from
-    /// the server's own configuration and session, never rebuilt from the
-    /// incoming request.
+    /// in any order. Parameters outside the `openid` namespace (such as
+    /// the caller's `state`) are ignored. Inside it, the callback must
+    /// carry exactly the ten parameters of a Steam assertion, each once:
+    /// a repeated, unknown or oddly spelled `openid` parameter is a
+    /// rejection. `expected_return_to` is the URL that was given to
+    /// [`authorization_url`] for this sign-in, taken from the server's own
+    /// record of that sign-in, never rebuilt from the incoming request.
     ///
     /// Everything is checked locally first, in the order of the published
     /// advisories for Steam OpenID integrations, and Steam is only asked
-    /// about assertions that pass.
+    /// about assertions that pass. What Steam is sent is built from the
+    /// checked values alone; nothing else from the callback is forwarded.
     pub async fn verify(
         &self,
         callback_params: &[(String, String)],
         expected_return_to: &Url,
     ) -> Result<VerifiedLogin, OpenIdError> {
-        let field = |name: &'static str| -> Result<&str, Rejection> {
-            let mut values = callback_params
-                .iter()
-                .filter(|(key, _)| key.strip_prefix("openid.") == Some(name))
-                .map(|(_, value)| value.as_str());
-            let value = values.next().ok_or(Rejection::MissingField(name))?;
-            // A second copy could make Steam check one value while we read
-            // the other.
-            if values.next().is_some() {
-                return Err(Rejection::DuplicateField(name));
-            }
-            Ok(value)
-        };
+        let assertion = Assertion::read(callback_params)?;
+        let field = |name: &'static str| assertion.field(name);
 
         if field("mode")? != "id_res" || field("ns")? != NAMESPACE {
             return Err(Rejection::NotAnAssertion.into());
@@ -231,24 +336,45 @@ impl OpenIdVerifier {
             return Err(Rejection::ReturnToMismatch.into());
         }
         let nonce = field("response_nonce")?;
+        if !is_token(nonce) {
+            return Err(Rejection::MalformedNonce.into());
+        }
         let issued_at = nonce_time(nonce).ok_or(Rejection::MalformedNonce)?;
-        if self.clock.now().abs_diff(issued_at) > NONCE_MAX_AGE.as_secs() {
+        let now = self.clock.now();
+        let too_old = now.saturating_sub(issued_at) > NONCE_MAX_AGE.as_secs() as i64;
+        let too_new = issued_at.saturating_sub(now) > NONCE_MAX_CLOCK_SKEW.as_secs() as i64;
+        if too_old || too_new {
             return Err(Rejection::StaleNonce.into());
         }
-        field("assoc_handle")?;
-        field("sig")?;
+        let assoc_handle = field("assoc_handle")?;
+        if !is_token(assoc_handle) {
+            return Err(Rejection::MalformedField("assoc_handle").into());
+        }
+        let sig = field("sig")?;
+        if !is_signature(sig) {
+            return Err(Rejection::MalformedField("sig").into());
+        }
 
-        // Steam re-computes the signature over the values it is sent, so
-        // every `openid.*` parameter is echoed unchanged; only the mode
-        // differs.
-        let form: Vec<(String, String)> = callback_params
-            .iter()
-            .filter(|(key, _)| key.starts_with("openid."))
-            .map(|(key, value)| match key.as_str() {
-                "openid.mode" => (key.clone(), "check_authentication".to_owned()),
-                _ => (key.clone(), value.clone()),
-            })
-            .collect();
+        // Steam re-computes the signature over the values it is sent. The
+        // request is written out field by field from the values checked
+        // above, so it holds exactly the signed fields plus what the
+        // protocol needs, whatever else the callback contained. Only the
+        // mode differs from the assertion.
+        let form: Vec<(String, String)> = [
+            ("openid.ns", NAMESPACE),
+            ("openid.mode", "check_authentication"),
+            ("openid.op_endpoint", STEAM_OPENID_ENDPOINT),
+            ("openid.claimed_id", claimed_id),
+            ("openid.identity", claimed_id),
+            ("openid.return_to", expected_return_to.as_str()),
+            ("openid.response_nonce", nonce),
+            ("openid.assoc_handle", assoc_handle),
+            ("openid.signed", SIGNED_FIELDS),
+            ("openid.sig", sig),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
         let reply = self
             .steam
             .send(&Request::post("").form(form))
@@ -274,6 +400,70 @@ impl OpenIdVerifier {
             nonce: nonce.to_owned(),
         })
     }
+}
+
+/// The `openid.*` parameters of a callback, known to be exactly the ones a
+/// Steam assertion has, each at most once.
+struct Assertion<'a>([Option<&'a str>; ASSERTION_FIELDS.len()]);
+
+impl<'a> Assertion<'a> {
+    fn read(callback_params: &'a [(String, String)]) -> Result<Self, Rejection> {
+        let mut values = [None; ASSERTION_FIELDS.len()];
+        for (key, value) in callback_params {
+            let known = key
+                .strip_prefix("openid.")
+                .and_then(|name| ASSERTION_FIELDS.iter().position(|field| *field == name));
+            match known {
+                Some(index) => {
+                    // A second copy could make Steam check one value while
+                    // we read the other.
+                    if values[index].replace(value.as_str()).is_some() {
+                        return Err(Rejection::DuplicateField(ASSERTION_FIELDS[index]));
+                    }
+                }
+                None if in_openid_namespace(key) => return Err(Rejection::UnexpectedField),
+                None => {}
+            }
+        }
+        Ok(Assertion(values))
+    }
+
+    fn field(&self, name: &'static str) -> Result<&'a str, Rejection> {
+        ASSERTION_FIELDS
+            .iter()
+            .position(|field| *field == name)
+            .and_then(|index| self.0[index])
+            .ok_or(Rejection::MissingField(name))
+    }
+}
+
+/// Whether a parameter name could be taken for an OpenID parameter by some
+/// parser: `openid` in any letter case, after any leading whitespace or
+/// control characters. Deliberately broad. Request parsers differ in how
+/// they fold case, dots, spaces, brackets and NUL bytes, and a name that
+/// one of them maps onto a signed field would let the provider check a
+/// different value than the one read here.
+fn in_openid_namespace(key: &str) -> bool {
+    let name = key.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    name.get(..6)
+        .is_some_and(|start| start.eq_ignore_ascii_case("openid"))
+}
+
+/// A nonce or association handle as OpenID 2.0 defines them: 1 to 255
+/// printable ASCII characters without spaces.
+fn is_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_TOKEN_CHARS
+        && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// A Base64 signature of plausible length.
+fn is_signature(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_TOKEN_CHARS
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 /// Extracts the account from a claimed id.
@@ -388,6 +578,49 @@ mod tests {
         ] {
             assert_eq!(nonce_time(bad), None, "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn anything_resembling_an_openid_parameter_is_in_the_namespace() {
+        for key in [
+            "openid.sig",
+            "openid.claimed.id",
+            "openid.",
+            "openid",
+            "OpenID.sig",
+            "OPENID_SIG",
+            " openid.sig",
+            "\topenid.sig",
+            "\0openid.sig",
+            "openid[sig]",
+            "openid%2Esig",
+            "openidsig",
+        ] {
+            assert!(in_openid_namespace(key), "{key:?}");
+        }
+        for key in [
+            "state",
+            "",
+            "open",
+            "x.openid.sig",
+            "my_openid",
+            "ｏpenid.sig",
+        ] {
+            assert!(!in_openid_namespace(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn tokens_and_signatures_must_be_plain() {
+        assert!(is_token("1234567890"));
+        assert!(is_token("2026-11-29T12:00:00ZYx8kPz1aQ=="));
+        assert!(is_signature("W0u5DRbtHE1GG0ZKXjerUZDUGmc="));
+        for bad in ["", "a b", "a\nb", "a\0", "é", &"x".repeat(256)] {
+            assert!(!is_token(bad), "{bad:?}");
+            assert!(!is_signature(bad), "{bad:?}");
+        }
+        assert!(!is_signature("abc&openid.mode=x"));
+        assert!(!is_signature("abc-_"));
     }
 
     #[test]

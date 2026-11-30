@@ -24,11 +24,6 @@
 //! requested. Hosted clients do not reliably ask for it, and a session
 //! that ended every hour would send the user through Steam each time.
 
-// Every step here either yields a value or the response that ends the
-// request, which is what `?` is for. Boxing the response would buy nothing:
-// one is built per request either way.
-#![allow(clippy::result_large_err)]
-
 use std::sync::Arc;
 
 use axum::extract::{Request, State};

@@ -115,8 +115,11 @@ scenario('oauth private: the SDK discovers the sign-in, registers, signs in thro
   const browser = person(steam, ROBIN);
   const consent = await browser.open(started.authorizationUrl);
   assert.equal(consent.heading, 'Allow access to your Steam data?', consent.text);
-  // The sign-in belongs to this browser: one cookie of the server, gone once the question is answered.
-  assert.deepEqual(Object.keys(browser.cookies(issuer)), ['steam-mcp-signin']);
+  // The sign-in belongs to this browser: one cookie of the server, named after this sign-in,
+  // gone once the question is answered.
+  const signinCookies = Object.keys(browser.cookies(issuer));
+  assert.equal(signinCookies.length, 1, signinCookies.join(', '));
+  assert.match(signinCookies[0], /^steam-mcp-signin-[A-Za-z0-9_-]+$/);
   const landed = await browser.submit(consent, 'allow');
   assert.deepEqual(Object.keys(browser.cookies(issuer)), []);
   assert.deepEqual(
@@ -133,7 +136,7 @@ scenario('oauth private: the SDK discovers the sign-in, registers, signs in thro
   // The server asked Steam itself whether the sign-in was genuine, once.
   assert.deepEqual(steam.confirmations, [{ steamId: ROBIN, valid: true }]);
   // The consent page names the application, where the sign-in goes, and the account.
-  assert.match(consent.text, /Steam MCP interop suite \(self-reported name, not verified\)/);
+  assert.match(consent.text, /An application calling itself "Steam MCP interop suite" \(unverified\)/);
   assert.ok(consent.text.includes(new URL(host.redirectUrl).host), 'the redirect host is shown');
   assert.match(consent.text, new RegExp(`Robin \\(SteamID ${ROBIN}\\)`));
   assert.match(consent.text, /not affiliated with Valve or Steam/);

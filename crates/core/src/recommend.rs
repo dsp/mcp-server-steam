@@ -9,6 +9,26 @@
 //! owned). The `similar` source ranks that same pool by similarity to the
 //! named games.
 //!
+//! # Which candidates are looked up
+//!
+//! Store data costs one lookup per game and a request has a budget of
+//! them, so [`plan_candidates`] decides what to look up from what is
+//! already in hand. First it removes what could never be shown: games
+//! shown in the last three weeks, dismissed ones, games the user rated
+//! and games a memory refuses. Only then is the budget applied, so
+//! nothing that would be dropped anyway takes a slot.
+//!
+//! A backlog larger than its share of the budget is split in two. Up to
+//! half goes to a priority group: games tried in the last ninety days and
+//! games whose name shares a stem with a game played for ten hours or
+//! more. The rest of the backlog lies on a ring, each game at a position
+//! derived from its id; the ring is cut into as many arcs as it takes to
+//! cover it (each arc is expected to fill 85% of the daily window) and
+//! the day number selects the arc. Asking on consecutive days therefore
+//! walks through the whole backlog, and a game leaving the backlog does
+//! not shift the others. The result says how much was looked at and how
+//! many days a full pass takes.
+//!
 //! # Score
 //!
 //! A candidate's score is a weighted mean of the components that apply to
@@ -18,6 +38,7 @@
 //! |------------------|--------|-----------------------------------------|
 //! | taste fit        | 0.70   | the taste model is usable               |
 //! | review quality   | 0.30   | always                                  |
+//! | popularity       | 0.10   | the taste model is usable               |
 //! | requested traits | 0.35   | the request names `include_traits`      |
 //! | similarity       | 1.00   | the request names `similar_to`          |
 //! | taste fit        | 0.20   | fallback: taste model not usable        |
@@ -34,7 +55,7 @@
 //! # Diversity
 //!
 //! The list is picked greedily by maximal marginal relevance: each pick
-//! maximises `score − 30 × (similarity to the closest game already
+//! maximises `score − 35 × (similarity to the closest game already
 //! picked)`. Afterwards every requested source that has a reasonable
 //! candidate gets at least one slot. The final list is presented by
 //! score.
@@ -42,10 +63,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::constraints::Constraints;
+use crate::constraints::{Constraints, Evaluation};
 use crate::ids::AppId;
 use crate::library::{is_backlog, played_recently};
-use crate::memory::{Memory, RecommendationLogEntry, RecommendationOutcome, Sentiment};
+use crate::memory::{
+    GameVerdict, Memory, MemoryId, RecommendationLogEntry, RecommendationOutcome, Rule, Sentiment,
+};
 use crate::model::{
     AppKind, FeaturedLists, OwnedGame, Price, ReviewSummary, StoreApp, StoreList, UnixSeconds,
     WishlistItem,
@@ -101,6 +124,14 @@ const W_FIT_UNPROVEN: f64 = 0.20;
 /// widely played games are the safer suggestion.
 const W_POPULARITY: f64 = 0.25;
 
+/// Weight of popularity when the taste model is usable. Small: it
+/// settles ties between equally fitting, equally rated games in favour
+/// of the one many people have played (a 96% rating from a few hundred
+/// reviews says less than 91% from ninety thousand, beyond what the
+/// Wilson bound already takes off), and cannot lift a worse fit over a
+/// better one by more than a few points.
+const W_REACH: f64 = 0.10;
+
 /// Points a game at the deepest discount gains. A discount nudges
 /// between comparable games; eight points cannot lift a poor fit over a
 /// good one. It is a bonus rather than a weighted component so that a
@@ -121,10 +152,16 @@ const WISHLIST_PRIORITY_BONUS: f64 = 3.0;
 
 /// Points an identical twin of an already picked game loses: about the
 /// gap between a strong match and a neutral, well-reviewed game. Games
-/// sharing half of their weighted traits lose 15. This breaks up a run
+/// sharing half of their weighted traits lose 17. This breaks up a run
 /// of sequels and editions without replacing strong matches by
 /// irrelevant games.
-const DIVERSITY_PENALTY: f64 = 30.0;
+const DIVERSITY_PENALTY: f64 = 35.0;
+
+/// Points a candidate loses when a saved rule could not be checked for it
+/// (no Steam Deck rating, no reviews). Enough to rank it behind an equal
+/// candidate that verifiably satisfies the rule, never enough to hide a
+/// clearly better match.
+const UNVERIFIED_PENALTY: f64 = 5.0;
 
 /// Least score for a candidate to be given its source's guaranteed slot.
 const REPRESENTATIVE_MIN_SCORE: f64 = 45.0;
@@ -218,69 +255,298 @@ fn in_backlog_pool(game: &OwnedGame, now: UnixSeconds) -> bool {
     is_backlog(game) && !played_recently(game, now)
 }
 
+/// How long after its last launch a barely played game counts as
+/// "recently tried". Steam does not say when a game was bought; a short
+/// first session in the last three months is the nearest signal that it
+/// is a recent acquisition the user still has in mind.
+const RECENTLY_TRIED_SECONDS: i64 = 90 * DAY;
+
+/// Playtime from which a game's name makes its sequels and spin-offs
+/// worth looking up first: ten hours is past trying a game out.
+const SERIES_MIN_MINUTES: u32 = 10 * 60;
+
+/// Share of the backlog's lookups reserved for the priority group
+/// (recent tries and sequels). The other half rotates through the rest,
+/// so the priority group cannot crowd out coverage of a large backlog.
+const BACKLOG_PRIORITY_SHARE: usize = 2;
+
+/// Share of the daily rotation window that an arc of the backlog ring is
+/// expected to fill, in percent. At 85, an arc overflowing its window is
+/// a three-in-a-thousand event for a window of 120 games or more.
+const ROTATION_FILL_PERCENT: usize = 85;
+
+/// Everything [`plan_candidates`] decides from, all of it in hand before
+/// any store lookup.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanInput<'a> {
+    pub owned: &'a [OwnedGame],
+    pub wishlist: &'a [WishlistItem],
+    pub featured: &'a FeaturedLists,
+    pub memories: &'a [Memory],
+    /// Recent recommendation log, any order.
+    pub log: &'a [RecommendationLogEntry],
+    pub request: &'a RecommendRequest,
+    pub now: UnixSeconds,
+    /// Most candidates to look up.
+    pub cap: usize,
+}
+
 /// The apps whose store data [`recommend`] needs for a request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CandidatePlan {
     /// Candidate ids followed by the ids named in `similar_to`.
     pub ids: Vec<AppId>,
-    /// One sentence per source that was cut short by the cap.
+    /// One sentence per source that was cut short by the cap, and one
+    /// about games left out for having been shown recently.
     pub caveats: Vec<String>,
+    /// Backlog games that could be candidates, and how many of them the
+    /// plan looks up.
+    pub backlog_total: usize,
+    pub backlog_planned: usize,
+}
+
+/// What the recommendation log and the memories rule out before any
+/// lookup is spent on a game.
+struct Ruled {
+    /// Shown inside the repeat window (empty when repeats are allowed).
+    recent: BTreeSet<AppId>,
+    /// Dismissed inside the dismissal window.
+    dismissed: BTreeSet<AppId>,
+    /// Games the user has given any verdict on.
+    rated: BTreeSet<AppId>,
+    /// Rated "not interested" or "disliked": never recommended.
+    refused: BTreeSet<AppId>,
+}
+
+impl Ruled {
+    fn new(memories: &[Memory], log: &[RecommendationLogEntry], now: UnixSeconds) -> Self {
+        let (mut rated, mut refused) = (BTreeSet::new(), BTreeSet::new());
+        for (app, memory) in live_feedback(memories, now) {
+            rated.insert(app);
+            if refusal(memory).is_some() {
+                refused.insert(app);
+            }
+        }
+        Ruled {
+            recent: logged(log, now, REPEAT_WINDOW_SECONDS, false),
+            dismissed: logged(log, now, DISMISSED_WINDOW_SECONDS, true),
+            rated,
+            refused,
+        }
+    }
+}
+
+/// The feedback memory in force for each rated game: of several live
+/// memories on one game, the most recently updated.
+fn live_feedback(memories: &[Memory], now: UnixSeconds) -> BTreeMap<AppId, &Memory> {
+    let mut live: Vec<&Memory> = memories.iter().filter(|m| m.is_active(now)).collect();
+    live.sort_by(|a, b| {
+        a.updated_at
+            .cmp(&b.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    live.into_iter()
+        .filter_map(|memory| match &memory.rule {
+            Some(Rule::GameFeedback { app_id, .. }) => Some((*app_id, memory)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The name the user gave feedback under and why the game is never
+/// recommended, when the memory says "not interested" or "disliked".
+fn refusal(memory: &Memory) -> Option<(&str, &'static str)> {
+    match &memory.rule {
+        Some(Rule::GameFeedback { name, verdict, .. }) => match verdict {
+            GameVerdict::NotInterested => {
+                Some((name, "You said you are not interested in this game."))
+            }
+            GameVerdict::Disliked => Some((name, "You said you disliked this game.")),
+            GameVerdict::Loved | GameVerdict::Liked | GameVerdict::Mixed => None,
+        },
+        _ => None,
+    }
+}
+
+/// App ids logged with (or without) the dismissed outcome inside a window.
+fn logged(
+    log: &[RecommendationLogEntry],
+    now: UnixSeconds,
+    window: i64,
+    dismissed: bool,
+) -> BTreeSet<AppId> {
+    log.iter()
+        .filter(|e| (e.outcome == RecommendationOutcome::Dismissed) == dismissed)
+        .filter(|e| now.saturating_sub(e.at) <= window)
+        .map(|e| e.app_id)
+        .collect()
+}
+
+/// "3 games were left out for having been recommended in the last 21
+/// days; set allow_repeats to include them."
+fn repeat_caveat(repeats: usize) -> String {
+    let games = if repeats == 1 {
+        "game was"
+    } else {
+        "games were"
+    };
+    format!(
+        "{repeats} {games} left out for having been recommended in the last {} days; set allow_repeats to include them.",
+        REPEAT_WINDOW_SECONDS / DAY
+    )
 }
 
 /// Chooses which candidates to look up, at most `cap` of them.
 ///
 /// Looking up store data is the expensive part of a recommendation, and a
-/// backlog can hold thousands of games. Each requested source gets an
-/// equal share of the cap; what one source does not use goes to the
-/// others. Within a source: the wishlist in the user's priority order,
-/// the store lists interleaved, and the backlog newest app first (higher
-/// app ids are newer store entries, and a recent purchase is likelier to
-/// still be wanted than bundle filler from a decade ago).
-pub fn plan_candidates(
-    owned: &[OwnedGame],
-    wishlist: &[WishlistItem],
-    featured: &FeaturedLists,
-    request: &RecommendRequest,
-    now: UnixSeconds,
-    cap: usize,
-) -> CandidatePlan {
+/// backlog can hold thousands of games. So everything that can be decided
+/// without a lookup is decided first: games shown in the last weeks,
+/// dismissed games and games the user has already rated never take a
+/// slot. Each requested source then gets an equal share of the cap; what
+/// one source does not use goes to the others. Within a source: the
+/// wishlist in the user's priority order, the store lists interleaved,
+/// and the backlog as chosen by [`choose_backlog`].
+pub fn plan_candidates(input: &PlanInput<'_>) -> CandidatePlan {
+    let (request, now) = (input.request, input.now);
     let origins = Origins::resolve(request);
-    let owned_ids: BTreeSet<AppId> = owned.iter().map(|g| g.app_id).collect();
+    let ruled = Ruled::new(input.memories, input.log, now);
+    let owned_ids: BTreeSet<AppId> = input.owned.iter().map(|g| g.app_id).collect();
     let named: BTreeSet<AppId> = request.similar_to.iter().copied().collect();
-    let wanted = |id: &AppId| !owned_ids.contains(id) && !named.contains(id);
+    let repeat = |id: &AppId| !request.allow_repeats && ruled.recent.contains(id);
+    let open = |id: &AppId| !named.contains(id) && !ruled.dismissed.contains(id);
+    let buyable = |id: &AppId| open(id) && !owned_ids.contains(id) && !ruled.refused.contains(id);
+    let mut repeats: BTreeSet<AppId> = BTreeSet::new();
+    let mut fresh = |ids: Vec<AppId>| -> Vec<AppId> {
+        let (again, new): (Vec<AppId>, Vec<AppId>) = ids.into_iter().partition(&repeat);
+        repeats.extend(again);
+        new
+    };
 
-    let mut wished: Vec<&WishlistItem> = wishlist.iter().filter(|w| wanted(&w.app_id)).collect();
-    wished.sort_by(|a, b| wishlist_order(a, b));
-    let mut backlog: Vec<AppId> = owned
+    let mut wished: Vec<&WishlistItem> = input
+        .wishlist
         .iter()
-        .filter(|g| in_backlog_pool(g, now) && !named.contains(&g.app_id))
-        .map(|g| g.app_id)
+        .filter(|w| buyable(&w.app_id))
         .collect();
-    backlog.sort_unstable_by(|a, b| b.cmp(a));
-    backlog.dedup();
+    wished.sort_by(|a, b| wishlist_order(a, b));
+    let wished: Vec<AppId> = wished.iter().map(|w| w.app_id).collect();
+    let store: Vec<AppId> = input
+        .featured
+        .released_ids()
+        .into_iter()
+        .filter(buyable)
+        .collect();
+    let mut backlog: Vec<&OwnedGame> = input
+        .owned
+        .iter()
+        .filter(|g| in_backlog_pool(g, now) && open(&g.app_id) && !ruled.rated.contains(&g.app_id))
+        .collect();
+    backlog.sort_by_key(|g| g.app_id);
+    backlog.dedup_by_key(|g| g.app_id);
 
-    let lists = [
-        (
-            RecommendationSource::Wishlist,
-            wished.iter().map(|w| w.app_id).collect::<Vec<_>>(),
-        ),
-        (
-            RecommendationSource::Store,
-            featured.released_ids().into_iter().filter(wanted).collect(),
-        ),
-        (RecommendationSource::Backlog, backlog),
+    let wished = if origins.wishlist {
+        fresh(wished)
+    } else {
+        Vec::new()
+    };
+    let store = if origins.store {
+        fresh(store)
+    } else {
+        Vec::new()
+    };
+    if origins.backlog {
+        let ids = fresh(backlog.iter().map(|g| g.app_id).collect());
+        backlog.retain(|g| ids.contains(&g.app_id));
+    } else {
+        backlog.clear();
+    }
+
+    let sizes = [
+        (RecommendationSource::Wishlist, wished.len()),
+        (RecommendationSource::Store, store.len()),
+        (RecommendationSource::Backlog, backlog.len()),
     ];
-    let active: Vec<(RecommendationSource, Vec<AppId>)> = lists
+    let active: Vec<(RecommendationSource, usize)> = sizes
         .into_iter()
         .filter(|(source, _)| origins.enabled(*source))
         .collect();
-    let mut plan = allocate(&active, cap);
+    let taken = allocate(&active, input.cap);
+    let share = |source| {
+        taken
+            .iter()
+            .find(|(s, _)| *s == source)
+            .map_or(0, |(_, count)| *count)
+    };
+
+    let mut plan = CandidatePlan {
+        backlog_total: backlog.len(),
+        backlog_planned: share(RecommendationSource::Backlog),
+        ..CandidatePlan::default()
+    };
+    let (chosen, pass_days) = choose_backlog(&backlog, input.owned, now, plan.backlog_planned);
+    let picks = [
+        (
+            RecommendationSource::Wishlist,
+            &wished[..share(RecommendationSource::Wishlist)],
+            wished.len(),
+        ),
+        (
+            RecommendationSource::Store,
+            &store[..share(RecommendationSource::Store)],
+            store.len(),
+        ),
+        (RecommendationSource::Backlog, &chosen[..], backlog.len()),
+    ];
+    for (source, ids, available) in picks {
+        for id in ids {
+            if !plan.ids.contains(id) {
+                plan.ids.push(*id);
+            }
+        }
+        if ids.len() >= available {
+            continue;
+        }
+        plan.caveats.push(if source == RecommendationSource::Backlog {
+            format!(
+                "Looked at {} of your {available} backlog games this time: games you tried recently, games from series you have played, and a part of the rest that changes every day. Asking on other days covers more; all of it takes about {pass_days} days.",
+                ids.len()
+            )
+        } else {
+            format!(
+                "Only {} of {available} {} candidates were considered to keep the request fast.",
+                ids.len(),
+                source_name(source)
+            )
+        });
+    }
+    if !repeats.is_empty() {
+        plan.caveats.push(repeat_caveat(repeats.len()));
+    }
     for id in &request.similar_to {
         if !plan.ids.contains(id) {
             plan.ids.push(*id);
         }
     }
     plan
+}
+
+/// True when a request draws on the store's featured lists, so they are
+/// worth fetching.
+pub fn wants_store(request: &RecommendRequest) -> bool {
+    Origins::resolve(request).store
+}
+
+/// True when a request draws on the wishlist.
+pub fn wants_wishlist(request: &RecommendRequest) -> bool {
+    Origins::resolve(request).wishlist
+}
+
+/// A sample of the backlog of at most `budget` games, chosen like the
+/// backlog candidates of a recommendation: see [`choose_backlog`].
+pub fn backlog_sample(owned: &[OwnedGame], now: UnixSeconds, budget: usize) -> Vec<AppId> {
+    let mut backlog: Vec<&OwnedGame> = owned.iter().filter(|g| is_backlog(g)).collect();
+    backlog.sort_by_key(|g| g.app_id);
+    backlog.dedup_by_key(|g| g.app_id);
+    choose_backlog(&backlog, owned, now, budget).0
 }
 
 /// Ranked wishlist entries first, in rank order; unranked ones after,
@@ -293,34 +559,183 @@ fn wishlist_order(a: &WishlistItem, b: &WishlistItem) -> Ordering {
         .then_with(|| a.app_id.cmp(&b.app_id))
 }
 
-/// Splits `cap` between the lists: an equal share each, then leftovers
-/// in list order.
-fn allocate(lists: &[(RecommendationSource, Vec<AppId>)], cap: usize) -> CandidatePlan {
-    let share = cap.checked_div(lists.len()).unwrap_or(0);
-    let mut taken: Vec<usize> = lists.iter().map(|(_, ids)| ids.len().min(share)).collect();
-    let mut spare = cap.saturating_sub(taken.iter().sum());
-    for (index, (_, ids)) in lists.iter().enumerate() {
-        let extra = (ids.len() - taken[index]).min(spare);
-        taken[index] += extra;
+/// Splits `cap` between sources of the given sizes: an equal share each,
+/// then leftovers in list order.
+fn allocate(
+    sizes: &[(RecommendationSource, usize)],
+    cap: usize,
+) -> Vec<(RecommendationSource, usize)> {
+    let share = cap.checked_div(sizes.len()).unwrap_or(0);
+    let mut taken: Vec<(RecommendationSource, usize)> = sizes
+        .iter()
+        .map(|(source, size)| (*source, (*size).min(share)))
+        .collect();
+    let mut spare = cap.saturating_sub(taken.iter().map(|(_, count)| count).sum());
+    for ((_, size), (_, count)) in sizes.iter().zip(&mut taken) {
+        let extra = (size - *count).min(spare);
+        *count += extra;
         spare -= extra;
     }
+    taken
+}
 
-    let mut plan = CandidatePlan::default();
-    for ((source, ids), count) in lists.iter().zip(taken) {
-        for id in &ids[..count] {
-            if !plan.ids.contains(id) {
-                plan.ids.push(*id);
+/// Picks `budget` backlog games to look up, using only what is known
+/// before any lookup.
+///
+/// Half of the budget goes to a **priority group**, best first:
+///
+/// 1. games from a series the user has played for ten hours or more,
+///    judged by name ("Hades II" after "Hades"), most-played series
+///    first;
+/// 2. games tried within the last three months, most recent first (the
+///    nearest thing to "recently bought" that Steam reports).
+///
+/// The other half **rotates**: the remaining games sit at fixed
+/// pseudo-random positions on a ring (a hash of the app id, so neither
+/// store age nor the alphabet decides). The ring is cut into as many
+/// arcs as it takes to look at everything, and each day reads from the
+/// start of the next arc. Asking on consecutive days therefore walks
+/// through the whole backlog, and asking twice on one day gives the same
+/// games. Because a game's position depends on nothing but its id, games
+/// leaving the backlog (shown, played, rated) do not move the others,
+/// and the walk does not skip anything on their account.
+///
+/// Returns the chosen ids and the number of days one full pass takes.
+fn choose_backlog(
+    backlog: &[&OwnedGame],
+    owned: &[OwnedGame],
+    now: UnixSeconds,
+    budget: usize,
+) -> (Vec<AppId>, u64) {
+    if budget >= backlog.len() {
+        return (backlog.iter().map(|g| g.app_id).collect(), 1);
+    }
+    let series = played_series(owned);
+    let mut priority: Vec<(u8, i64, AppId)> = backlog
+        .iter()
+        .filter_map(|game| {
+            let stem = series_stem(&game.name);
+            let played = series
+                .iter()
+                .filter(|(known, _)| continues_series(&stem, known))
+                .map(|(_, minutes)| *minutes)
+                .max();
+            let tried = game.last_played.filter(|at| {
+                game.playtime_minutes > 0 && now.saturating_sub(*at) <= RECENTLY_TRIED_SECONDS
+            });
+            match (played, tried) {
+                (Some(minutes), _) => Some((0, -i64::from(minutes), game.app_id)),
+                (None, Some(at)) => Some((1, -at, game.app_id)),
+                (None, None) => None,
             }
-        }
-        if count < ids.len() {
-            plan.caveats.push(format!(
-                "Only {count} of {} {} candidates were considered to keep the request fast.",
-                ids.len(),
-                source_name(*source)
-            ));
+        })
+        .collect();
+    priority.sort_unstable();
+    priority.truncate(budget / BACKLOG_PRIORITY_SHARE);
+    let mut chosen: Vec<AppId> = priority.into_iter().map(|(_, _, id)| id).collect();
+
+    let mut rest: Vec<AppId> = backlog
+        .iter()
+        .map(|g| g.app_id)
+        .filter(|id| !chosen.contains(id))
+        .collect();
+    rest.sort_by_key(|id| (scatter(id.0), *id));
+    let window = budget - chosen.len();
+    if window == 0 || rest.is_empty() {
+        return (chosen, 1);
+    }
+    // Arcs are sized a little under the window: positions are random, so
+    // an arc holds more games than the average now and then, and what
+    // does not fit in the window would be skipped on every pass.
+    let per_arc = (window * ROTATION_FILL_PERCENT / 100).max(1);
+    let arcs = u64::try_from(rest.len().div_ceil(per_arc))
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let day = now.div_euclid(DAY).unsigned_abs() % arcs;
+    let arc_start = (u64::MAX / arcs).saturating_mul(day);
+    let first = rest.partition_point(|id| scatter(id.0) < arc_start);
+    chosen.extend(rest.iter().cycle().skip(first).take(window.min(rest.len())));
+    (chosen, arcs)
+}
+
+/// A fixed pseudo-random position for an app id (the SplitMix64
+/// finaliser). Deterministic everywhere; unrelated to store age.
+fn scatter(id: u32) -> u64 {
+    let mut x = u64::from(id).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Words that mark an entry or edition of a series rather than name it.
+const EDITION_WORDS: &[&str] = &[
+    "the",
+    "a",
+    "of",
+    "and",
+    "edition",
+    "remastered",
+    "remaster",
+    "definitive",
+    "complete",
+    "goty",
+    "enhanced",
+    "deluxe",
+    "ultimate",
+    "anniversary",
+    "collection",
+    "hd",
+    "redux",
+    "ii",
+    "iii",
+    "iv",
+    "v",
+    "vi",
+    "vii",
+    "viii",
+    "ix",
+    "x",
+];
+
+/// The words that name a game's series: lower-case words of the title
+/// without numbers, numerals and edition words. "Dark Souls III" and
+/// "DARK SOULS: Remastered" both give `["dark", "souls"]`.
+fn series_stem(name: &str) -> Vec<String> {
+    name.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|word| !word.is_empty())
+        .filter(|word| !word.chars().all(|c| c.is_ascii_digit()))
+        .filter(|word| !EDITION_WORDS.contains(&word.as_str()))
+        .collect()
+}
+
+/// Series stems of the games played for ten hours or more, with the
+/// playtime of the most played entry.
+fn played_series(owned: &[OwnedGame]) -> Vec<(Vec<String>, u32)> {
+    let mut series: BTreeMap<Vec<String>, u32> = BTreeMap::new();
+    for game in owned
+        .iter()
+        .filter(|g| g.playtime_minutes >= SERIES_MIN_MINUTES)
+    {
+        let stem = series_stem(&game.name);
+        if is_distinctive(&stem) {
+            let minutes = series.entry(stem).or_default();
+            *minutes = (*minutes).max(game.playtime_minutes);
         }
     }
-    plan
+    series.into_iter().collect()
+}
+
+/// A stem names a series only when it is more than one short word:
+/// "Hades" and "Dark Souls" do, "Go" or "It" do not.
+fn is_distinctive(stem: &[String]) -> bool {
+    stem.len() >= 2 || stem.first().is_some_and(|word| word.chars().count() >= 4)
+}
+
+/// True when a title continues a played series: its stem starts with the
+/// whole stem of the played game.
+fn continues_series(stem: &[String], played: &[String]) -> bool {
+    stem.len() >= played.len() && stem[..played.len()] == *played
 }
 
 fn source_name(source: RecommendationSource) -> &'static str {
@@ -364,6 +779,8 @@ struct Candidate<'a> {
     owned: Option<&'a OwnedGame>,
     wish: Option<&'a WishlistItem>,
     fit: FitScore,
+    /// The saved rules checked against this candidate.
+    rules: Evaluation,
     vector: TraitVector,
     /// Display names of the candidate's traits that match `include_traits`.
     requested: Vec<String>,
@@ -434,25 +851,28 @@ pub fn recommend(input: &RecommendInput<'_>) -> RecommendationSet {
             .fold(f64::INFINITY, f64::min)
     };
     if repeats > 0 {
-        let games = if repeats == 1 {
-            "game was"
-        } else {
-            "games were"
-        };
-        caveats.push(format!(
-            "{repeats} {games} left out for having been recommended in the last {} days; set allow_repeats to include them.",
-            REPEAT_WINDOW_SECONDS / DAY
-        ));
+        caveats.push(repeat_caveat(repeats));
     }
     if selected.is_empty() {
         caveats.push("No candidate passed the filters.".to_owned());
     }
 
+    let mut excluded = strongest_exclusions(excluded, cutoff);
+    let room = MAX_EXCLUSIONS.saturating_sub(excluded.len());
+    let set_aside: Vec<Exclusion> = pipeline
+        .set_aside()
+        .into_iter()
+        .filter(|refused| excluded.iter().all(|e| e.app_id != refused.app_id))
+        .take(room)
+        .collect();
+    excluded.extend(set_aside);
+
     RecommendationSet {
         items: selected.iter().map(|c| pipeline.explain(c)).collect(),
-        excluded: strongest_exclusions(excluded, cutoff),
+        excluded,
         notes: notes(input.memories, input.now),
         coverage: input.coverage.clone(),
+        degraded: false,
         caveats,
     }
 }
@@ -504,16 +924,7 @@ impl<'a> Pipeline<'a> {
                 vector: input.taste.vector(app),
             })
             .collect();
-        let age = |entry: &RecommendationLogEntry| input.now.saturating_sub(entry.at);
-        let logged = |window: i64, dismissed: bool| -> BTreeSet<AppId> {
-            input
-                .log
-                .iter()
-                .filter(|e| (e.outcome == RecommendationOutcome::Dismissed) == dismissed)
-                .filter(|e| age(e) <= window)
-                .map(|e| e.app_id)
-                .collect()
-        };
+        let logged = |window: i64, dismissed: bool| logged(input.log, input.now, window, dismissed);
         Pipeline {
             input,
             origins: Origins::resolve(request),
@@ -553,6 +964,11 @@ impl<'a> Pipeline<'a> {
                 "Play history is unavailable or too small to infer taste; the ranking relies on review quality and popularity."
                     .to_owned(),
             );
+        } else if self.input.taste.is_narrow() {
+            caveats.push(
+                "Nearly all of your play time is in one or two games, so the taste profile is narrow: the fit says how close a game is to those, not how broad your taste is."
+                    .to_owned(),
+            );
         }
         caveats
     }
@@ -563,7 +979,10 @@ impl<'a> Pipeline<'a> {
             return None;
         }
         if let Some(game) = self.owned.get(&app.app_id) {
-            let pooled = self.origins.backlog && in_backlog_pool(game, self.input.now);
+            // A game the user has given a verdict on is not backlog: they
+            // know it, whatever the playtime counter says.
+            let rated = self.input.taste.feedback(app.app_id).is_some();
+            let pooled = self.origins.backlog && in_backlog_pool(game, self.input.now) && !rated;
             return pooled.then_some(RecommendationSource::Backlog);
         }
         if self.origins.wishlist && self.wishlist.contains_key(&app.app_id) {
@@ -571,6 +990,41 @@ impl<'a> Pipeline<'a> {
         }
         let featured = self.input.featured.list_of(app.app_id).is_some();
         (self.origins.store && featured).then_some(RecommendationSource::Store)
+    }
+
+    /// Games the planner never looked up because the user refused them
+    /// ("not interested", "disliked"), which a requested source would
+    /// otherwise have offered. Reported from the memory alone, so that a
+    /// refusal costs no lookup and is still accounted for.
+    fn set_aside(&self) -> Vec<Exclusion> {
+        let input = self.input;
+        let featured: BTreeSet<AppId> = input.featured.released_ids().into_iter().collect();
+        let looked_up: BTreeSet<AppId> = input.apps.iter().map(|app| app.app_id).collect();
+        live_feedback(input.memories, input.now)
+            .into_iter()
+            .filter(|(id, _)| !looked_up.contains(id) && !input.request.similar_to.contains(id))
+            .filter(|(id, _)| match self.owned.get(id) {
+                Some(game) => self.origins.backlog && in_backlog_pool(game, input.now),
+                None => {
+                    (self.origins.wishlist && self.wishlist.contains_key(id))
+                        || (self.origins.store && featured.contains(id))
+                }
+            })
+            .filter_map(|(id, memory)| {
+                let (name, reason) = refusal(memory)?;
+                let name = match self.owned.get(&id) {
+                    Some(game) if name.is_empty() => game.name.clone(),
+                    _ if name.is_empty() => format!("App {id}"),
+                    _ => name.to_owned(),
+                };
+                Some(Exclusion {
+                    app_id: id,
+                    name,
+                    reason: reason.to_owned(),
+                    memory_id: Some(memory.id.clone()),
+                })
+            })
+            .collect()
     }
 
     /// Every candidate in the pool, each app once, in app-id order.
@@ -597,12 +1051,14 @@ impl<'a> Pipeline<'a> {
             .map(|t| t.name.clone())
             .collect();
         let vector = self.input.taste.vector(app);
+        let owned = self.owned.get(&app.app_id).copied();
         let mut candidate = Candidate {
             app,
             origin,
-            owned: self.owned.get(&app.app_id).copied(),
+            owned,
             wish: self.wishlist.get(&app.app_id).copied(),
             fit: self.input.taste.score(app),
+            rules: self.constraints.evaluate(app, owned.is_some()),
             likeness: self.likeness(&vector),
             vector,
             requested,
@@ -638,6 +1094,7 @@ impl<'a> Pipeline<'a> {
         let mut parts = vec![(W_QUALITY, quality(reviews))];
         if self.input.taste.is_usable() {
             parts.push((W_FIT, fit));
+            parts.push((W_REACH, popularity(reviews)));
         } else {
             parts.push((W_FIT_UNPROVEN, fit));
             parts.push((W_POPULARITY, popularity(reviews)));
@@ -652,7 +1109,15 @@ impl<'a> Pipeline<'a> {
         let weight: f64 = parts.iter().map(|(w, _)| w).sum();
         let value: f64 = parts.iter().map(|(w, v)| w * v).sum();
         let deal = candidate.payable().map_or(0.0, deal_depth) * DEAL_BONUS;
-        (100.0 * value / weight + deal + wishlist_bonus(candidate.wish)).clamp(0.0, 100.0)
+        // A saved rule that could not be checked never excludes, but a
+        // candidate that verifiably satisfies every rule is preferred.
+        let unverified = if candidate.rules.unverified.is_empty() {
+            0.0
+        } else {
+            UNVERIFIED_PENALTY
+        };
+        (100.0 * value / weight + deal + wishlist_bonus(candidate.wish) - unverified)
+            .clamp(0.0, 100.0)
     }
 
     /// Applies memory blocks, constraints, request filters and the
@@ -677,14 +1142,13 @@ impl<'a> Pipeline<'a> {
         if let Some(block) = &candidate.fit.blocked {
             return exclusion(block.reason.clone(), Some(block.memory_id.clone()));
         }
-        let evaluation = self.constraints.evaluate(app, is_owned);
-        for caveat in evaluation.caveats {
-            if !caveats.contains(&caveat) {
-                caveats.push(caveat);
+        for caveat in &candidate.rules.caveats {
+            if !caveats.contains(caveat) {
+                caveats.push(caveat.clone());
             }
         }
-        if let Some(violation) = evaluation.violations.into_iter().next() {
-            return exclusion(violation.reason, Some(violation.memory_id));
+        if let Some(violation) = candidate.rules.violations.first() {
+            return exclusion(violation.reason.clone(), Some(violation.memory_id.clone()));
         }
         if let Some(reason) = self.request_filter(candidate) {
             return exclusion(reason, None);
@@ -752,7 +1216,7 @@ impl<'a> Pipeline<'a> {
             reasons,
             cautions: cautions(candidate, self.input.taste.is_usable()),
             similar_played,
-            memory_ids: candidate.fit.memory_ids.clone(),
+            memory_ids: applied_memories(&candidate.fit, &candidate.rules),
         }
     }
 
@@ -780,8 +1244,8 @@ impl<'a> Pipeline<'a> {
                 "You own it and have never launched it.".to_owned()
             } else {
                 format!(
-                    "You own it and have played it for only {} hours.",
-                    hours(game.playtime_minutes)
+                    "You own it and have played it for only {}.",
+                    text::hours(hours(game.playtime_minutes))
                 )
             };
         }
@@ -797,6 +1261,16 @@ impl<'a> Pipeline<'a> {
             None => "Featured on the Steam store right now.".to_owned(),
         }
     }
+}
+
+/// Ids of the memories that shaped how a candidate is presented: those
+/// behind its fit, and saved rules that could not be checked for it.
+pub(crate) fn applied_memories(fit: &FitScore, rules: &Evaluation) -> Vec<MemoryId> {
+    let mut ids = fit.memory_ids.clone();
+    ids.extend(rules.unverified.iter().map(|open| open.memory_id.clone()));
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// Discount depth in 0.0..=1.0.
@@ -923,7 +1397,10 @@ fn reasons_from_taste(
     }
     if let Some(closest) = similar_played.first() {
         let played = if closest.playtime_hours > 0.0 {
-            format!("which you played for {} hours", closest.playtime_hours)
+            format!(
+                "which you played for {}",
+                text::hours(closest.playtime_hours)
+            )
         } else {
             "which you rated highly".to_owned()
         };
@@ -1019,10 +1496,22 @@ fn cautions(candidate: &Candidate, usable: bool) -> Vec<String> {
     }
     if !fit.known {
         cautions.push("No tags or genres are available, so the taste fit is unknown.".to_owned());
+    } else if usable && fit.thin {
+        cautions.push(
+            "Described only by a few or very common tags, so the taste fit is a guess.".to_owned(),
+        );
     } else if usable && fit.score < 45 && fit.liked_traits.is_empty() {
         cautions.push("Shares few traits with the games you play.".to_owned());
     }
     cautions.truncate(MAX_CAUTIONS);
+    // Never cut off: a saved rule that could not be checked for this pick.
+    cautions.extend(
+        candidate
+            .rules
+            .unverified
+            .iter()
+            .map(|open| open.reason.clone()),
+    );
     cautions
 }
 
@@ -1314,7 +1803,11 @@ mod tests {
         verified.deck = Some(crate::model::DeckCompat::Verified);
         let world = World::souls_fan()
             .backlog(verified)
-            .backlog(store_app(11, "Desktop Souls", SOULS))
+            .backlog({
+                let mut app = store_app(11, "Handheld Hostile", SOULS);
+                app.deck = Some(crate::model::DeckCompat::Unsupported);
+                app
+            })
             .remember(
                 "mem_deck",
                 Rule::Platform {
@@ -1323,7 +1816,55 @@ mod tests {
             );
         let set = world.default_run();
         assert_eq!(names(&set), ["Deck Souls"]);
-        assert!(set.excluded[0].reason.contains("unknown"));
+        assert_eq!(set.excluded[0].name, "Handheld Hostile");
+        assert!(set.excluded[0].reason.starts_with("Rated Unsupported"));
+        assert_eq!(set.excluded[0].memory_id, Some(MemoryId("mem_deck".into())));
+    }
+
+    #[test]
+    fn a_rule_that_cannot_be_checked_never_excludes_but_ranks_lower() {
+        // Two equal matches; Valve has rated only one for the Deck.
+        let mut verified = store_app(10, "Deck Souls", SOULS);
+        verified.deck = Some(crate::model::DeckCompat::Verified);
+        let mut unreviewed = store_app(12, "Fresh Souls", SOULS);
+        unreviewed.reviews = None;
+        unreviewed.deck = Some(crate::model::DeckCompat::Verified);
+        let world = World::souls_fan()
+            .backlog(store_app(11, "Aaa Unrated Souls", SOULS))
+            .backlog(verified)
+            .store(unreviewed)
+            .remember(
+                "mem_deck",
+                Rule::Platform {
+                    require: PlatformRequirement::DeckVerified,
+                },
+            )
+            .remember("mem_reviews", Rule::MinReviewScore { percent: 80 });
+        let set = world.default_run();
+        assert!(set.excluded.is_empty(), "{:?}", set.excluded);
+        assert_eq!(set.items.len(), 3);
+        assert_eq!(set.items[0].game.name, "Deck Souls", "verified leads");
+        assert!(set.items[0].memory_ids.is_empty());
+        let unrated = set
+            .items
+            .iter()
+            .find(|r| r.game.name == "Aaa Unrated Souls")
+            .unwrap();
+        assert!(unrated.score < set.items[0].score);
+        assert_eq!(
+            unrated.cautions.last().map(String::as_str),
+            Some(
+                "Steam Deck compatibility is not rated, so your requirement of Verified could not be checked."
+            )
+        );
+        assert_eq!(unrated.memory_ids, [MemoryId("mem_deck".into())]);
+        let fresh = set
+            .items
+            .iter()
+            .find(|r| r.game.name == "Fresh Souls")
+            .unwrap();
+        assert!(fresh.cautions.iter().any(|c| c.contains("no user reviews")));
+        assert_eq!(fresh.memory_ids, [MemoryId("mem_reviews".into())]);
     }
 
     #[test]
@@ -1776,6 +2317,25 @@ mod tests {
         assert_eq!(first, world.default_run());
     }
 
+    fn plan<'a>(
+        owned: &'a [OwnedGame],
+        wishlist: &'a [WishlistItem],
+        featured: &'a FeaturedLists,
+        request: &'a RecommendRequest,
+        cap: usize,
+    ) -> PlanInput<'a> {
+        PlanInput {
+            owned,
+            wishlist,
+            featured,
+            memories: &[],
+            log: &[],
+            request,
+            now: NOW,
+            cap,
+        }
+    }
+
     #[test]
     fn planning_shares_the_cap_between_sources() {
         let owned_games: Vec<OwnedGame> = (1..=100).map(|i| owned(i, "g", 0)).collect();
@@ -1792,20 +2352,21 @@ mod tests {
             ..FeaturedLists::default()
         };
         let request = RecommendRequest::default();
-        let plan = plan_candidates(&owned_games, &wishlist, &featured, &request, NOW, 30);
+        let plan = plan_candidates(&plan(&owned_games, &wishlist, &featured, &request, 30));
         assert_eq!(plan.ids.len(), 30);
         // The wishlist in priority order, then its unused share goes on.
         assert_eq!(plan.ids[..3], [AppId(202), AppId(201), AppId(200)]);
         let store = plan.ids.iter().filter(|id| id.0 >= 300).count();
         let backlog = plan.ids.iter().filter(|id| id.0 <= 100).count();
         assert_eq!((store, backlog), (17, 10));
-        assert!(plan.ids.contains(&AppId(100)), "newest backlog games first");
-        assert!(
-            !plan.ids.contains(&AppId(1)),
-            "owned games are not store candidates"
-        );
+        assert_eq!((plan.backlog_total, plan.backlog_planned), (100, 10));
         assert_eq!(plan.caveats.len(), 2);
-        assert!(plan.caveats[1].contains("Only 10 of 100 backlog candidates"));
+        assert!(plan.caveats[0].contains("Only 17 of 40 store candidates"));
+        assert!(
+            plan.caveats[1].starts_with("Looked at 10 of your 100 backlog games this time"),
+            "{}",
+            plan.caveats[1]
+        );
     }
 
     #[test]
@@ -1820,10 +2381,263 @@ mod tests {
             specials: vec![AppId(50)],
             ..FeaturedLists::default()
         };
-        let plan = plan_candidates(&owned_games, &[], &featured, &request, NOW, 10);
-        assert_eq!(plan.ids, [AppId(1), AppId(2), AppId(77)]);
-        assert!(plan.caveats.is_empty());
-        let nothing = plan_candidates(&owned_games, &[], &featured, &request, NOW, 0);
+        let planned = plan_candidates(&plan(&owned_games, &[], &featured, &request, 10));
+        assert_eq!(planned.ids, [AppId(1), AppId(2), AppId(77)]);
+        assert!(planned.caveats.is_empty());
+        let nothing = plan_candidates(&plan(&owned_games, &[], &featured, &request, 0));
         assert_eq!(nothing.ids, [AppId(2), AppId(77)]);
+    }
+
+    fn backlog_only() -> RecommendRequest {
+        RecommendRequest {
+            sources: vec![RecommendationSource::Backlog],
+            ..RecommendRequest::default()
+        }
+    }
+
+    #[test]
+    fn the_backlog_choice_is_not_the_highest_app_ids() {
+        let owned_games: Vec<OwnedGame> = (1..=1000).map(|i| owned(i, "g", 0)).collect();
+        let (featured, request) = (FeaturedLists::default(), backlog_only());
+        let planned = plan_candidates(&plan(&owned_games, &[], &featured, &request, 100));
+        assert_eq!(planned.ids.len(), 100);
+        let newest = planned.ids.iter().filter(|id| id.0 > 900).count();
+        assert!(newest < 30, "{newest} of the 100 newest ids were chosen");
+        let oldest = planned.ids.iter().filter(|id| id.0 <= 500).count();
+        assert!((30..=70).contains(&oldest), "{oldest} from the older half");
+        // The same day gives the same choice.
+        let again = plan_candidates(&plan(&owned_games, &[], &featured, &request, 100));
+        assert_eq!(planned, again);
+    }
+
+    #[test]
+    fn asking_on_consecutive_days_walks_through_the_whole_backlog() {
+        let owned_games: Vec<OwnedGame> = (1..=1000).map(|i| owned(i, "g", 0)).collect();
+        let (featured, request) = (FeaturedLists::default(), backlog_only());
+        let mut seen = BTreeSet::new();
+        let mut pass_days = 0;
+        for day in 0..12 {
+            let mut input = plan(&owned_games, &[], &featured, &request, 100);
+            input.now = NOW + day * DAY;
+            let planned = plan_candidates(&input);
+            assert_eq!(planned.ids.len(), 100);
+            assert!(
+                planned.caveats[0].contains("takes about 12 days"),
+                "{:?}",
+                planned.caveats
+            );
+            seen.extend(planned.ids);
+            pass_days += 1;
+        }
+        assert_eq!(seen.len(), 1000, "{pass_days} days of 100 cover all 1,000");
+    }
+
+    #[test]
+    fn games_leaving_the_backlog_do_not_make_the_walk_skip_others() {
+        // What was looked at on a day leaves the pool before the next
+        // (as if all of it had been shown or played). The walk still
+        // reaches every game.
+        let mut owned_games: Vec<OwnedGame> = (1..=1000).map(|i| owned(i, "g", 0)).collect();
+        let (featured, request) = (FeaturedLists::default(), backlog_only());
+        let mut seen = BTreeSet::new();
+        for day in 0..12 {
+            let mut input = plan(&owned_games, &[], &featured, &request, 100);
+            input.now = NOW + day * DAY;
+            let planned = plan_candidates(&input);
+            seen.extend(planned.ids.iter().copied());
+            owned_games.retain(|g| !planned.ids.contains(&g.app_id));
+        }
+        assert!(
+            owned_games.is_empty(),
+            "{} never looked at",
+            owned_games.len()
+        );
+        assert_eq!(seen.len(), 1000);
+    }
+
+    #[test]
+    fn shown_dismissed_and_rated_games_take_no_slot_in_the_plan() {
+        let owned_games: Vec<OwnedGame> = (1..=300).map(|i| owned(i, "g", 0)).collect();
+        let wishlist: Vec<WishlistItem> = (400..=403)
+            .map(|i| WishlistItem {
+                app_id: AppId(i),
+                priority: 0,
+                added_at: None,
+            })
+            .collect();
+        let featured = FeaturedLists::default();
+        let entry = |id: u32, outcome| RecommendationLogEntry {
+            app_id: AppId(id),
+            at: NOW - DAY,
+            outcome,
+        };
+        // Shown: 1..=100 and wishlist 400. Dismissed: 101..=110 and 401.
+        let mut log: Vec<RecommendationLogEntry> = (1..=100)
+            .map(|id| entry(id, RecommendationOutcome::Shown))
+            .collect();
+        log.push(entry(400, RecommendationOutcome::Shown));
+        log.extend((101..=110).map(|id| entry(id, RecommendationOutcome::Dismissed)));
+        log.push(entry(401, RecommendationOutcome::Dismissed));
+        let feedback = |id: &str, app: u32, verdict| Memory {
+            id: MemoryId(id.to_owned()),
+            text: "user statement".to_owned(),
+            rule: Some(Rule::GameFeedback {
+                app_id: AppId(app),
+                name: "g".to_owned(),
+                verdict,
+            }),
+            source: MemorySource::Conversation,
+            created_at: NOW - 10,
+            updated_at: NOW - 10,
+            expires_at: None,
+        };
+        let memories = [
+            feedback("a", 111, GameVerdict::Loved),
+            feedback("b", 112, GameVerdict::Mixed),
+            feedback("c", 113, GameVerdict::Disliked),
+            feedback("d", 402, GameVerdict::NotInterested),
+        ];
+        let request = RecommendRequest::default();
+        let mut input = plan(&owned_games, &wishlist, &featured, &request, 500);
+        (input.log, input.memories) = (&log, &memories);
+        let planned = plan_candidates(&input);
+        // 300 backlog games minus 100 shown, 10 dismissed and 3 rated;
+        // of the wishlist only 403 is left.
+        assert_eq!(planned.backlog_total, 187);
+        assert_eq!(planned.ids.len(), 188);
+        assert!(planned.ids.iter().all(|id| id.0 > 113));
+        assert_eq!(planned.ids[0], AppId(403));
+        assert_eq!(
+            planned.caveats,
+            [
+                "101 games were left out for having been recommended in the last 21 days; set allow_repeats to include them."
+            ]
+        );
+        // With repeats allowed the shown ones are candidates again; the
+        // dismissed and the rated ones are not.
+        let repeats = RecommendRequest {
+            allow_repeats: true,
+            ..RecommendRequest::default()
+        };
+        input.request = &repeats;
+        let planned = plan_candidates(&input);
+        assert_eq!(planned.backlog_total, 287);
+        assert!(planned.ids.contains(&AppId(400)) && !planned.ids.contains(&AppId(401)));
+        assert!(planned.caveats.is_empty());
+        // A cap smaller than the backlog is filled with games that can
+        // still be shown, not with the 100 that were shown yesterday.
+        input.request = &request;
+        input.cap = 60;
+        let planned = plan_candidates(&input);
+        assert_eq!(planned.backlog_planned, 59);
+        assert!(planned.ids.iter().all(|id| id.0 > 113));
+    }
+
+    #[test]
+    fn recent_tries_and_sequels_are_looked_up_first() {
+        let mut owned_games: Vec<OwnedGame> = (1..=400).map(|i| owned(i, "Filler", 0)).collect();
+        owned_games.push(OwnedGame {
+            last_played: Some(NOW - 400 * DAY),
+            ..owned(900, "Hades", 80 * 60)
+        });
+        owned_games.push(OwnedGame {
+            last_played: Some(NOW - 30 * DAY),
+            ..owned(901, "DARK SOULS: Remastered", 12 * 60)
+        });
+        owned_games.push(owned(950, "Hades II", 0));
+        owned_games.push(owned(951, "Dark Souls III", 0));
+        owned_games.push(owned(952, "Darkest Dungeon", 0));
+        owned_games.push(OwnedGame {
+            last_played: Some(NOW - 20 * DAY),
+            ..owned(953, "Tried Last Month", 40)
+        });
+        owned_games.push(OwnedGame {
+            last_played: Some(NOW - 300 * DAY),
+            ..owned(954, "Tried Last Year", 40)
+        });
+        let (featured, request) = (FeaturedLists::default(), backlog_only());
+        for day in 0..30 {
+            let mut input = plan(&owned_games, &[], &featured, &request, 20);
+            input.now = NOW + day * DAY;
+            let planned = plan_candidates(&input);
+            assert_eq!(planned.ids.len(), 20);
+            // The sequel to the most played series first, then the other
+            // series, then the recent try: every day.
+            assert_eq!(
+                planned.ids[..3],
+                [AppId(950), AppId(951), AppId(953)],
+                "day {day}"
+            );
+        }
+        // "Darkest Dungeon" is not a Dark Souls game, and a try from last
+        // year is not recent: both wait for their turn in the rotation.
+        let planned = plan_candidates(&plan(&owned_games, &[], &featured, &request, 20));
+        assert!(!planned.ids[..3].contains(&AppId(952)));
+        assert_eq!(series_stem("DARK SOULS: Remastered"), ["dark", "souls"]);
+        assert_eq!(series_stem("Dark Souls III"), ["dark", "souls"]);
+        assert_eq!(series_stem("Hades II"), ["hades"]);
+        assert!(!is_distinctive(&series_stem("It 2")));
+    }
+
+    #[test]
+    fn rated_games_are_not_backlog_candidates() {
+        let feedback = |app: u32, verdict| Rule::GameFeedback {
+            app_id: AppId(app),
+            name: "game".to_owned(),
+            verdict,
+        };
+        let world = World::souls_fan()
+            .backlog(store_app(10, "Loved Elsewhere", SOULS))
+            .backlog(store_app(11, "Liked Briefly", SOULS))
+            .backlog(store_app(12, "Mixed Feelings", SOULS))
+            .backlog(store_app(13, "Untouched", SOULS))
+            .remember("m1", feedback(10, GameVerdict::Loved))
+            .remember("m2", feedback(11, GameVerdict::Liked))
+            .remember("m3", feedback(12, GameVerdict::Mixed));
+        let set = world.default_run();
+        assert_eq!(names(&set), ["Untouched"]);
+    }
+
+    #[test]
+    fn hours_in_reasons_are_pluralised() {
+        let mut world = World::souls_fan().backlog(store_app(10, "Barely Tried", SOULS));
+        world.owned.last_mut().unwrap().playtime_minutes = 60;
+        world.owned[0].playtime_minutes = 60 * 400;
+        let set = world.default_run();
+        let reasons = set.items[0].reasons.join(" ");
+        assert!(reasons.contains("played it for only 1 hour."), "{reasons}");
+        assert!(!reasons.contains("1 hours"), "{reasons}");
+        assert!(
+            reasons.contains("which you played for 400 hours"),
+            "{reasons}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_profile_is_called_narrow_not_too_small() {
+        let mut world = World::default();
+        world.owned.push(OwnedGame {
+            playtime_2weeks_minutes: 600,
+            ..owned(1, "Arena", 4_000 * 60)
+        });
+        world
+            .apps
+            .push(store_app(1, "Arena", &["MOBA", "Strategy", "Team-Based"]));
+        let world = world
+            .store(store_app(
+                10,
+                "Other Arena",
+                &["MOBA", "Team-Based", "Competitive"],
+            ))
+            .store(store_app(11, "Cosy Farm", FARM));
+        let set = world.default_run();
+        assert_eq!(names(&set), ["Other Arena", "Cosy Farm"]);
+        assert!(set.items[0].score > set.items[1].score + 15);
+        assert!(!set.caveats.iter().any(|c| c.contains("too small")));
+        assert!(
+            set.caveats.iter().any(|c| c.contains("profile is narrow")),
+            "{:?}",
+            set.caveats
+        );
     }
 }

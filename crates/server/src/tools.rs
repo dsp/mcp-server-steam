@@ -381,9 +381,9 @@ pub(crate) fn routes() -> Vec<ToolRoute<SteamMcpServer>> {
                 name: "get_profile",
                 title: "Steam profile",
                 description: "Who the user is on Steam: persona, library size and total hours, \
-                              most played games, number of saved memories. Start here when you \
-                              know nothing about the user. Works for hidden libraries too, and \
-                              says so.",
+                              most played games, number of saved memories. Use for questions \
+                              about the account itself; no other tool needs it called first. \
+                              Works for hidden libraries too, and says so.",
                 effect: Effect::Read,
             },
             get_profile,
@@ -451,10 +451,12 @@ pub(crate) fn routes() -> Vec<ToolRoute<SteamMcpServer>> {
                 title: "Buy advice",
                 description: "Should the user buy these games now? Returns the engine's verdict \
                               per game (buy now, wait for sale, consider, skip, already owned, \
-                              not released, free) with confidence and weighted evidence: price, \
-                              price history, next major sale, reviews, taste match, backlog and \
-                              the user's memories. Present the verdict with its evidence instead \
-                              of forming your own. Pass several games to compare them.",
+                              not released, free, or no advice for what is not a game or not \
+                              sold in the user's country) with confidence and weighted evidence: \
+                              price, price history, next major sale, reviews, taste match, \
+                              backlog and the user's memories. Present the verdict with its \
+                              evidence instead of forming your own. Pass several games to \
+                              compare them.",
                 effect: Effect::Read,
             },
             get_buy_advice,
@@ -1683,6 +1685,110 @@ mod tests {
                         }
                     }
                 });
+            }
+        }
+    }
+
+    /// The values of an enum, as its schema lists them.
+    fn variants<T: JsonSchema>() -> Vec<String> {
+        fn collect(value: &serde_json::Value, found: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    for (keyword, field) in fields {
+                        match (keyword.as_str(), field) {
+                            ("const", serde_json::Value::String(value)) => {
+                                found.push(value.clone());
+                            }
+                            ("enum", serde_json::Value::Array(values)) => {
+                                found.extend(
+                                    values.iter().filter_map(|v| v.as_str()).map(String::from),
+                                );
+                            }
+                            (_, field) => collect(field, found),
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|item| collect(item, found));
+                }
+                _ => {}
+            }
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(T)).expect("json");
+        let mut found = Vec::new();
+        collect(&schema, &mut found);
+        found
+    }
+
+    fn listed(name: &str) -> Tool {
+        routes()
+            .into_iter()
+            .map(|route| route.attr)
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("{name} is a tool"))
+    }
+
+    /// A description that lists the values of an enum lists all of them.
+    /// A model that never read of a value treats it as a surprise.
+    #[test]
+    fn descriptions_name_every_value_of_the_enums_they_list() {
+        // The verdicts of buy advice, in words.
+        let verdicts = variants::<steam_mcp_core::output::Verdict>();
+        assert_eq!(verdicts.len(), 8, "{verdicts:?}");
+        let advice = listed("get_buy_advice");
+        let description = advice.description.as_deref().expect("description");
+        for verdict in &verdicts {
+            let words = verdict.replace('_', " ");
+            assert!(
+                description.contains(&words),
+                "get_buy_advice does not mention the verdict `{words}`: {description}"
+            );
+        }
+
+        // The user's verdict on a game, in the rule of a memory: each
+        // value with what it does.
+        let verdicts = variants::<steam_mcp_core::memory::GameVerdict>();
+        assert_eq!(verdicts.len(), 5, "{verdicts:?}");
+        for tool in ["save_memory", "update_memory"] {
+            let tool = listed(tool);
+            let verdict = &tool.input_schema["properties"]["rule"]["properties"]["verdict"];
+            let offered: Vec<&str> = verdict["enum"]
+                .as_array()
+                .expect("enum")
+                .iter()
+                .filter_map(|value| value.as_str())
+                .collect();
+            let description = verdict["description"].as_str().expect("description");
+            for value in &verdicts {
+                assert!(offered.contains(&value.as_str()), "{}: {value}", tool.name);
+                assert!(
+                    description.contains(&format!("{value}: ")),
+                    "{}: the description of `rule.verdict` does not explain `{value}`: \
+                     {description}",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    /// The server's instructions say that no tool needs a warm-up call.
+    /// No description may say otherwise.
+    #[test]
+    fn no_description_asks_for_a_call_before_the_question() {
+        assert!(crate::server::INSTRUCTIONS.contains("do not fetch those first"));
+        for route in routes() {
+            let description = route.attr.description.as_deref().unwrap_or_default();
+            for advice in [
+                "Start here",
+                "start here",
+                "call this first",
+                "Call this first",
+            ] {
+                assert!(
+                    !description.contains(advice),
+                    "{}: `{advice}` contradicts the instructions: {description}",
+                    route.attr.name
+                );
             }
         }
     }

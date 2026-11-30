@@ -59,6 +59,7 @@ pub enum Sentiment {
 pub enum GameVerdict {
     /// A favourite: its traits are boosted strongly.
     Loved,
+    /// Enjoyed: its traits are boosted.
     Liked,
     /// No taste signal either way, but remembered so it is not asked again.
     Mixed,

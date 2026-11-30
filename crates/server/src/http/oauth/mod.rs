@@ -53,6 +53,7 @@ pub mod urls;
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::Request;
@@ -92,6 +93,11 @@ const SUPPORTED_SCOPES: [&str; 2] = [SCOPE_STEAM, SCOPE_OFFLINE_ACCESS];
 /// consent form. Honest requests are a few hundred bytes.
 const MAX_FORM_BYTES: usize = 16 * 1024;
 
+/// How long such a body may take to arrive. These endpoints answer
+/// anybody, so a peer must not be able to keep a request open by sending
+/// its body a byte at a time.
+pub(crate) use crate::http::admission::BODY_READ_TIMEOUT;
+
 /// What the composition root hands to the authorization server.
 pub struct OAuthParts {
     /// The URL clients and browsers reach this server by.
@@ -108,6 +114,12 @@ pub struct OAuthParts {
     /// Fetches Client ID Metadata Documents.
     pub metadata_fetcher: Arc<dyn MetadataFetcher>,
     pub limits: Limits,
+    /// Whether the address a request is attributed to identifies its
+    /// caller: true when a proxy reports callers (`--client-ip-header`).
+    /// When false, every request may come from the same address, and the
+    /// caps that are meant per caller are not applied: they would be
+    /// small caps for everybody, which anybody could fill.
+    pub callers_are_told_apart: bool,
 }
 
 impl OAuthParts {
@@ -131,6 +143,7 @@ impl OAuthParts {
                 .expect("the endpoint constant is a valid URL"),
             metadata_fetcher: Arc::new(GuardedFetcher::system()),
             limits: Limits::default(),
+            callers_are_told_apart: false,
         })
     }
 }
@@ -177,12 +190,20 @@ impl OAuthServer {
             origin: parts.public_url.origin().clone(),
             documents: MetadataDocuments::new(
                 parts.metadata_fetcher,
-                limits.metadata_fetches,
+                cimd::FetchBudget {
+                    per_caller: parts
+                        .callers_are_told_apart
+                        .then_some(limits.metadata_fetches_per_caller),
+                    total: limits.metadata_fetches,
+                    max_tracked_callers: limits.max_tracked_callers,
+                },
                 parts.clock.clone(),
             ),
             pending: PendingGauge::new(
                 limits.max_pending_authorizations,
-                limits.max_pending_per_caller,
+                parts
+                    .callers_are_told_apart
+                    .then_some(limits.max_pending_per_caller),
                 parts.clock.clone(),
             ),
             authorize_limit: limiter(limits.authorize),
@@ -382,8 +403,17 @@ pub(crate) fn internal_error(what: &str, error: &dyn fmt::Display) -> Response {
 }
 
 /// Reads a request body of at most [`MAX_FORM_BYTES`] whose content type
-/// is `expected` (parameters such as `charset` are allowed).
+/// is `expected` (parameters such as `charset` are allowed), within
+/// [`BODY_READ_TIMEOUT`].
 pub(crate) async fn read_body(request: Request, expected: &str) -> Result<Vec<u8>, BodyError> {
+    read_body_within(request, expected, BODY_READ_TIMEOUT).await
+}
+
+async fn read_body_within(
+    request: Request,
+    expected: &str,
+    time_limit: Duration,
+) -> Result<Vec<u8>, BodyError> {
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -393,10 +423,12 @@ pub(crate) async fn read_body(request: Request, expected: &str) -> Result<Vec<u8
     if content_type.as_deref() != Some(expected) {
         return Err(BodyError::ContentType);
     }
-    axum::body::to_bytes(request.into_body(), MAX_FORM_BYTES)
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(|_| BodyError::TooLarge)
+    let reading = axum::body::to_bytes(request.into_body(), MAX_FORM_BYTES);
+    match tokio::time::timeout(time_limit, reading).await {
+        Ok(Ok(bytes)) => Ok(bytes.to_vec()),
+        Ok(Err(_)) => Err(BodyError::TooLarge),
+        Err(_) => Err(BodyError::TooSlow),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,6 +436,8 @@ pub(crate) enum BodyError {
     ContentType,
     /// Larger than the limit, or the connection broke while reading.
     TooLarge,
+    /// The body did not arrive in time.
+    TooSlow,
 }
 
 #[cfg(test)]
@@ -458,6 +492,48 @@ mod tests {
         assert!(!has_scope("offline_access", "steam"));
         assert!(!has_scope("steamy", "steam"));
         assert!(!has_scope("", "steam"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_has_to_arrive_in_time_and_within_the_size_limit() {
+        use axum::body::Body;
+        use futures_util::StreamExt;
+
+        let request = |body: Body| {
+            http::Request::builder()
+                .method(Method::POST)
+                .header(
+                    header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded; charset=utf-8",
+                )
+                .body(body)
+                .expect("request")
+        };
+        let form = "application/x-www-form-urlencoded";
+        assert_eq!(
+            read_body(request(Body::from("a=1")), form).await,
+            Ok(b"a=1".to_vec())
+        );
+        assert_eq!(
+            read_body(request(Body::from("a=1")), "application/json").await,
+            Err(BodyError::ContentType)
+        );
+        assert_eq!(
+            read_body(request(Body::from(vec![b'x'; MAX_FORM_BYTES + 1])), form).await,
+            Err(BodyError::TooLarge)
+        );
+        // A body that dribbles in: one byte every nine seconds never trips
+        // an idle timeout, but the whole body has ten seconds.
+        let slow = futures_util::stream::iter(0..100).then(|_| async {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            Ok::<_, std::io::Error>(vec![b'x'])
+        });
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            read_body(request(Body::from_stream(slow)), form).await,
+            Err(BodyError::TooSlow)
+        );
+        assert_eq!(started.elapsed(), BODY_READ_TIMEOUT);
     }
 
     #[test]

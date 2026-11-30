@@ -7,8 +7,15 @@
 //!
 //! Every value that is not a literal in this file goes through [`escape`]
 //! (the functions take plain text and escape it themselves, so a caller
-//! cannot forget). Text that a client chose is additionally cleaned and
-//! shortened by [`display_text`] before it is shown.
+//! cannot forget). Text that somebody else chose is additionally cleaned
+//! and shortened by [`display_text`] before it is shown, and the name an
+//! application gives itself is reduced to letters and digits by
+//! [`plain_name`].
+//!
+//! The consent page is built around the one thing on it that an
+//! application cannot make up: the address the sign-in is sent to. It
+//! comes first and largest. The name is whatever the application says, so
+//! it is shown as a quotation and never as a statement of this server.
 
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
@@ -46,6 +53,7 @@ dt{color:var(--muted);font-size:.85rem;padding-top:10px}\
 dd{margin:0;padding-bottom:10px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}\
 ul{margin:0 0 16px;padding-left:1.2rem}\
 .note{color:var(--muted);font-size:.85rem}\
+.where{font-size:1.5rem;line-height:1.3;font-weight:700;margin:0 0 8px;overflow-wrap:anywhere}\
 .warn{background:var(--warn-bg);color:var(--warn-text);border-radius:8px;padding:10px 12px;\
 font-size:.9rem}\
 .actions{display:flex;gap:12px;flex-wrap:wrap;margin:20px 0 4px}\
@@ -101,6 +109,88 @@ pub(crate) fn display_text(raw: &str, max_chars: usize) -> String {
         count += 1;
     }
     cleaned
+}
+
+/// The name an application gave itself, reduced to what a name needs:
+/// letters, digits, spaces and `-`, `_`, `.`.
+///
+/// The consent page puts its own words around the name ("calling itself",
+/// "unverified"). Parentheses, brackets, quotation marks, check marks,
+/// emoji and other symbols are what a name would use to imitate or
+/// contradict those words, so none of them is shown.
+pub(crate) fn plain_name(raw: &str, max_chars: usize) -> String {
+    let plain: String = raw
+        .chars()
+        .map(|character| {
+            if is_name_character(character) {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    display_text(&plain, max_chars)
+}
+
+fn is_name_character(character: char) -> bool {
+    // Letters and digits that are drawn as symbols: circled, enclosed,
+    // "mathematical" and full-width forms, letter-like signs, dingbats.
+    let drawn_as_symbol = matches!(
+        character,
+        '\u{2000}'..='\u{2BFF}'
+            | '\u{3200}'..='\u{33FF}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{1D400}'..='\u{1D7FF}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    );
+    (character.is_alphanumeric() && !drawn_as_symbol) || matches!(character, '-' | '_' | '.')
+}
+
+/// Domains under which anybody can publish a page of their own. A
+/// metadata document on one of them says nothing about who made the
+/// application, so the consent page does not present such a host as its
+/// publisher. The list is not complete and does not need to be: for any
+/// host the page only ever says where a document is, not that it is to be
+/// trusted.
+const SHARED_HOSTING_SUFFIXES: [&str; 30] = [
+    "github.io",
+    "githubusercontent.com",
+    "gitlab.io",
+    "pages.dev",
+    "workers.dev",
+    "r2.dev",
+    "vercel.app",
+    "netlify.app",
+    "web.app",
+    "firebaseapp.com",
+    "appspot.com",
+    "run.app",
+    "herokuapp.com",
+    "azurewebsites.net",
+    "azurestaticapps.net",
+    "blob.core.windows.net",
+    "cloudfront.net",
+    "amazonaws.com",
+    "glitch.me",
+    "replit.app",
+    "repl.co",
+    "fly.dev",
+    "onrender.com",
+    "railway.app",
+    "deno.dev",
+    "surge.sh",
+    "ngrok.io",
+    "ngrok-free.app",
+    "ngrok.app",
+    "trycloudflare.com",
+];
+
+fn is_shared_hosting(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    SHARED_HOSTING_SUFFIXES.iter().any(|suffix| {
+        host.strip_suffix(suffix)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
 }
 
 /// Bidirectional controls, zero-width characters and other format
@@ -190,10 +280,44 @@ pub(crate) fn private_page(steam_id: SteamId, back: &Url, redirect: &RedirectUri
 pub(crate) struct ClientLabel<'a> {
     /// The name the client gave itself. Untrusted.
     pub name: &'a str,
-    /// The host of the client's metadata document, when its identity was
-    /// established by fetching that document; `None` for a client that
-    /// merely registered a name.
-    pub verified_host: Option<&'a str>,
+    /// The host the client's metadata document was fetched from; `None`
+    /// for a client that registered itself, about which nothing is known.
+    pub metadata_host: Option<&'a str>,
+}
+
+impl ClientLabel<'_> {
+    /// The line that says who asks, as markup.
+    fn describe(&self) -> String {
+        let name = plain_name(self.name, MAX_CLIENT_NAME_CHARS);
+        let called = if name.is_empty() {
+            "An application that gave no name".to_owned()
+        } else {
+            format!(
+                "An application calling itself &quot;{}&quot;",
+                escape(&name)
+            )
+        };
+        match self.metadata_host {
+            None => format!("{called} <span class=\"note\">(unverified)</span>"),
+            Some(host) if is_shared_hosting(host) => format!(
+                "{called} <span class=\"note\">(unverified; its description is hosted at {}, \
+                 where anybody can publish)</span>",
+                escape(host)
+            ),
+            Some(host) if name.is_empty() => {
+                format!(
+                    "The application published at <strong>{}</strong>",
+                    escape(host)
+                )
+            }
+            Some(host) => format!(
+                "The application published at <strong>{}</strong> <span class=\"note\">(it \
+                 calls itself &quot;{}&quot;)</span>",
+                escape(host),
+                escape(&name)
+            ),
+        }
+    }
 }
 
 /// What the consent page shows and submits.
@@ -208,23 +332,7 @@ pub(crate) struct Consent<'a> {
 }
 
 pub(crate) fn consent_page(consent: &Consent<'_>) -> Response {
-    let name = display_text(consent.client.name, MAX_CLIENT_NAME_CHARS);
-    let name = if name.is_empty() {
-        "An application without a name".to_owned()
-    } else {
-        name
-    };
-    let client = match consent.client.verified_host {
-        Some(host) => format!(
-            "{} <span class=\"note\">(published at {})</span>",
-            escape(&name),
-            escape(host)
-        ),
-        None => format!(
-            "{} <span class=\"note\">(self-reported name, not verified)</span>",
-            escape(&name)
-        ),
-    };
+    let client = consent.client.describe();
     let account = match consent
         .persona
         .map(|persona| display_text(persona, MAX_PERSONA_CHARS))
@@ -250,12 +358,15 @@ pub(crate) fn consent_page(consent: &Consent<'_>) -> Response {
     };
     let body = format!(
         "<h1>Allow access to your Steam data?</h1>\n\
+         <p>If you allow this, the sign-in is sent to:</p>\n\
+         <p class=\"where\">{destination}</p>\n\
+         <p class=\"note\">Whoever controls that address gets the access. Continue only if it \
+         is where you expect to end up.</p>\n\
+         {warning}\
          <dl>\n\
-         <dt>Application</dt><dd>{client}</dd>\n\
-         <dt>Sign-in will be sent to</dt><dd><strong>{destination}</strong></dd>\n\
+         <dt>Asked for by</dt><dd>{client}</dd>\n\
          <dt>You signed in through Steam as</dt><dd>{account}</dd>\n\
          </dl>\n\
-         {warning}\
          <p>If you allow this, the application can, through this server:</p>\n\
          <ul>\n\
          <li>read your Steam library, play history, wishlist and public profile;</li>\n\
@@ -383,7 +494,7 @@ mod tests {
                 persona: Some("gabe"),
                 client: ClientLabel {
                     name: "Claude",
-                    verified_host: None,
+                    metadata_host: None,
                 },
                 redirect: &redirect,
             }),
@@ -419,13 +530,14 @@ mod tests {
             persona: Some("gabe"),
             client: ClientLabel {
                 name: "Claude",
-                verified_host: Some("claude.ai"),
+                metadata_host: Some("claude.ai"),
             },
             redirect: &redirect,
         }));
         for needle in [
-            "Claude <span class=\"note\">(published at claude.ai)</span>",
-            "<strong>claude.ai</strong>",
+            "The application published at <strong>claude.ai</strong> <span class=\"note\">(it \
+             calls itself &quot;Claude&quot;)</span>",
+            "<p class=\"where\">claude.ai</p>",
             "gabe <span class=\"note\">(SteamID 76561197960287930)</span>",
             "<title>Sign in through Steam</title>",
             "signed in through Steam",
@@ -443,6 +555,98 @@ mod tests {
             assert!(body.contains(needle), "missing {needle:?} in:\n{body}");
         }
         assert!(!body.contains("class=\"warn\""), "no warning for a website");
+        // Where the sign-in goes comes before anything the application says.
+        let destination = body.find("<p class=\"where\">").expect("destination");
+        let application = body.find("The application published at").expect("client");
+        assert!(destination < application, "{body}");
+    }
+
+    fn described(name: &str, metadata_host: Option<&str>) -> String {
+        ClientLabel {
+            name,
+            metadata_host,
+        }
+        .describe()
+    }
+
+    #[test]
+    fn a_name_is_a_quotation_and_cannot_word_its_own_verification() {
+        assert_eq!(
+            described("Claude", None),
+            "An application calling itself &quot;Claude&quot; <span class=\"note\">(unverified)\
+             </span>"
+        );
+        assert_eq!(
+            described("", None),
+            "An application that gave no name <span class=\"note\">(unverified)</span>"
+        );
+        assert_eq!(
+            described("\u{2713}()[]", None),
+            "An application that gave no name <span class=\"note\">(unverified)</span>"
+        );
+        // Whatever the name says, the page's own words stay the page's.
+        let forged = described("Claude (published at claude.ai) \u{2713} verified", None);
+        assert_eq!(
+            forged,
+            "An application calling itself &quot;Claude published at claude.ai verified&quot; \
+             <span class=\"note\">(unverified)</span>"
+        );
+        for (raw, shown) in [
+            ("Claude Code (CLI)", "Claude Code CLI"),
+            ("  VS  Code - Insiders_2.0 ", "VS Code - Insiders_2.0"),
+            ("[verified] \u{2705} App \u{2714}\u{FE0F}", "verified App"),
+            ("App\u{FF08}verified\u{FF09}", "App verified"),
+            ("\u{24CB}erified \u{1D5D4}pp", "erified pp"),
+            ("\"App\" <b>&amp;</b>", "App b amp b"),
+            (
+                "Caf\u{e9} \u{30af}\u{30e9}\u{30a4}\u{30a2}\u{30f3}\u{30c8} 3",
+                "Caf\u{e9} \u{30af}\u{30e9}\u{30a4}\u{30a2}\u{30f3}\u{30c8} 3",
+            ),
+            ("a\u{202E}b\u{200B}c", "a b c"),
+        ] {
+            assert_eq!(plain_name(raw, MAX_CLIENT_NAME_CHARS), shown, "{raw:?}");
+        }
+        assert_eq!(
+            plain_name(&"A".repeat(500), 80),
+            format!("{}\u{2026}", "A".repeat(80))
+        );
+    }
+
+    #[test]
+    fn a_metadata_host_is_an_identity_unless_anybody_can_publish_there() {
+        assert_eq!(
+            described("", Some("claude.ai")),
+            "The application published at <strong>claude.ai</strong>"
+        );
+        for shared in [
+            "someone.github.io",
+            "project.pages.dev",
+            "my-app.vercel.app",
+            "bucket.s3.eu-west-1.amazonaws.com",
+            "GITHUB.IO",
+            "x.ngrok-free.app.",
+        ] {
+            let line = described("Claude", Some(shared));
+            assert!(
+                line.starts_with("An application calling itself &quot;Claude&quot; <span"),
+                "{line}"
+            );
+            assert!(
+                line.contains("(unverified; its description is hosted at "),
+                "{line}"
+            );
+            assert!(line.contains("where anybody can publish"), "{line}");
+            assert!(!line.contains("<strong>"), "{line}");
+            assert!(!line.contains("published at"), "{line}");
+        }
+        for own in [
+            "claude.ai",
+            "notgithub.io",
+            "github.io.example.com",
+            "pages.dev.example",
+        ] {
+            assert!(!is_shared_hosting(own), "{own}");
+        }
     }
 
     #[test]
@@ -455,16 +659,16 @@ mod tests {
             persona: None,
             client: ClientLabel {
                 name: "",
-                verified_host: None,
+                metadata_host: None,
             },
             redirect: &loopback,
         }));
-        assert!(body.contains("An application without a name"), "{body}");
+        assert!(body.contains("An application that gave no name"), "{body}");
+        assert!(body.contains("(unverified)"), "{body}");
         assert!(
-            body.contains("(self-reported name, not verified)"),
+            body.contains("<p class=\"where\">localhost:53124</p>"),
             "{body}"
         );
-        assert!(body.contains("<strong>localhost:53124</strong>"), "{body}");
         assert!(
             body.contains("<dd>SteamID 76561197960287930</dd>"),
             "{body}"
@@ -479,11 +683,14 @@ mod tests {
             persona: None,
             client: ClientLabel {
                 name: "App",
-                verified_host: None,
+                metadata_host: None,
             },
             redirect: &native,
         }));
-        assert!(body.contains("<strong>com.example.app:</strong>"), "{body}");
+        assert!(
+            body.contains("<p class=\"where\">com.example.app:</p>"),
+            "{body}"
+        );
         assert!(body.contains("an app installed on this device"), "{body}");
     }
 
@@ -498,7 +705,7 @@ mod tests {
             persona: Some(hostile),
             client: ClientLabel {
                 name: hostile,
-                verified_host: Some(hostile),
+                metadata_host: Some(hostile),
             },
             redirect: &redirect,
         }));
@@ -507,6 +714,12 @@ mod tests {
         assert!(!body.contains("value=\"\""), "{body}");
         assert!(
             body.contains("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "(it calls itself &quot;script alert 1 script img src x onerror alert 1&quot;)"
+            ),
             "{body}"
         );
 
@@ -519,11 +732,11 @@ mod tests {
             persona: None,
             client: ClientLabel {
                 name: &long,
-                verified_host: None,
+                metadata_host: None,
             },
             redirect: &redirect,
         }));
-        assert!(body.contains(&format!("{}\u{2026} <span", "A".repeat(80))));
+        assert!(body.contains(&format!("{}\u{2026}&quot; <span", "A".repeat(80))));
         assert!(!body.contains(&"A".repeat(81)));
     }
 

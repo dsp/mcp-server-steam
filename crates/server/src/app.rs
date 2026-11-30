@@ -113,7 +113,16 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
              that they are not configured"
         );
     }
+    #[cfg(not(feature = "interop"))]
     let backend = bootstrap::build_services(&config).await?;
+    // The test build for `tests/interop` may be pointed at stand-ins for
+    // Steam; see `crate::interop`.
+    #[cfg(feature = "interop")]
+    let backend = bootstrap::build_services_with(
+        &config,
+        crate::interop::overrides(&crate::config::process_env)?,
+    )
+    .await?;
     let shutdown = shutdown_on_signals()?;
     serve(config, &backend, shutdown).await
 }
@@ -157,13 +166,15 @@ pub fn http_app(
     legacy_protocol: bool,
     backend: &Backend,
 ) -> anyhow::Result<(SteamMcpServer, HttpConfig)> {
+    // With a proxy that reports callers, limits and caps count per caller.
+    let callers_are_told_apart = settings.client_ip_header.is_some();
     let http_config = settings.into_http_config(backend.user.known(), |public_url, policy| {
         tracing::info!(
             public = policy.is_public(),
             allowed_accounts = policy.allowed_accounts(),
             "sign-in through Steam is enabled"
         );
-        backend.oauth_server(public_url, policy)
+        backend.oauth_server(public_url, policy, callers_are_told_apart)
     })?;
     let identity = match &http_config.auth {
         AuthMode::None => unauthenticated_identity(&backend.user)?,

@@ -125,8 +125,9 @@ async fn a_client_finds_its_way_from_a_bare_401_to_a_tool_call() {
     let consent = harness.reach_consent(&browser, &request, test_user()).await;
     for shown in [
         "gabe <span class=\"note\">(SteamID 76561197960287930)</span>",
-        "Example Client <span class=\"note\">(self-reported name, not verified)</span>",
-        "<strong>claude.ai</strong>",
+        "An application calling itself &quot;Example Client&quot; <span class=\"note\">\
+         (unverified)</span>",
+        "<p class=\"where\">claude.ai</p>",
         "<title>Sign in through Steam</title>",
         "read your Steam library",
     ] {
@@ -322,15 +323,16 @@ async fn a_client_can_identify_itself_with_a_metadata_document() {
     let browser = Browser::new();
     let consent = harness.reach_consent(&browser, &request, test_user()).await;
     // The name is still the client's word, but the host it is published
-    // at was established by fetching it.
+    // at was established by fetching it, and that is what identifies it.
     assert!(
-        consent
-            .html
-            .contains("Example Desktop <span class=\"note\">(published at client.example)</span>"),
+        consent.html.contains(
+            "The application published at <strong>client.example</strong> <span \
+             class=\"note\">(it calls itself &quot;Example Desktop&quot;)</span>"
+        ),
         "{}",
         consent.html
     );
-    assert!(!consent.html.contains("self-reported"));
+    assert!(!consent.html.contains("unverified"));
     let (_, html) = page(harness.decide(&browser, &consent, "allow").await).await;
     let code = query_of(&handoff(&html))["code"].clone();
     let response = harness.redeem(&request, &code).await;
@@ -351,7 +353,11 @@ async fn a_client_can_identify_itself_with_a_metadata_document() {
     let consent = harness
         .reach_consent(&Browser::new(), &native, test_user())
         .await;
-    assert!(consent.html.contains("<strong>127.0.0.1:49152</strong>"));
+    assert!(
+        consent
+            .html
+            .contains("<p class=\"where\">127.0.0.1:49152</p>")
+    );
     assert!(
         consent.html.contains("a program on this computer"),
         "{}",
@@ -517,7 +523,13 @@ async fn behind_tls_everything_is_named_by_the_public_url() {
     let cookie = header_text(&response, "set-cookie")
         .expect("a cookie")
         .to_owned();
-    assert!(cookie.starts_with("__Host-steam-mcp-signin="), "{cookie}");
+    let steam = query_of(&location(&response));
+    // Each sign-in has a cookie of its own, named after its transaction.
+    let transaction = query_of(&steam["openid.return_to"])["tx"].clone();
+    assert!(
+        cookie.starts_with(&format!("__Host-steam-mcp-signin-{}=", &transaction[..16])),
+        "{cookie}"
+    );
     for attribute in [
         "; Path=/",
         "; Max-Age=600",
@@ -528,7 +540,6 @@ async fn behind_tls_everything_is_named_by_the_public_url() {
         assert!(cookie.contains(attribute), "{attribute}: {cookie}");
     }
     assert!(!cookie.contains("Domain"), "{cookie}");
-    let steam = query_of(&location(&response));
     assert_eq!(steam["openid.realm"], "https://steam.example.com/");
     assert!(
         steam["openid.return_to"].starts_with("https://steam.example.com/auth/steam/callback?tx="),
@@ -549,7 +560,7 @@ async fn on_loopback_the_cookie_works_without_tls() {
     let cookie = header_text(&response, "set-cookie")
         .expect("a cookie")
         .to_owned();
-    assert!(cookie.starts_with("steam-mcp-signin="), "{cookie}");
+    assert!(cookie.starts_with("steam-mcp-signin-"), "{cookie}");
     for attribute in ["; Path=/", "; HttpOnly", "; SameSite=Lax"] {
         assert!(cookie.contains(attribute), "{attribute}: {cookie}");
     }

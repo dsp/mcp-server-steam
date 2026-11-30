@@ -20,7 +20,12 @@
 //!
 //! Results are cached per URL, failures briefly as well, and the number of
 //! fetches per minute is capped, so the server cannot be used to hammer
-//! somebody else's host.
+//! somebody else's host. The cap has two levels: a small budget per
+//! caller, asked first, and a larger one for the whole server, so that one
+//! caller with a list of made-up URLs cannot use up what everybody's
+//! clients need. When the cache is full, documents nobody has completed a
+//! sign-in with go first: publishing documents does not push out the
+//! client people use.
 //!
 //! The resolver, the transport and the whole fetcher are traits so that
 //! tests can exercise every layer without a network.
@@ -512,44 +517,105 @@ impl ClientMetadata {
 struct Cached {
     outcome: Result<ClientMetadata, FetchError>,
     expires_at: UnixSeconds,
+    /// Whether tokens were ever issued to this client, that is, whether a
+    /// user who is allowed here signed in and consented to it.
+    used: bool,
+    /// Larger is more recent: set when the entry is stored and again each
+    /// time it is used.
+    stamp: u64,
+}
+
+impl Cached {
+    /// The order in which entries are given up when the cache is full:
+    /// failures first, then documents nobody has used, each oldest first,
+    /// and the documents people use last, least recently used first.
+    fn keep_priority(&self) -> (u8, u64) {
+        let rank = match (self.used, &self.outcome) {
+            (true, _) => 2,
+            (false, Ok(_)) => 1,
+            (false, Err(_)) => 0,
+        };
+        (rank, self.stamp)
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<String, Cached>,
+    stamps: u64,
+}
+
+impl Cache {
+    fn next_stamp(&mut self) -> u64 {
+        self.stamps += 1;
+        self.stamps
+    }
+}
+
+/// How many documents may be fetched.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FetchBudget {
+    /// For each caller address; `None` when callers cannot be told apart
+    /// (every request would then count as the same caller, and this
+    /// budget would be a second, smaller total).
+    pub per_caller: Option<Rule>,
+    /// For the whole server: the limit that protects other people's
+    /// hosts, whoever asks.
+    pub total: Rule,
+    /// How many callers the per-caller budget keeps track of.
+    pub max_tracked_callers: usize,
 }
 
 /// Fetches, validates and caches client metadata documents.
 pub(crate) struct MetadataDocuments {
     fetcher: Arc<dyn MetadataFetcher>,
     clock: Arc<dyn Clock>,
-    /// One shared quota: the limit protects other people's hosts, so it
-    /// does not matter who asks.
-    budget: RateLimiter,
-    cache: Mutex<HashMap<String, Cached>>,
+    per_caller: Option<RateLimiter>,
+    total: RateLimiter,
+    cache: Mutex<Cache>,
 }
 
 impl MetadataDocuments {
     pub(crate) fn new(
         fetcher: Arc<dyn MetadataFetcher>,
-        fetches: Rule,
+        budget: FetchBudget,
         clock: Arc<dyn Clock>,
     ) -> Self {
         MetadataDocuments {
             fetcher,
-            budget: RateLimiter::new(fetches, 1, clock.clone()),
+            per_caller: budget
+                .per_caller
+                .map(|rule| RateLimiter::new(rule, budget.max_tracked_callers, clock.clone())),
+            total: RateLimiter::new(budget.total, 1, clock.clone()),
             clock,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(Cache::default()),
         }
     }
 
-    /// The metadata of the client that identifies itself by `url`.
-    pub(crate) async fn get(&self, url: &MetadataUrl) -> Result<ClientMetadata, FetchError> {
+    /// The metadata of the client that identifies itself by `url`, for a
+    /// request from `caller`.
+    pub(crate) async fn get(
+        &self,
+        url: &MetadataUrl,
+        caller: IpAddr,
+    ) -> Result<ClientMetadata, FetchError> {
         let now = self.clock.now();
         if let Some(cached) = self
             .lock()
+            .entries
             .get(url.as_str())
             .filter(|cached| cached.expires_at > now)
         {
             return cached.outcome.clone();
         }
-        if self.budget.hit(IpAddr::V4(Ipv4Addr::UNSPECIFIED)).is_err() {
-            // Not cached: the next caller may find room again.
+        // The caller's own budget first: one that has spent it does not
+        // touch the shared one. Neither refusal is cached: the next
+        // caller may find room.
+        let caller_has_room = self
+            .per_caller
+            .as_ref()
+            .is_none_or(|budget| budget.hit(caller).is_ok());
+        if !caller_has_room || self.total.hit(IpAddr::V4(Ipv4Addr::UNSPECIFIED)).is_err() {
             return Err(FetchError::Busy);
         }
         let (outcome, keep_seconds) = match self.fetcher.fetch(url).await {
@@ -567,29 +633,49 @@ impl MetadataDocuments {
         }
         let expires_at = now.saturating_add_unsigned(keep_seconds);
         let mut cache = self.lock();
-        if cache.len() >= MAX_CACHED_DOCUMENTS && !cache.contains_key(url.as_str()) {
-            cache.retain(|_, cached| cached.expires_at > now);
-            if cache.len() >= MAX_CACHED_DOCUMENTS {
-                let soonest = cache
-                    .iter()
-                    .min_by_key(|(_, cached)| cached.expires_at)
-                    .map(|(key, _)| key.clone());
-                if let Some(key) = soonest {
-                    cache.remove(&key);
-                }
-            }
+        // A document that is fetched again stays what it was to its users.
+        let used = cache
+            .entries
+            .get(url.as_str())
+            .is_some_and(|known| known.used);
+        while cache.entries.len() >= MAX_CACHED_DOCUMENTS
+            && !cache.entries.contains_key(url.as_str())
+        {
+            let least_worth_keeping = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, cached)| cached.keep_priority())
+                .map(|(key, _)| key.clone());
+            match least_worth_keeping {
+                Some(key) => cache.entries.remove(&key),
+                None => break,
+            };
         }
-        cache.insert(
+        let stamp = cache.next_stamp();
+        cache.entries.insert(
             url.as_str().to_owned(),
             Cached {
                 outcome: outcome.clone(),
                 expires_at,
+                used,
+                stamp,
             },
         );
         outcome
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cached>> {
+    /// Records that tokens were issued to the client at `client_id`, which
+    /// keeps its document in the cache ahead of those nobody has used.
+    pub(crate) fn mark_used(&self, client_id: &str) {
+        let mut cache = self.lock();
+        let stamp = cache.next_stamp();
+        if let Some(cached) = cache.entries.get_mut(client_id) {
+            cached.used = true;
+            cached.stamp = stamp;
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -1227,6 +1313,33 @@ mod tests {
         }
     }
 
+    /// Answers every URL with a valid document that may be kept for a day.
+    struct ValidFetcher {
+        fetches: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MetadataFetcher for ValidFetcher {
+        async fn fetch(&self, url: &MetadataUrl) -> Result<FetchedDocument, FetchError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchedDocument {
+                body: document(url.as_str(), ""),
+                cache_control: Some("max-age=86400".to_owned()),
+            })
+        }
+    }
+
+    const CALLER: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    const OTHER_CALLER: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 66));
+
+    fn shared(total: u32) -> FetchBudget {
+        FetchBudget {
+            per_caller: None,
+            total: Rule::per_minute(total),
+            max_tracked_callers: 100,
+        }
+    }
+
     fn fetched(cache_control: Option<&str>) -> Result<FetchedDocument, FetchError> {
         Ok(FetchedDocument {
             body: document(CLIENT, ""),
@@ -1238,18 +1351,17 @@ mod tests {
     async fn documents_are_cached_within_bounds() {
         let clock = Arc::new(TestClock(AtomicI64::new(1_000_000)));
         let fetcher = CountingFetcher::new(fetched(Some("max-age=600")));
-        let documents =
-            MetadataDocuments::new(fetcher.clone(), Rule::per_minute(100), clock.clone());
+        let documents = MetadataDocuments::new(fetcher.clone(), shared(100), clock.clone());
         let url = url(CLIENT);
         for _ in 0..5 {
-            assert!(documents.get(&url).await.is_ok());
+            assert!(documents.get(&url, CALLER).await.is_ok());
         }
         assert_eq!(fetcher.fetches.load(Ordering::SeqCst), 1);
         clock.0.fetch_add(599, Ordering::SeqCst);
-        assert!(documents.get(&url).await.is_ok());
+        assert!(documents.get(&url, CALLER).await.is_ok());
         assert_eq!(fetcher.fetches.load(Ordering::SeqCst), 1);
         clock.0.fetch_add(1, Ordering::SeqCst);
-        assert!(documents.get(&url).await.is_ok());
+        assert!(documents.get(&url, CALLER).await.is_ok());
         assert_eq!(
             fetcher.fetches.load(Ordering::SeqCst),
             2,
@@ -1261,18 +1373,20 @@ mod tests {
     async fn failures_are_cached_briefly_and_never_as_success() {
         let clock = Arc::new(TestClock(AtomicI64::new(1_000_000)));
         let fetcher = CountingFetcher::new(Err(FetchError::AddressNotPublic));
-        let documents =
-            MetadataDocuments::new(fetcher.clone(), Rule::per_minute(100), clock.clone());
+        let documents = MetadataDocuments::new(fetcher.clone(), shared(100), clock.clone());
         let url = url(CLIENT);
         for _ in 0..5 {
-            assert_eq!(documents.get(&url).await, Err(FetchError::AddressNotPublic));
+            assert_eq!(
+                documents.get(&url, CALLER).await,
+                Err(FetchError::AddressNotPublic)
+            );
         }
         assert_eq!(fetcher.fetches.load(Ordering::SeqCst), 1);
         *fetcher.answer.lock().expect("lock") = fetched(None);
         clock
             .0
             .fetch_add(FAILURE_CACHE_SECONDS as i64, Ordering::SeqCst);
-        assert!(documents.get(&url).await.is_ok());
+        assert!(documents.get(&url, CALLER).await.is_ok());
         assert_eq!(fetcher.fetches.load(Ordering::SeqCst), 2);
 
         // A document that does not validate is a failure too.
@@ -1280,15 +1394,15 @@ mod tests {
             body: document("https://evil.example/metadata.json", ""),
             cache_control: Some("max-age=86400".to_owned()),
         }));
-        let documents = MetadataDocuments::new(wrong.clone(), Rule::per_minute(100), clock.clone());
+        let documents = MetadataDocuments::new(wrong.clone(), shared(100), clock.clone());
         assert!(matches!(
-            documents.get(&url).await,
+            documents.get(&url, CALLER).await,
             Err(FetchError::Document(_))
         ));
         clock
             .0
             .fetch_add(FAILURE_CACHE_SECONDS as i64, Ordering::SeqCst);
-        assert!(documents.get(&url).await.is_err());
+        assert!(documents.get(&url, CALLER).await.is_err());
         assert_eq!(wrong.fetches.load(Ordering::SeqCst), 2, "kept only briefly");
     }
 
@@ -1296,21 +1410,136 @@ mod tests {
     async fn fetches_are_budgeted_and_the_cache_is_bounded() {
         let clock = Arc::new(TestClock(AtomicI64::new(1_000_000)));
         let fetcher = CountingFetcher::new(Err(FetchError::Transport));
-        let documents = MetadataDocuments::new(fetcher.clone(), Rule::per_minute(3), clock.clone());
+        let documents = MetadataDocuments::new(fetcher.clone(), shared(3), clock.clone());
         let nth = |n: usize| url(&format!("https://client.example/clients/{n}"));
         for n in 0..3 {
-            assert_eq!(documents.get(&nth(n)).await, Err(FetchError::Transport));
+            assert_eq!(
+                documents.get(&nth(n), CALLER).await,
+                Err(FetchError::Transport)
+            );
         }
-        assert_eq!(documents.get(&nth(3)).await, Err(FetchError::Busy));
+        assert_eq!(documents.get(&nth(3), CALLER).await, Err(FetchError::Busy));
         assert_eq!(fetcher.fetches.load(Ordering::SeqCst), 3, "the budget held");
         // Cached answers do not need the budget.
-        assert_eq!(documents.get(&nth(0)).await, Err(FetchError::Transport));
+        assert_eq!(
+            documents.get(&nth(0), CALLER).await,
+            Err(FetchError::Transport)
+        );
 
-        let roomy =
-            MetadataDocuments::new(fetcher.clone(), Rule::per_minute(100_000), clock.clone());
+        let roomy = MetadataDocuments::new(fetcher.clone(), shared(100_000), clock.clone());
         for n in 0..MAX_CACHED_DOCUMENTS * 2 {
-            let _ = roomy.get(&nth(n)).await;
+            let _ = roomy.get(&nth(n), CALLER).await;
         }
-        assert!(roomy.lock().len() <= MAX_CACHED_DOCUMENTS);
+        assert_eq!(roomy.lock().entries.len(), MAX_CACHED_DOCUMENTS);
+    }
+
+    #[tokio::test]
+    async fn one_caller_cannot_spend_the_budget_of_everybody() {
+        let clock = Arc::new(TestClock(AtomicI64::new(1_000_000)));
+        let fetcher = CountingFetcher::new(Err(FetchError::Transport));
+        let documents = MetadataDocuments::new(
+            fetcher.clone(),
+            FetchBudget {
+                per_caller: Some(Rule::per_minute(3)),
+                total: Rule::per_minute(5),
+                max_tracked_callers: 100,
+            },
+            clock.clone(),
+        );
+        let junk = |n: usize| url(&format!("https://junk{n}.example/c.json"));
+        for n in 0..50 {
+            let expected = if n < 3 {
+                FetchError::Transport
+            } else {
+                FetchError::Busy
+            };
+            assert_eq!(documents.get(&junk(n), OTHER_CALLER).await, Err(expected));
+        }
+        assert_eq!(fetcher.fetches.load(Ordering::SeqCst), 3);
+        // Somebody else still gets a fetch, and a junk id that was already
+        // fetched costs nobody a second one.
+        *fetcher.answer.lock().expect("lock") = fetched(None);
+        assert!(documents.get(&url(CLIENT), CALLER).await.is_ok());
+        assert_eq!(
+            documents.get(&junk(0), CALLER).await,
+            Err(FetchError::Transport)
+        );
+        assert_eq!(fetcher.fetches.load(Ordering::SeqCst), 4);
+        // The total still holds, whoever asks.
+        let callers = (0..10).map(|n| IpAddr::V4(Ipv4Addr::new(192, 0, 2, n)));
+        let mut refused = 0;
+        for (n, caller) in callers.enumerate() {
+            if documents.get(&junk(100 + n), caller).await == Err(FetchError::Busy) {
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 9, "one fetch was left of the total of five");
+    }
+
+    #[tokio::test]
+    async fn publishing_documents_does_not_push_out_the_client_people_use() {
+        let clock = Arc::new(TestClock(AtomicI64::new(1_000_000)));
+        let fetcher = Arc::new(ValidFetcher {
+            fetches: AtomicUsize::new(0),
+        });
+        let documents = MetadataDocuments::new(fetcher.clone(), shared(100_000), clock.clone());
+        let honest = url(CLIENT);
+        let nth = |n: usize| url(&format!("https://attacker.example/clients/{n}"));
+
+        assert!(documents.get(&honest, CALLER).await.is_ok());
+        // Marking something that is not cached does nothing.
+        documents.mark_used("https://attacker.example/clients/0");
+        documents.mark_used(CLIENT);
+        // Valid, long-lived documents, more than the cache holds, twice.
+        for n in 0..MAX_CACHED_DOCUMENTS * 2 {
+            assert!(documents.get(&nth(n), OTHER_CALLER).await.is_ok());
+        }
+        let fetches = fetcher.fetches.load(Ordering::SeqCst);
+        assert_eq!(fetches, 1 + MAX_CACHED_DOCUMENTS * 2);
+        assert_eq!(documents.lock().entries.len(), MAX_CACHED_DOCUMENTS);
+        assert!(documents.get(&honest, CALLER).await.is_ok());
+        assert_eq!(
+            fetcher.fetches.load(Ordering::SeqCst),
+            fetches,
+            "the used document was still cached"
+        );
+        // Of the unused ones the oldest went first.
+        assert!(!documents.lock().entries.contains_key(nth(0).as_str()));
+        assert!(
+            documents
+                .lock()
+                .entries
+                .contains_key(nth(MAX_CACHED_DOCUMENTS * 2 - 1).as_str())
+        );
+
+        // It stays "used" when its document is fetched again after expiry.
+        clock.0.fetch_add(2 * 86_400, Ordering::SeqCst);
+        assert!(documents.get(&honest, CALLER).await.is_ok());
+        assert_eq!(fetcher.fetches.load(Ordering::SeqCst), fetches + 1);
+        for n in 0..MAX_CACHED_DOCUMENTS * 2 {
+            assert!(documents.get(&nth(1_000 + n), OTHER_CALLER).await.is_ok());
+        }
+        let fetches = fetcher.fetches.load(Ordering::SeqCst);
+        assert!(documents.get(&honest, CALLER).await.is_ok());
+        assert_eq!(fetcher.fetches.load(Ordering::SeqCst), fetches);
+
+        // A failure is given up before any document.
+        let priority = |used: bool, ok: bool, stamp: u64| {
+            Cached {
+                outcome: if ok {
+                    ClientMetadata::parse(&honest, &document(CLIENT, ""))
+                } else {
+                    Err(FetchError::Transport)
+                },
+                expires_at: 0,
+                used,
+                stamp,
+            }
+            .keep_priority()
+        };
+        assert!(priority(false, false, 9) < priority(false, true, 1));
+        assert!(priority(false, true, 9) < priority(true, true, 1));
+        assert!(priority(false, true, 9) < priority(true, false, 1));
+        assert!(priority(true, true, 1) < priority(true, true, 2));
     }
 }

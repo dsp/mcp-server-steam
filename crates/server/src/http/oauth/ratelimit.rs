@@ -1,15 +1,24 @@
-//! Rate limits with bounded memory.
+//! Rate limits and caps with bounded memory.
 //!
-//! A fixed-window counter per client address. It is deliberately simple:
-//! the limits exist to bound what an anonymous caller can make the server
+//! The limits exist to bound what an anonymous caller can make the server
 //! do (database writes, sign-in round trips to Steam, metadata fetches,
-//! log lines), not to shape traffic, so the burst a fixed window allows at
-//! its edge does not matter.
+//! log lines). Two rules shape all of them:
 //!
-//! Memory is bounded twice over: IPv6 callers are counted per /64, which
-//! is what one subscriber controls, and the table has a hard cap. When the
-//! cap is reached and no window has lapsed, callers not yet in the table
-//! are refused, which fails closed for the duration of one window.
+//! - **They never refuse somebody who has shown something valid.** A
+//!   request with a current access token, a refresh token that rotates, a
+//!   code that redeems, or the cookie of a sign-in under way is served
+//!   whatever anybody else did from the same address. Behind a proxy that
+//!   does not report callers, every request comes from one address, and a
+//!   limit that refused by address alone would let any stranger lock the
+//!   owner out.
+//! - **Running out of room is never a refusal.** When a table or a cap is
+//!   full, the oldest entry makes room for the new one. A cap that refuses
+//!   when full is a switch anybody can flip by filling it.
+//!
+//! [`RateLimiter`] is a fixed-window counter per caller. It is
+//! deliberately simple: the burst a fixed window allows at its edge does
+//! not matter for bounding work. Callers are counted by
+//! [`CallerKey`]: an IPv4 address or an IPv6 /56.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -17,6 +26,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use steam_mcp_core::model::UnixSeconds;
 use steam_mcp_core::ports::Clock;
+
+use crate::http::client_ip::CallerKey;
 
 /// How many requests one caller may make in one window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,23 +52,26 @@ pub struct Limits {
     /// `/authorize`: each request may create a pending authorization and
     /// fetch a client metadata document.
     pub authorize: Rule,
-    /// The sign-in callback, the consent page and the decision: three
-    /// requests per honest sign-in.
+    /// Requests to the sign-in callback, the consent page and the decision
+    /// that do not belong to a sign-in of the browser that sends them.
     pub login: Rule,
     /// `/register`.
     pub register: Rule,
-    /// `/token` and `/revoke`.
+    /// Requests to `/token` and `/revoke` that fail.
     pub token: Rule,
     /// Bearer tokens presented to `/mcp` that turned out to be invalid.
     pub failed_bearer: Rule,
+    /// Client metadata documents one caller may make the server fetch.
+    /// Not applied when callers cannot be told apart.
+    pub metadata_fetches_per_caller: Rule,
     /// Client metadata documents fetched, over all callers.
     pub metadata_fetches: Rule,
     /// Authorizations that may be waiting for a sign-in at once, over all
-    /// callers.
+    /// callers. One more replaces the oldest.
     pub max_pending_authorizations: usize,
-    /// And for one caller.
+    /// And for one caller. Not applied when callers cannot be told apart.
     pub max_pending_per_caller: usize,
-    /// Callers tracked per limit before new ones are refused.
+    /// Callers tracked per limit. One more replaces the oldest.
     pub max_tracked_callers: usize,
 }
 
@@ -69,8 +83,9 @@ impl Default for Limits {
             register: Rule::per_minute(20),
             token: Rule::per_minute(60),
             failed_bearer: Rule::per_minute(20),
-            metadata_fetches: Rule::per_minute(30),
-            max_pending_authorizations: 1_000,
+            metadata_fetches_per_caller: Rule::per_minute(10),
+            metadata_fetches: Rule::per_minute(120),
+            max_pending_authorizations: 10_000,
             max_pending_per_caller: 20,
             max_tracked_callers: 10_000,
         }
@@ -83,34 +98,18 @@ pub(crate) struct Limited {
     pub retry_after_seconds: u32,
 }
 
-/// What a caller is counted under: an IPv4 address, or the /64 of an IPv6
-/// address. IPv4-mapped IPv6 addresses count as their IPv4 address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum CallerKey {
-    V4([u8; 4]),
-    V6Prefix([u8; 8]),
-}
-
-impl From<IpAddr> for CallerKey {
-    fn from(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(v4) => CallerKey::V4(v4.octets()),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => CallerKey::V4(v4.octets()),
-                None => {
-                    let mut prefix = [0u8; 8];
-                    prefix.copy_from_slice(&v6.octets()[..8]);
-                    CallerKey::V6Prefix(prefix)
-                }
-            },
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Window {
     started: UnixSeconds,
     count: u32,
+    /// Order of creation, to find the oldest window among equals.
+    serial: u64,
+}
+
+#[derive(Default)]
+struct Windows {
+    by_caller: HashMap<CallerKey, Window>,
+    next_serial: u64,
 }
 
 /// One limit, counted per caller.
@@ -118,7 +117,7 @@ pub(crate) struct RateLimiter {
     rule: Rule,
     max_callers: usize,
     clock: Arc<dyn Clock>,
-    windows: Mutex<HashMap<CallerKey, Window>>,
+    windows: Mutex<Windows>,
 }
 
 impl RateLimiter {
@@ -127,17 +126,27 @@ impl RateLimiter {
             rule,
             max_callers: max_callers.max(1),
             clock,
-            windows: Mutex::new(HashMap::new()),
+            windows: Mutex::new(Windows::default()),
         }
     }
 
     /// Counts one request by `caller`, or refuses it when the caller has
     /// used up the window.
+    ///
+    /// A caller is only ever refused for its own count. When the table is
+    /// full, the window that started longest ago is dropped to make room.
+    /// Its caller starts afresh, which at worst lets somebody who can come
+    /// from more addresses than the table holds exceed a limit they could
+    /// exceed anyway by using those addresses.
     pub(crate) fn hit(&self, caller: IpAddr) -> Result<(), Limited> {
         let now = self.clock.now();
         let key = CallerKey::from(caller);
         let mut windows = self.lock();
-        if let Some(window) = windows.get_mut(&key).filter(|w| self.is_live(w, now)) {
+        if let Some(window) = windows
+            .by_caller
+            .get_mut(&key)
+            .filter(|window| self.is_live(window, now))
+        {
             if window.count >= self.rule.max {
                 return Err(self.limited(window, now));
             }
@@ -149,32 +158,32 @@ impl RateLimiter {
                 retry_after_seconds: self.rule.window_seconds,
             });
         }
-        if windows.len() >= self.max_callers {
-            windows.retain(|_, window| self.is_live(window, now));
-            if windows.len() >= self.max_callers {
-                return Err(Limited {
-                    retry_after_seconds: self.rule.window_seconds,
-                });
+        if !windows.by_caller.contains_key(&key) && windows.by_caller.len() >= self.max_callers {
+            windows
+                .by_caller
+                .retain(|_, window| self.is_live(window, now));
+            if windows.by_caller.len() >= self.max_callers {
+                let oldest = windows
+                    .by_caller
+                    .iter()
+                    .min_by_key(|(_, window)| window.serial)
+                    .map(|(key, _)| *key);
+                if let Some(oldest) = oldest {
+                    windows.by_caller.remove(&oldest);
+                }
             }
         }
-        windows.insert(
+        let serial = windows.next_serial;
+        windows.next_serial += 1;
+        windows.by_caller.insert(
             key,
             Window {
                 started: now,
                 count: 1,
+                serial,
             },
         );
         Ok(())
-    }
-
-    /// Whether `caller` has used up its window, without counting anything.
-    pub(crate) fn is_exhausted(&self, caller: IpAddr) -> Option<Limited> {
-        let now = self.clock.now();
-        let windows = self.lock();
-        windows
-            .get(&CallerKey::from(caller))
-            .filter(|window| self.is_live(window, now) && window.count >= self.rule.max)
-            .map(|window| self.limited(window, now))
     }
 
     /// A window counts from its first request for `window_seconds`. A
@@ -191,7 +200,7 @@ impl RateLimiter {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<CallerKey, Window>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Windows> {
         // Nothing panics while the lock is held, so a poisoned lock still
         // guards a consistent table.
         self.windows.lock().unwrap_or_else(PoisonError::into_inner)
@@ -199,35 +208,56 @@ impl RateLimiter {
 
     #[cfg(test)]
     fn tracked(&self) -> usize {
-        self.lock().len()
+        self.lock().by_caller.len()
     }
-}
-
-/// Why a new pending authorization was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PendingFull {
-    /// This caller already has as many sign-ins in progress as one caller
-    /// may have.
-    Caller,
-    /// The server as a whole has.
-    Server,
 }
 
 struct PendingEntry {
     expires_at: UnixSeconds,
     caller: CallerKey,
-    /// Whether the one confirmation with Steam this authorization gets
-    /// has been started.
-    verification_started: bool,
+    /// Order of creation.
+    serial: u64,
+    /// Whether the user has come back from Steam: the one confirmation
+    /// with Steam this authorization gets has been started.
+    returned_from_steam: bool,
+}
+
+#[derive(Default)]
+struct Pending {
+    by_id: HashMap<String, PendingEntry>,
+    next_serial: u64,
+}
+
+impl Pending {
+    /// Removes the entry that is cheapest to lose among those `matching`:
+    /// the oldest one nobody has come back from Steam for, and only when
+    /// there is none, the oldest of the others. Somebody who is on the
+    /// consent page has typed a password and maybe a second factor;
+    /// somebody who has not come back yet has at most clicked a link, and
+    /// most such entries are nobody at all.
+    fn evict_one(&mut self, matching: impl Fn(&PendingEntry) -> bool) -> Option<String> {
+        let victim = self
+            .by_id
+            .iter()
+            .filter(|(_, entry)| matching(entry))
+            .min_by_key(|(_, entry)| (entry.returned_from_steam, entry.serial))
+            .map(|(id, _)| id.clone())?;
+        self.by_id.remove(&victim);
+        Some(victim)
+    }
 }
 
 /// Bounds the authorizations that are waiting for a sign-in.
 ///
 /// The auth store keeps pending authorizations until they expire, and
 /// every anonymous `/authorize` request creates one. This caps how many
-/// exist at once, per caller and in total, so neither one address nor
-/// many can grow the table without limit, and one address cannot use up
-/// the total on its own.
+/// exist at once, in total and (where callers can be told apart) per
+/// caller. A new one is never refused: when a cap is reached, the oldest
+/// one that has not come back from Steam is ended instead. To push out a
+/// sign-in that is under way, an attacker therefore has to start as many
+/// as the cap holds while the user is at Steam, from their own address
+/// when the per-caller cap applies; filling the cap once achieves
+/// nothing.
 ///
 /// It also hands out the single attempt each authorization has to confirm
 /// a sign-in with Steam. The confirmation goes through a budget shared by
@@ -238,61 +268,73 @@ struct PendingEntry {
 /// before it are unknown here and have to be started again.
 pub(crate) struct PendingGauge {
     cap: usize,
-    cap_per_caller: usize,
+    cap_per_caller: Option<usize>,
     clock: Arc<dyn Clock>,
-    pending: Mutex<HashMap<String, PendingEntry>>,
+    pending: Mutex<Pending>,
 }
 
 impl PendingGauge {
-    pub(crate) fn new(cap: usize, cap_per_caller: usize, clock: Arc<dyn Clock>) -> Self {
+    /// `cap_per_caller` is `None` when requests cannot be told apart by
+    /// address: a cap per caller would then be a much smaller cap for
+    /// everybody, filled by anybody.
+    pub(crate) fn new(cap: usize, cap_per_caller: Option<usize>, clock: Arc<dyn Clock>) -> Self {
         PendingGauge {
-            cap,
-            cap_per_caller,
+            cap: cap.max(1),
+            cap_per_caller: cap_per_caller.map(|cap| cap.max(1)),
             clock,
-            pending: Mutex::new(HashMap::new()),
+            pending: Mutex::new(Pending::default()),
         }
     }
 
-    /// Reserves a slot for a new pending authorization until `expires_at`.
-    pub(crate) fn reserve(
-        &self,
-        id: &str,
-        caller: IpAddr,
-        expires_at: UnixSeconds,
-    ) -> Result<(), PendingFull> {
+    /// Makes room for a new pending authorization until `expires_at` and
+    /// records it. Returns the authorizations that had to end for it; the
+    /// caller removes them from the store.
+    #[must_use]
+    pub(crate) fn reserve(&self, id: &str, caller: IpAddr, expires_at: UnixSeconds) -> Vec<String> {
         let now = self.clock.now();
         let caller = CallerKey::from(caller);
         let mut pending = self.lock();
-        pending.retain(|_, entry| entry.expires_at > now);
-        if pending.len() >= self.cap {
-            return Err(PendingFull::Server);
+        pending.by_id.retain(|_, entry| entry.expires_at > now);
+        let mut evicted = Vec::new();
+        if let Some(cap_per_caller) = self.cap_per_caller {
+            let of_caller = |entry: &PendingEntry| entry.caller == caller;
+            let mut count = pending.by_id.values().filter(|e| of_caller(e)).count();
+            while count >= cap_per_caller {
+                match pending.evict_one(of_caller) {
+                    Some(id) => evicted.push(id),
+                    None => break,
+                }
+                count -= 1;
+            }
         }
-        let by_caller = pending
-            .values()
-            .filter(|entry| entry.caller == caller)
-            .count();
-        if by_caller >= self.cap_per_caller {
-            return Err(PendingFull::Caller);
+        while pending.by_id.len() >= self.cap {
+            match pending.evict_one(|_| true) {
+                Some(id) => evicted.push(id),
+                None => break,
+            }
         }
-        pending.insert(
+        let serial = pending.next_serial;
+        pending.next_serial += 1;
+        pending.by_id.insert(
             id.to_owned(),
             PendingEntry {
                 expires_at,
                 caller,
-                verification_started: false,
+                serial,
+                returned_from_steam: false,
             },
         );
-        Ok(())
+        evicted
     }
 
     /// Claims the one confirmation with Steam that authorization `id`
     /// gets. `false` when it was claimed before, or when the authorization
-    /// is not known here.
+    /// is not known here (it expired, ended, or made room for another).
     pub(crate) fn start_verification(&self, id: &str) -> bool {
         let now = self.clock.now();
-        match self.lock().get_mut(id) {
-            Some(entry) if entry.expires_at > now && !entry.verification_started => {
-                entry.verification_started = true;
+        match self.lock().by_id.get_mut(id) {
+            Some(entry) if entry.expires_at > now && !entry.returned_from_steam => {
+                entry.returned_from_steam = true;
                 true
             }
             _ => false,
@@ -301,11 +343,16 @@ impl PendingGauge {
 
     /// Frees the slot of an authorization that was completed or abandoned.
     pub(crate) fn release(&self, id: &str) {
-        self.lock().remove(id);
+        self.lock().by_id.remove(id);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingEntry>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    fn holds(&self, id: &str) -> bool {
+        self.lock().by_id.contains_key(id)
     }
 }
 
@@ -340,8 +387,10 @@ mod tests {
             assert_eq!(limiter.hit(v4(1)), Ok(()));
         }
         assert_eq!(
-            limiter.is_exhausted(v4(1)).map(|l| l.retry_after_seconds),
-            Some(60)
+            limiter.hit(v4(1)),
+            Err(Limited {
+                retry_after_seconds: 60
+            })
         );
         clock.0.fetch_add(45, Ordering::SeqCst);
         assert_eq!(
@@ -352,10 +401,8 @@ mod tests {
         );
         // Other callers are unaffected.
         assert_eq!(limiter.hit(v4(2)), Ok(()));
-        assert_eq!(limiter.is_exhausted(v4(2)), None);
         // The window ends 60 seconds after its first request.
         clock.0.fetch_add(15, Ordering::SeqCst);
-        assert_eq!(limiter.is_exhausted(v4(1)), None);
         assert_eq!(limiter.hit(v4(1)), Ok(()));
     }
 
@@ -384,12 +431,17 @@ mod tests {
     #[test]
     fn ipv6_is_counted_per_subscriber_prefix() {
         let limiter = RateLimiter::new(Rule::per_minute(2), 100, clock());
-        let host = |suffix: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, suffix));
-        assert_eq!(limiter.hit(host(1)), Ok(()));
-        assert_eq!(limiter.hit(host(2)), Ok(()));
-        assert!(limiter.hit(host(3)).is_err(), "same /64, same quota");
-        let neighbour = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 3, 0, 0, 0, 1));
-        assert_eq!(limiter.hit(neighbour), Ok(()));
+        // 2001:db8:1:20xx::/56 is one home line, whatever its /64s.
+        let host = |subnet: u16, suffix: u16| {
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, subnet, 0, 0, 0, suffix))
+        };
+        assert_eq!(limiter.hit(host(0x2000, 1)), Ok(()));
+        assert_eq!(limiter.hit(host(0x2001, 2)), Ok(()));
+        assert!(
+            limiter.hit(host(0x20ff, 3)).is_err(),
+            "same /56, same quota"
+        );
+        assert_eq!(limiter.hit(host(0x2100, 1)), Ok(()), "the next /56");
         assert_eq!(limiter.tracked(), 2);
     }
 
@@ -402,18 +454,28 @@ mod tests {
     }
 
     #[test]
-    fn the_table_is_bounded_and_fails_closed_when_full() {
+    fn a_full_table_makes_room_and_refuses_nobody_for_it() {
         let clock = clock();
-        let limiter = RateLimiter::new(Rule::per_minute(5), 3, clock.clone());
+        let limiter = RateLimiter::new(Rule::per_minute(2), 3, clock.clone());
         for caller in 1..=3 {
             assert_eq!(limiter.hit(v4(caller)), Ok(()));
         }
-        assert!(limiter.hit(v4(4)).is_err(), "no room for a new caller");
-        assert_eq!(limiter.hit(v4(1)), Ok(()), "known callers keep their quota");
+        // A fourth caller is served; the oldest window made room.
+        assert_eq!(limiter.hit(v4(4)), Ok(()), "a new caller is never refused");
         assert_eq!(limiter.tracked(), 3);
-        // Lapsed windows make room again.
-        clock.0.fetch_add(60, Ordering::SeqCst);
+        // Callers that are tracked keep their count: 2 used one, 4 used one.
+        assert_eq!(limiter.hit(v4(2)), Ok(()));
+        assert!(limiter.hit(v4(2)).is_err(), "its own limit still holds");
         assert_eq!(limiter.hit(v4(4)), Ok(()));
+        assert!(limiter.hit(v4(4)).is_err());
+        // However many strangers pass through, each is served.
+        for caller in 10..200 {
+            assert_eq!(limiter.hit(v4(caller)), Ok(()), "{caller}");
+        }
+        assert_eq!(limiter.tracked(), 3);
+        // Lapsed windows go first.
+        clock.0.fetch_add(60, Ordering::SeqCst);
+        assert_eq!(limiter.hit(v4(1)), Ok(()));
         assert_eq!(limiter.tracked(), 1);
     }
 
@@ -425,60 +487,78 @@ mod tests {
     }
 
     #[test]
-    fn pending_authorizations_are_capped_until_they_end() {
+    fn a_new_sign_in_is_never_refused_and_replaces_the_oldest_unreturned_one() {
         let clock = clock();
         let now = clock.now();
-        let gauge = PendingGauge::new(2, 2, clock.clone());
-        assert_eq!(gauge.reserve("a", v4(1), now + 600), Ok(()));
-        assert_eq!(gauge.reserve("b", v4(2), now + 300), Ok(()));
-        assert_eq!(
-            gauge.reserve("c", v4(3), now + 600),
-            Err(PendingFull::Server)
-        );
-        gauge.release("a");
-        assert_eq!(
-            gauge.reserve("c", v4(3), now + 600),
-            Ok(()),
-            "a completed one frees its slot"
-        );
-        assert_eq!(
-            gauge.reserve("d", v4(4), now + 600),
-            Err(PendingFull::Server)
-        );
-        clock.0.fetch_add(300, Ordering::SeqCst);
-        assert_eq!(
-            gauge.reserve("d", v4(4), now + 900),
-            Ok(()),
-            "an expired one frees its slot"
-        );
+        let gauge = PendingGauge::new(3, None, clock.clone());
+        assert!(gauge.reserve("a", v4(1), now + 600).is_empty());
+        assert!(gauge.reserve("b", v4(1), now + 600).is_empty());
+        assert!(gauge.reserve("c", v4(1), now + 600).is_empty());
+        // "a" is the oldest, but its user is back from Steam.
+        assert!(gauge.start_verification("a"));
+        assert_eq!(gauge.reserve("d", v4(2), now + 600), ["b"]);
+        assert_eq!(gauge.reserve("e", v4(2), now + 600), ["c"]);
+        assert_eq!(gauge.reserve("f", v4(2), now + 600), ["d"]);
+        assert!(gauge.holds("a") && gauge.holds("e") && gauge.holds("f"));
+        // An ended one cannot be verified any more.
+        assert!(!gauge.start_verification("b"));
+        // Only when everybody is back from Steam does one of those go.
+        assert!(gauge.start_verification("e"));
+        assert!(gauge.start_verification("f"));
+        assert_eq!(gauge.reserve("g", v4(3), now + 600), ["a"]);
     }
 
     #[test]
-    fn one_caller_cannot_take_every_pending_slot() {
+    fn completed_and_expired_sign_ins_free_their_slots() {
         let clock = clock();
         let now = clock.now();
-        let gauge = PendingGauge::new(10, 2, clock.clone());
-        assert_eq!(gauge.reserve("a", v4(1), now + 600), Ok(()));
-        assert_eq!(gauge.reserve("b", v4(1), now + 600), Ok(()));
-        assert_eq!(
-            gauge.reserve("c", v4(1), now + 600),
-            Err(PendingFull::Caller)
-        );
-        assert_eq!(gauge.reserve("c", v4(2), now + 600), Ok(()));
+        let gauge = PendingGauge::new(2, None, clock.clone());
+        assert!(gauge.reserve("a", v4(1), now + 600).is_empty());
+        assert!(gauge.reserve("b", v4(2), now + 300).is_empty());
         gauge.release("a");
-        assert_eq!(gauge.reserve("d", v4(1), now + 600), Ok(()));
+        assert!(gauge.reserve("c", v4(3), now + 600).is_empty());
+        clock.0.fetch_add(300, Ordering::SeqCst);
+        assert!(
+            gauge.reserve("d", v4(4), now + 900).is_empty(),
+            "b expired and made room"
+        );
+        assert!(gauge.holds("c") && gauge.holds("d") && !gauge.holds("b"));
+    }
+
+    #[test]
+    fn one_caller_replaces_only_its_own_sign_ins() {
+        let clock = clock();
+        let now = clock.now();
+        let gauge = PendingGauge::new(10, Some(2), clock.clone());
+        assert!(gauge.reserve("victim", v4(9), now + 600).is_empty());
+        assert!(gauge.reserve("a", v4(1), now + 600).is_empty());
+        assert!(gauge.reserve("b", v4(1), now + 600).is_empty());
+        assert_eq!(gauge.reserve("c", v4(1), now + 600), ["a"]);
+        assert_eq!(gauge.reserve("d", v4(1), now + 600), ["b"]);
+        for n in 0..50 {
+            let evicted = gauge.reserve(&format!("flood-{n}"), v4(1), now + 600);
+            assert_eq!(evicted.len(), 1);
+            assert_ne!(evicted[0], "victim");
+        }
+        assert!(gauge.holds("victim"));
+        // The same without a cap per caller: only the total counts.
+        let shared = PendingGauge::new(3, None, clock.clone());
+        for id in ["a", "b", "c"] {
+            assert!(shared.reserve(id, v4(1), now + 600).is_empty());
+        }
+        assert_eq!(shared.reserve("d", v4(1), now + 600), ["a"]);
     }
 
     #[test]
     fn each_pending_authorization_gets_one_verification() {
         let clock = clock();
         let now = clock.now();
-        let gauge = PendingGauge::new(10, 10, clock.clone());
+        let gauge = PendingGauge::new(10, Some(10), clock.clone());
         assert!(!gauge.start_verification("unknown"));
-        assert_eq!(gauge.reserve("a", v4(1), now + 600), Ok(()));
+        assert!(gauge.reserve("a", v4(1), now + 600).is_empty());
         assert!(gauge.start_verification("a"));
         assert!(!gauge.start_verification("a"), "only once");
-        assert_eq!(gauge.reserve("b", v4(1), now + 600), Ok(()));
+        assert!(gauge.reserve("b", v4(1), now + 600).is_empty());
         clock.0.fetch_add(600, Ordering::SeqCst);
         assert!(!gauge.start_verification("b"), "not after it expired");
         gauge.release("a");

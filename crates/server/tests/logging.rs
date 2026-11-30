@@ -47,8 +47,11 @@ impl io::Write for LogCapture {
 async fn requests_are_logged_once_each_and_without_anything_private() {
     let log = LogCapture::default();
     let writer = log.clone();
+    // Everything down to `debug` is captured; what an operator sees at
+    // the default level is the part that is not marked DEBUG.
     let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
     tracing::subscriber::set_global_default(subscriber).expect("the only subscriber");
@@ -114,10 +117,17 @@ async fn requests_are_logged_once_each_and_without_anything_private() {
     // A request from an origin that is not allowed, with a header as long
     // as the transport lets through.
     let endless = format!("https://evil.example/{}", "a".repeat(6_000));
-    let foreign = post("tools/call", profile)
+    let foreign = post("tools/call", profile.clone())
         .bearer_auth(TOKEN)
         .header(header::ORIGIN, &endless);
     assert_eq!(status(foreign).await, StatusCode::FORBIDDEN);
+    // Anybody can send requests that are refused, as many as they like.
+    for _ in 0..25 {
+        assert_eq!(
+            status(post("tools/call", profile.clone()).bearer_auth(WRONG_TOKEN)).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
 
     shutdown.cancel();
     serving
@@ -126,11 +136,25 @@ async fn requests_are_logged_once_each_and_without_anything_private() {
         .expect("a requested shutdown is not an error");
 
     let text = log.text();
-    let requests: Vec<&str> = text
+    let own: Vec<&str> = text
         .lines()
-        .filter(|line| line.contains("MCP request"))
+        .filter(|line| line.contains(" mcp_server_steam"))
         .collect();
-    assert_eq!(requests.len(), 4, "one line per request:\n{text}");
+    let at_info: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.contains("DEBUG"))
+        .collect();
+    let at_info_text = at_info.join("\n");
+    let requests: Vec<&str> = at_info
+        .iter()
+        .copied()
+        .filter(|line| line.contains("MCP request method="))
+        .collect();
+    assert_eq!(
+        requests.len(),
+        2,
+        "one line per request that was served:\n{at_info_text}"
+    );
     for needle in [
         "method=\"tools/call\"",
         "tool=\"save_memory\"",
@@ -146,30 +170,58 @@ async fn requests_are_logged_once_each_and_without_anything_private() {
         requests[1]
     );
     assert!(requests[1].contains("tool=\"-\""), "{}", requests[1]);
-    assert!(
-        requests[2].contains("tool=\"get_profile\""),
-        "{}",
-        requests[2]
-    );
-    assert!(requests[2].contains("status=401"), "{}", requests[2]);
-    assert!(requests[3].contains("status=403"), "{}", requests[3]);
 
-    // Never arguments, tokens, query strings or, at this level, SteamIDs.
-    for private in [
-        secret_argument,
-        TOKEN,
-        WRONG_TOKEN,
-        "probe=1",
-        &testing::user().to_string(),
-    ] {
-        assert!(!text.contains(private), "`{private}` was logged:\n{text}");
+    // Refused requests are in the log at debug, one line each ...
+    let refused: Vec<&str> = own
+        .iter()
+        .copied()
+        .filter(|line| line.contains("MCP request refused"))
+        .collect();
+    assert_eq!(refused.len(), 27, "{refused:#?}");
+    assert!(refused.iter().all(|line| line.contains("DEBUG")));
+    assert!(
+        refused[0].contains("tool=\"get_profile\""),
+        "{}",
+        refused[0]
+    );
+    assert!(refused[0].contains("status=401"), "{}", refused[0]);
+    assert!(refused[1].contains("status=403"), "{}", refused[1]);
+    // ... and at the default level there is one line for all of them,
+    // however many there are: a caller cannot fill the log.
+    let summaries: Vec<&str> = at_info
+        .iter()
+        .copied()
+        .filter(|line| line.contains("MCP requests were refused"))
+        .collect();
+    assert_eq!(summaries.len(), 1, "{at_info_text}");
+    assert!(summaries[0].contains("refused=1"), "{}", summaries[0]);
+    for quiet in ["status=401", "status=403", "evil.example"] {
+        assert!(
+            !at_info_text.contains(quiet),
+            "`{quiet}` at the default level:\n{at_info_text}"
+        );
     }
 
-    // A rejected Origin header is attacker-chosen: logged, but cut short.
-    let rejection = text
-        .lines()
+    // Never arguments, tokens or query strings, at any level, and no
+    // SteamIDs at the default level.
+    let own_text = own.join("\n");
+    for private in [secret_argument, TOKEN, WRONG_TOKEN, "probe=1"] {
+        assert!(
+            !own_text.contains(private) && !at_info_text.contains(private),
+            "`{private}` was logged:\n{text}"
+        );
+    }
+    let steam_id = testing::user().to_string();
+    assert!(!at_info_text.contains(&steam_id), "{at_info_text}");
+
+    // A rejected Origin header is attacker-chosen: logged at debug, and
+    // cut short.
+    let rejection = own
+        .iter()
+        .copied()
         .find(|line| line.contains("origin that is not allowed"))
         .unwrap_or_else(|| panic!("the rejection is logged:\n{text}"));
+    assert!(rejection.contains("DEBUG"), "{rejection}");
     assert!(
         rejection.contains("https://evil.example/aaa"),
         "{rejection}"

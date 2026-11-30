@@ -65,6 +65,34 @@ jobs:
         run: npx playwright install --with-deps chromium
       - run: npm test
 
+  interop:
+    name: Interoperability with the official TypeScript client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: interop
+      # The default build must not know the override variables at all. This
+      # runs before the feature is switched on, against the default binary.
+      - name: The default build ignores the interop overrides
+        run: cargo test -p mcp-server-steam --locked --test interop_gate
+      - name: Build the interop test binary
+        run: cargo build -p mcp-server-steam --locked --features interop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/interop/package-lock.json
+      - run: npm ci
+        working-directory: tests/interop
+      - run: npm test
+        working-directory: tests/interop
+        env:
+          MCP_SERVER_STEAM_BIN: ${{ github.workspace }}/target/debug/mcp-server-steam
+
   image:
     name: Container image
     runs-on: ubuntu-latest

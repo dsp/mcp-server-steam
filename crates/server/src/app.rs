@@ -113,7 +113,16 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
              that they are not configured"
         );
     }
+    #[cfg(not(feature = "interop"))]
     let backend = bootstrap::build_services(&config).await?;
+    // The test build for `tests/interop` may be pointed at stand-ins for
+    // Steam; see `crate::interop`.
+    #[cfg(feature = "interop")]
+    let backend = bootstrap::build_services_with(
+        &config,
+        crate::interop::overrides(&crate::config::process_env)?,
+    )
+    .await?;
     let shutdown = shutdown_on_signals()?;
     serve(config, &backend, shutdown).await
 }

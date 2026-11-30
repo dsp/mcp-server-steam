@@ -29,6 +29,7 @@ use crate::http::oauth::{LoginPolicy, OAuthServer};
 use crate::http::origin::{Origin, PublicUrl};
 use crate::http::{self, HttpConfig, UnauthenticatedExposure};
 use crate::secret::Secret;
+use crate::tool_prefix::{InvalidToolPrefix, ToolPrefix};
 
 /// Environment variable holding the Steam Web API key.
 pub const STEAM_API_KEY_VAR: &str = "STEAM_API_KEY";
@@ -221,6 +222,18 @@ pub struct GlobalArgs {
         value_parser = FalseyValueParser::new()
     )]
     pub strict_protocol: bool,
+
+    /// Text to put in front of every tool name, e.g. `steam_` for
+    /// `steam_get_library`. Use it when another server of the client has
+    /// tools of the same name. At most 32 letters, digits, `_` or `-`.
+    #[arg(
+        long,
+        env = "TOOL_PREFIX",
+        hide_env_values = true,
+        global = true,
+        value_name = "PREFIX"
+    )]
+    pub tool_prefix: Option<String>,
 }
 
 /// Options of the `http` transport.
@@ -562,6 +575,8 @@ pub struct Config {
     /// Also accept MCP revisions before 2026-07-28. True unless
     /// `--strict-protocol` (`MCP_STRICT_PROTOCOL`) is given.
     pub legacy_protocol: bool,
+    /// What every tool name starts with; empty by default.
+    pub tool_prefix: ToolPrefix,
     pub transport: Transport,
 }
 
@@ -586,6 +601,14 @@ pub enum ConfigError {
          --data-dir) to a writable directory"
     )]
     NoDataDir,
+    #[error(
+        "TOOL_PREFIX `{value}` is not usable: {reason}. Use a short prefix such as `steam_`, or \
+         leave it unset to keep the tool names as they are"
+    )]
+    InvalidToolPrefix {
+        value: String,
+        reason: InvalidToolPrefix,
+    },
     #[error(
         "--auth token needs MCP_AUTH_TOKENS in the environment: one or more comma-separated \
          bearer tokens of at least 32 characters each (e.g. `openssl rand -hex 32`)"
@@ -717,6 +740,14 @@ impl Config {
             .filter(|dir| !dir.as_os_str().is_empty())
             .or_else(|| dirs::data_dir().map(|dir| dir.join("mcp-server-steam")))
             .ok_or(ConfigError::NoDataDir)?;
+        let tool_prefix = global.tool_prefix.as_deref().unwrap_or_default();
+        let tool_prefix =
+            tool_prefix
+                .parse::<ToolPrefix>()
+                .map_err(|reason| ConfigError::InvalidToolPrefix {
+                    value: crate::render::sanitize(tool_prefix.trim(), 48),
+                    reason,
+                })?;
         let steam_api_key = secret(env, STEAM_API_KEY_VAR);
         let transport = match command {
             Command::Stdio => Transport::Stdio,
@@ -736,6 +767,7 @@ impl Config {
             data_dir,
             log_level: global.log_level,
             legacy_protocol: !global.strict_protocol,
+            tool_prefix,
             transport,
         })
     }
@@ -891,6 +923,42 @@ mod tests {
             resolve(&["stdio", "--steam-id", USER, "--strict-protocol"]).expect("config");
         assert!(matches!(explicit.transport, Transport::Stdio));
         assert!(!explicit.legacy_protocol);
+    }
+
+    #[test]
+    fn a_tool_prefix_is_optional_and_checked() {
+        let default = resolve(&["--steam-id", USER]).expect("config");
+        assert!(default.tool_prefix.is_empty());
+        let blank = resolve(&["--steam-id", USER, "--tool-prefix", "  "]).expect("config");
+        assert!(blank.tool_prefix.is_empty(), "blank means unset");
+        let set =
+            resolve(&["http", "--steam-id", USER, "--tool-prefix", "steam_"]).expect("config");
+        assert_eq!(set.tool_prefix.as_str(), "steam_");
+
+        let error = resolve(&["--steam-id", USER, "--tool-prefix", "my steam."]).expect_err("bad");
+        assert_eq!(
+            error,
+            ConfigError::InvalidToolPrefix {
+                value: "my steam.".to_owned(),
+                reason: InvalidToolPrefix::Character,
+            }
+        );
+        let message = error.to_string();
+        for needle in [
+            "TOOL_PREFIX `my steam.` is not usable",
+            "only ASCII letters, digits, `_` and `-` are allowed",
+            "such as `steam_`",
+        ] {
+            assert!(message.contains(needle), "{message}");
+        }
+        let long = "x".repeat(33);
+        let error = resolve(&["--steam-id", USER, "--tool-prefix", &long]).expect_err("long");
+        assert!(
+            error
+                .to_string()
+                .contains("it has 33 characters and at most 32 are allowed"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1496,6 +1564,8 @@ mod tests {
             "LOG_LEVEL",
             "MCP_STRICT_PROTOCOL",
             "--strict-protocol",
+            "TOOL_PREFIX",
+            "--tool-prefix",
             "MCP_AUTH_TOKENS",
             "stdio",
             "http",

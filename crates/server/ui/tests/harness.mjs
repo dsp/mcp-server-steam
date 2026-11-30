@@ -36,6 +36,14 @@ export function cspFor(view) {
   ].join('; ');
 }
 
+/** Where a view reads the tool prefix from, as the files have it: empty. */
+export const PREFIX_SLOT = '<meta name="mcp-tool-prefix" content="">';
+
+/** A view as the server serves it when its tools carry `prefix` (TOOL_PREFIX): the slot filled in. */
+export const withToolPrefix = (html, prefix) => (prefix
+  ? html.replace(PREFIX_SLOT, () => `<meta name="mcp-tool-prefix" content="${prefix}">`)
+  : html);
+
 /** Stand-in artwork so screenshots do not depend on reaching Steam's CDN. */
 function fakeArtwork(url) {
   let hash = 0;
@@ -71,8 +79,9 @@ export async function startHarness() {
         res.setHeader('content-type', 'text/javascript');
         res.end(hostJs);
       } else if (/^\/views\/[\w-]+\.html$/.test(path)) {
+        const prefix = new URL(req.url, 'http://localhost').searchParams.get('prefix') || '';
         res.setHeader('content-type', 'text/html');
-        res.end(await readUi(path.slice('/views/'.length)));
+        res.end(withToolPrefix(await readUi(path.slice('/views/'.length)), prefix));
       } else {
         res.statusCode = 404;
         res.end('not found');
@@ -94,11 +103,12 @@ export async function startHarness() {
    * - `tools`: { name: (args) => CallToolResult } answers proxied tools/call; throw to make the host refuse
    * - `on`: { 'ui/message' | 'ui/open-link' | 'ui/update-model-context': (params) => result } overrides
    * - `now`: pins the page's clock, for views that compare against the current time
+   * - `toolPrefix`: serves the view as a server with this TOOL_PREFIX does
    */
   async function openView({
     view, structured, text = 'Plain text rendering of the result.', result, input = {}, tools = {}, on = {},
     capabilities = FULL_CAPABILITIES, hostContext = {}, width = 760, height = 700, colorScheme = 'light',
-    locale = 'en-US', scale = 1, fakeClock = false, now,
+    locale = 'en-US', scale = 1, fakeClock = false, now, toolPrefix = '',
   }) {
     const context = await browser.newContext({
       viewport: { width, height }, colorScheme, locale, timezoneId: 'UTC', deviceScaleFactor: scale,
@@ -146,7 +156,7 @@ export async function startHarness() {
     const background = colorScheme === 'dark' ? '#17191e' : '#fff';
     await page.goto(`${base}/host.html?bg=${encodeURIComponent(background)}`);
     await page.evaluate((config) => window.startHost(config), {
-      viewUrl: `/views/${view}.html`, csp: cspFor(view), capabilities, hostContext,
+      viewUrl: `/views/${view}.html?prefix=${encodeURIComponent(toolPrefix)}`, csp: cspFor(view), capabilities, hostContext,
     });
     await Promise.race([ready, new Promise((_, reject) => {
       setTimeout(() => reject(new Error(`${view}: no ui/notifications/initialized within 10 s; console: ${consoleErrors.join(' | ')}`)), 10_000).unref();

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https://shared.akamai.steamstatic.com https://shared.fastly.steamstatic.com https://shared.cloudflare.steamstatic.com https://shared.steamstatic.com https://cdn.akamai.steamstatic.com https://cdn.fastly.steamstatic.com https://cdn.cloudflare.steamstatic.com https://steamcdn-a.akamaihd.net https://media.steampowered.com; base-uri 'none'; form-action 'none'">
+<meta name="mcp-tool-prefix" content="">
 <title>Steam recommendations</title>
 <style>
 /* shared:css begin (byte-identical in every view; tests enforce it) */
@@ -128,6 +129,13 @@ details li b { color: var(--fg); font-weight: var(--font-weight-medium, 500); }
 // MCP Apps view side, protocol 2026-01-26: JSON-RPC 2.0 over window.parent.postMessage. No dependencies.
 const PROTOCOL_VERSION = '2026-01-26';
 const REQUEST_TIMEOUT_MS = 30000;
+
+// The server can list its tools under a prefix (TOOL_PREFIX). It writes the prefix into the meta tag in
+// the head when it serves the view. The view names a tool without it; toolName() gives the name the
+// host knows, for calling the tool and for naming it to the model.
+const TOOL_PREFIX = ((document.querySelector('meta[name="mcp-tool-prefix"]') || {}).content || '')
+  .replace(/[^A-Za-z0-9_-]/g, '');
+const toolName = (name) => TOOL_PREFIX + name;
 
 const app = document.getElementById('app');
 const live = document.getElementById('live');
@@ -370,7 +378,7 @@ const bridge = (() => {
 
   // Proxied tools/call. Resolves with the CallToolResult; a result with isError rejects with its text.
   async function callTool(name, args) {
-    const result = await guarded('tool:' + name, 'tools/call', { name, arguments: args });
+    const result = await guarded('tool:' + name, 'tools/call', { name: toolName(name), arguments: args });
     if (result.isError) throw new Error(textOf(result) || 'The server reported an error.');
     return result;
   }

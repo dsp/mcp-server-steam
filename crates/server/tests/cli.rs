@@ -372,3 +372,99 @@ fn a_strict_server_says_why_it_refuses_an_older_client() {
         }
     }
 }
+
+/// A request of revision 2026-07-28, as one line.
+fn modern_request(method: &str, params: serde_json::Value) -> String {
+    let mut params = params;
+    params["_meta"] = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "cli-test", "version": "0.0.1" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let request =
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    format!("{request}\n")
+}
+
+#[test]
+fn a_tool_prefix_is_checked_at_start_and_applied() {
+    let long = "x".repeat(33);
+    let refused = [
+        (
+            "my steam.",
+            "TOOL_PREFIX `my steam.` is not usable: only ASCII letters, digits, `_` and `-` are \
+             allowed",
+        ),
+        (
+            long.as_str(),
+            "is not usable: it has 33 characters and at most 32 are allowed",
+        ),
+    ];
+    for (prefix, expected) in refused {
+        for output in [
+            run(&[], &[("STEAM_ID", USER), ("TOOL_PREFIX", prefix)]),
+            run(&["--tool-prefix", prefix], &[("STEAM_ID", USER)]),
+        ] {
+            assert_eq!(output.status.code(), Some(2), "{prefix}");
+            let message = stderr(&output);
+            assert!(
+                message.contains(expected),
+                "expected `{expected}` in:\n{message}"
+            );
+            assert!(message.contains("such as `steam_`"), "{message}");
+            assert!(stdout(&output).is_empty(), "stdout stays clean");
+        }
+    }
+
+    let env = [
+        ("STEAM_ID", USER),
+        ("STEAM_API_KEY", STEAM_KEY),
+        ("TOOL_PREFIX", "steam_"),
+    ];
+    let output = run_with_input(
+        &[],
+        &env,
+        &modern_request("tools/list", serde_json::json!({})),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let answer: serde_json::Value =
+        serde_json::from_str(stdout(&output).trim()).expect("one JSON-RPC answer");
+    let names: Vec<&str> = answer["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(names.len(), 15, "{answer}");
+    assert!(
+        names.iter().all(|name| name.starts_with("steam_")),
+        "{names:?}"
+    );
+    assert!(names.contains(&"steam_save_memory"), "{names:?}");
+
+    // The name without the prefix is not a tool of this server.
+    let call = modern_request(
+        "tools/call",
+        serde_json::json!({ "name": "save_memory", "arguments": { "text": "no horror" } }),
+    );
+    let output = run_with_input(&[], &env, &call);
+    let answer: serde_json::Value =
+        serde_json::from_str(stdout(&output).trim()).expect("one JSON-RPC answer");
+    assert_eq!(answer["error"]["code"], -32602, "{answer}");
+    assert_eq!(
+        answer["error"]["message"],
+        "unknown tool \"save_memory\"; tools/list has the names"
+    );
+    let call = modern_request(
+        "tools/call",
+        serde_json::json!({ "name": "steam_save_memory", "arguments": { "text": "no horror" } }),
+    );
+    let output = run_with_input(&[], &env, &call);
+    let answer: serde_json::Value =
+        serde_json::from_str(stdout(&output).trim()).expect("one JSON-RPC answer");
+    assert_ne!(answer["result"]["isError"], true, "{answer}");
+    assert_eq!(
+        answer["result"]["structuredContent"]["memory"]["text"], "no horror",
+        "{answer}"
+    );
+}

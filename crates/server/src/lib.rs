@@ -12,6 +12,7 @@
 //! - [`params`], [`render`], [`errors`]: tool inputs, the text rendering of
 //!   outputs, and error results a model can act on.
 //! - [`identity`]: which Steam user a request acts as.
+//! - [`tool_prefix`]: an optional prefix in front of every tool name.
 //! - [`capabilities`]: what the client of a request declared.
 //! - `skills`, `tasks`, `ui`: the three optional extensions (Skills, Tasks,
 //!   MCP Apps). Each improves on the core surface for clients that support
@@ -61,6 +62,7 @@ pub mod stdio;
 mod tasks;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod tool_prefix;
 mod tools;
 mod ui;
 
@@ -72,4 +74,5 @@ pub use secret::Secret;
 pub use server::{Services, SteamMcpServer};
 pub use stdio::serve_stdio;
 pub use tasks::TaskLimits;
+pub use tool_prefix::ToolPrefix;
 pub use tools::AnalysisBudget;

@@ -16,7 +16,7 @@ use rmcp::model::{
     GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult, Implementation,
     ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities, ServerConfig, Tool, UpdateTaskParams,
+    ReadResourceResponse, ServerCapabilities, ServerConfig, TaskPayload, Tool, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -29,6 +29,7 @@ use crate::identity::Identity;
 use crate::limits::{Limiter, Limits};
 use crate::skills::{self, SkillCatalog};
 use crate::tasks::{TaskLimits, TaskRegistry};
+use crate::tool_prefix::{ToolNames, ToolPrefix};
 use crate::tools::AnalysisBudget;
 use crate::{errors, prompts, resources, tools, ui};
 
@@ -90,12 +91,46 @@ pub struct Services {
 struct Shared {
     advisor: Arc<dyn Advisor>,
     clock: Arc<dyn Clock>,
-    /// Tool definitions in presentation order, for `tools/list`.
+    /// Tool definitions in presentation order, for `tools/list`, named as
+    /// clients see them.
     tools: Vec<Tool>,
-    /// Tool handlers by name, for `tools/call`.
+    /// Tool handlers by the names they are registered under, for
+    /// `tools/call`.
     router: ToolRouter<SteamMcpServer>,
+    /// Translates between the two when a tool prefix is configured (see
+    /// [`crate::tool_prefix`]).
+    names: ToolNames,
+    /// [`INSTRUCTIONS`], naming the tools as clients see them.
+    instructions: String,
     /// The skills compiled into the binary.
     skills: SkillCatalog,
+}
+
+impl Shared {
+    fn new(advisor: Arc<dyn Advisor>, clock: Arc<dyn Clock>, prefix: ToolPrefix) -> Self {
+        let routes = tools::routes();
+        let names = ToolNames::new(
+            prefix,
+            routes.iter().map(|route| route.attr.name.to_string()),
+        );
+        let tools = routes
+            .iter()
+            .map(|route| names.listed(route.attr.clone()))
+            .collect();
+        let mut router = ToolRouter::new();
+        for route in routes {
+            router.add_route(route);
+        }
+        Shared {
+            advisor,
+            clock,
+            tools,
+            router,
+            instructions: names.in_text(INSTRUCTIONS).into_owned(),
+            skills: SkillCatalog::embedded(&names),
+            names,
+        }
+    }
 }
 
 /// The Steam advisor as an MCP server. Serve it with [`crate::serve_stdio`]
@@ -120,27 +155,37 @@ pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(100);
 
 impl SteamMcpServer {
     pub fn new(services: Services) -> Self {
-        let routes = tools::routes();
-        let tools = routes.iter().map(|route| route.attr.clone()).collect();
-        let mut router = ToolRouter::new();
-        for route in routes {
-            router.add_route(route);
-        }
         SteamMcpServer {
             tasks: TaskRegistry::new(TaskLimits::default(), services.clock.clone()),
             limiter: Limiter::new(Limits::default()),
-            shared: Arc::new(Shared {
-                advisor: services.advisor,
-                clock: services.clock,
-                tools,
-                router,
-                skills: SkillCatalog::embedded(),
-            }),
+            shared: Arc::new(Shared::new(
+                services.advisor,
+                services.clock,
+                ToolPrefix::none(),
+            )),
             identity: services.identity,
             budget: AnalysisBudget::default(),
             tool_deadline: DEFAULT_TOOL_TIMEOUT,
             legacy_protocol: true,
         }
+    }
+
+    /// Puts `prefix` in front of the name of every tool, wherever the
+    /// server names one: `tools/list`, `tools/call`, descriptions,
+    /// instructions, prompts, skills, result texts and the views (see
+    /// [`crate::tool_prefix`]). Call before serving.
+    pub fn with_tool_prefix(mut self, prefix: ToolPrefix) -> Self {
+        self.shared = Arc::new(Shared::new(
+            self.shared.advisor.clone(),
+            self.shared.clock.clone(),
+            prefix,
+        ));
+        self
+    }
+
+    /// The prefix in front of every tool name; empty for none.
+    pub fn tool_prefix(&self) -> &ToolPrefix {
+        self.shared.names.prefix()
     }
 
     /// Bounds every tool call: one that runs longer is stopped and answered
@@ -287,7 +332,7 @@ impl ServerHandler for SteamMcpServer {
                 .with_description(env!("CARGO_PKG_DESCRIPTION"))
                 .with_website_url(SERVER_WEBSITE),
         )
-        .with_instructions(INSTRUCTIONS)
+        .with_instructions(self.shared.instructions.clone())
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -323,20 +368,23 @@ impl ServerHandler for SteamMcpServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.shared.router.get(name).cloned()
+        self.shared
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .cloned()
     }
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if !self
-            .shared
-            .tools
-            .iter()
-            .any(|tool| tool.name == request.name)
-        {
+        let names = &self.shared.names;
+        // A tool is called by the name `tools/list` gives it. With a
+        // prefix, the name it is registered under is unknown like any
+        // other.
+        let Some(registered) = names.registered(&request.name).map(str::to_owned) else {
             // The name is echoed, cut short and made printable: it is the
             // caller's text.
             return Err(ErrorData::invalid_params(
@@ -346,11 +394,23 @@ impl ServerHandler for SteamMcpServer {
                 ),
                 None,
             ));
-        }
-        self.shared
+        };
+        // From here on the call is the registered tool's. What it answers
+        // goes out naming the tools as they are listed.
+        request.name = registered.into();
+        let mut response = self
+            .shared
             .router
             .call(ToolCallContext::new(self, request, context))
             .await
+            .map_err(|mut error| {
+                if let Cow::Owned(message) = names.in_text(&error.message) {
+                    error.message = message.into();
+                }
+                error
+            })?;
+        names.translate_response(&mut response);
+        Ok(response)
     }
 
     async fn list_prompts(
@@ -359,9 +419,11 @@ impl ServerHandler for SteamMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
         single_page(request)?;
-        Ok(ListPromptsResult::with_all_items(prompts::list())
-            .with_ttl_ms(STATIC_LIST_TTL_MS)
-            .with_cache_scope(CacheScope::Public))
+        Ok(
+            ListPromptsResult::with_all_items(prompts::list(&self.shared.names))
+                .with_ttl_ms(STATIC_LIST_TTL_MS)
+                .with_cache_scope(CacheScope::Public),
+        )
     }
 
     async fn get_prompt(
@@ -369,7 +431,12 @@ impl ServerHandler for SteamMcpServer {
         request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
-        prompts::get(&request.name, request.arguments.as_ref()).map(Into::into)
+        prompts::get(
+            &request.name,
+            request.arguments.as_ref(),
+            &self.shared.names,
+        )
+        .map(Into::into)
     }
 
     async fn list_resources(
@@ -415,7 +482,8 @@ impl ServerHandler for SteamMcpServer {
         // Views and skills are part of the server, the same for everyone:
         // no user is needed, and whether the request declared an extension
         // does not matter (a host reads a view by the URI on its tool).
-        let embedded = ui::read(&request.uri).or_else(|| self.shared.skills.read(&request.uri));
+        let embedded = ui::read(&request.uri, self.tool_prefix())
+            .or_else(|| self.shared.skills.read(&request.uri));
         if let Some(result) = embedded {
             return Ok(result.into());
         }
@@ -430,7 +498,10 @@ impl ServerHandler for SteamMcpServer {
         let cancelled = context.ct.clone();
         tokio::select! {
             result = resources::read(self.shared.advisor.as_ref(), user, &request.uri) => {
-                result.map(Into::into)
+                result.map(|mut read| {
+                    self.shared.names.translate_resource(&mut read);
+                    read.into()
+                })
             }
             () = cancelled.cancelled() => {
                 Err(ErrorData::invalid_request("the request was cancelled", None))
@@ -481,10 +552,15 @@ impl ServerHandler for SteamMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
         let owner = self.task_owner(&context)?;
-        self.tasks
+        let mut task = self
+            .tasks
             .get(owner, &request.task_id)
-            .map(GetTaskResult::new)
-            .ok_or_else(unknown_task)
+            .ok_or_else(unknown_task)?;
+        // A finished task holds the tool's result as the tool wrote it.
+        if let TaskPayload::Completed { result } = &mut task.payload {
+            self.shared.names.translate_result_json(result);
+        }
+        Ok(GetTaskResult::new(task))
     }
 
     async fn cancel_task(

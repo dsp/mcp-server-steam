@@ -18,8 +18,19 @@
 //! - descriptions are one line each.
 //!
 //! Output schemas are for validators, not for models (the text block is
-//! what a model reads), so they also lose their descriptions and numeric
-//! bounds. That is most of the size of `tools/list`.
+//! what a model reads), and most of the size of `tools/list` is theirs.
+//! So they are reduced further, to the shape of the value and nothing
+//! else:
+//!
+//! - descriptions, numeric bounds, defaults, titles and examples go;
+//! - a tagged union (a `oneOf` of objects told apart by a constant, such
+//!   as a memory's rule) becomes one object whose tag is an `enum` and
+//!   whose other fields are optional. That is no `oneOf` at any depth, at
+//!   a third of the size; which fields go with which tag is in the input
+//!   schema of `save_memory`, the one a model reads;
+//! - a definition is written where it is used when that is not longer
+//!   than referring to it (a plain integer, anything used once), and
+//!   `$defs` holds only what is still referred to.
 
 use std::sync::Arc;
 
@@ -78,7 +89,9 @@ pub(crate) fn input<I: JsonSchema>() -> Arc<JsonObject> {
 pub(crate) fn output<O: JsonSchema>() -> Arc<JsonObject> {
     let mut schema = Value::Object(root::<O>(SchemaSettings::draft2020_12()));
     tidy(&mut schema, Audience::Validator);
-    Arc::new(into_object(schema))
+    let mut object = into_object(schema);
+    inline_definitions(&mut object);
+    Arc::new(object)
 }
 
 fn root<T: JsonSchema>(settings: SchemaSettings) -> JsonObject {
@@ -136,12 +149,25 @@ fn tidy(schema: &mut Value, audience: Audience) {
     match audience {
         Audience::Model => one_line_description(node),
         Audience::Validator => {
-            for keyword in ["description", "minimum", "maximum", "pattern"] {
+            for keyword in VALIDATOR_NOISE {
                 node.remove(keyword);
             }
+            merge_tagged_union(node);
         }
     }
 }
+
+/// Keywords that tell a validator nothing about the shape of a value.
+const VALIDATOR_NOISE: [&str; 8] = [
+    "description",
+    "minimum",
+    "maximum",
+    "pattern",
+    "default",
+    "title",
+    "examples",
+    "$comment",
+];
 
 fn drop_foreign_format(node: &mut Map<String, Value>) {
     let foreign = node.get("format").is_some_and(|format| {
@@ -265,6 +291,207 @@ fn collapse_constants(node: &mut Map<String, Value>) {
     }
 }
 
+/// What one branch of a tagged union is made of: its properties and the
+/// names of the required ones. `None` when the branch is anything but a
+/// plain object schema.
+fn object_branch(branch: &Value) -> Option<(&Map<String, Value>, Vec<&str>)> {
+    let branch = branch.as_object()?;
+    let plain = branch
+        .keys()
+        .all(|keyword| ["type", "properties", "required"].contains(&keyword.as_str()));
+    if !plain || branch.get("type")? != "object" {
+        return None;
+    }
+    let required = match branch.get("required") {
+        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    Some((branch.get("properties")?.as_object()?, required))
+}
+
+/// The string a property is fixed to, when it is.
+fn constant(property: &Value) -> Option<&str> {
+    let property = property.as_object()?;
+    let plain = property
+        .keys()
+        .all(|keyword| ["const", "type"].contains(&keyword.as_str()));
+    property.get("const")?.as_str().filter(|_| plain)
+}
+
+/// A `oneOf` of objects that a constant property tells apart becomes one
+/// object: the tag is an `enum` of the constants, every other property of
+/// every branch is allowed, and what all branches require is required.
+///
+/// The result accepts everything the union accepted. It is left alone
+/// when the branches are not plain objects, share no tag, or disagree
+/// about a property.
+fn merge_tagged_union(node: &mut Map<String, Value>) {
+    let Some(Value::Array(branches)) = node.get("oneOf") else {
+        return;
+    };
+    if node.len() != 1 || branches.len() < 2 {
+        return;
+    }
+    let Some(parsed) = branches
+        .iter()
+        .map(object_branch)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    // The tag: a property every branch fixes to a different string.
+    let tag = parsed[0].0.keys().find(|name| {
+        let values: Option<Vec<&str>> = parsed
+            .iter()
+            .map(|(properties, _)| properties.get(*name).and_then(constant))
+            .collect();
+        values.is_some_and(|mut values| {
+            let count = values.len();
+            values.sort_unstable();
+            values.dedup();
+            values.len() == count
+        })
+    });
+    let Some(tag) = tag.cloned() else {
+        return;
+    };
+    let mut tags = Vec::new();
+    let mut merged = Map::new();
+    for (properties, _) in &parsed {
+        for (name, property) in *properties {
+            if *name == tag {
+                tags.extend(constant(property).map(|value| Value::String(value.to_owned())));
+            } else if merged.get(name).is_some_and(|known| known != property) {
+                // Two variants mean different things by one name.
+                return;
+            } else {
+                merged.insert(name.clone(), property.clone());
+            }
+        }
+    }
+    let mut tag_schema = Map::new();
+    tag_schema.insert("type".to_owned(), "string".into());
+    tag_schema.insert("enum".to_owned(), Value::Array(tags));
+    merged.insert(tag.clone(), Value::Object(tag_schema));
+    let required: Vec<Value> = parsed[0]
+        .1
+        .iter()
+        .filter(|name| parsed.iter().all(|(_, required)| required.contains(name)))
+        .map(|name| Value::String((*name).to_owned()))
+        .collect();
+    node.remove("oneOf");
+    node.insert("type".to_owned(), "object".into());
+    node.insert("properties".to_owned(), Value::Object(merged));
+    if !required.is_empty() {
+        node.insert("required".to_owned(), Value::Array(required));
+    }
+}
+
+const DEFINITIONS: &str = "$defs";
+
+fn reference(name: &str) -> String {
+    format!("#/{DEFINITIONS}/{name}")
+}
+
+/// The definition a node refers to, when it is nothing but a reference.
+fn referred(node: &Value) -> Option<&str> {
+    let node = node.as_object()?;
+    let target = node.get("$ref")?.as_str()?;
+    (node.len() == 1)
+        .then(|| target.strip_prefix("#/$defs/"))
+        .flatten()
+}
+
+/// Calls `visit` on every node of a schema that may be a reference.
+fn each_node(value: &mut Value, visit: &mut dyn FnMut(&mut Value)) {
+    visit(value);
+    match value {
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|field| each_node(field, visit)),
+        Value::Array(items) => items.iter_mut().for_each(|item| each_node(item, visit)),
+        _ => {}
+    }
+}
+
+/// How often each definition is referred to from `value`.
+fn count_references(value: &mut Value, counts: &mut std::collections::BTreeMap<String, usize>) {
+    each_node(value, &mut |node| {
+        if let Some(name) = referred(node) {
+            *counts.entry(name.to_owned()).or_default() += 1;
+        }
+    });
+}
+
+fn json_len(value: &Value) -> usize {
+    serde_json::to_string(value).map_or(usize::MAX, |text| text.len())
+}
+
+/// Writes definitions where they are used, when that is not longer than
+/// referring to them, and drops the ones nothing refers to.
+///
+/// A definition used once is always shorter in place, and so is one that
+/// is as short as a reference to it (`{"type":"integer"}`). The rest,
+/// such as a game card used by several fields, stay in `$defs`.
+fn inline_definitions(root: &mut JsonObject) {
+    let Some(Value::Object(mut definitions)) = root.remove(DEFINITIONS) else {
+        return;
+    };
+    let mut body = Value::Object(std::mem::take(root));
+    // Each round settles at least one definition, so this ends.
+    for _ in 0..=definitions.len() {
+        let mut counts = std::collections::BTreeMap::new();
+        count_references(&mut body, &mut counts);
+        // Only definitions that are reachable count as users.
+        let mut reachable: Vec<String> = counts.keys().cloned().collect();
+        let mut seen = 0;
+        while seen < reachable.len() {
+            let name = reachable[seen].clone();
+            seen += 1;
+            let mut inner = std::collections::BTreeMap::new();
+            if let Some(definition) = definitions.get_mut(&name) {
+                count_references(definition, &mut inner);
+            }
+            for (used, times) in inner {
+                if !reachable.contains(&used) {
+                    reachable.push(used.clone());
+                }
+                *counts.entry(used).or_default() += times;
+            }
+        }
+        definitions.retain(|name, _| reachable.contains(name));
+
+        let chosen = definitions.iter().find_map(|(name, definition)| {
+            let uses = counts.get(name).copied().unwrap_or(0);
+            let in_place = json_len(definition);
+            let by_reference = json_len(&serde_json::json!({ "$ref": reference(name) }));
+            // `"Name":<definition>,` once, plus a reference per use.
+            let kept = name.len() + 4 + in_place + uses * by_reference;
+            let recursive = definition.to_string().contains(&reference(name));
+            (!recursive && uses * in_place <= kept).then(|| name.clone())
+        });
+        let Some(name) = chosen else {
+            break;
+        };
+        let Some(definition) = definitions.remove(&name) else {
+            break;
+        };
+        let mut replace = |node: &mut Value| {
+            if referred(node) == Some(name.as_str()) {
+                *node = definition.clone();
+            }
+        };
+        each_node(&mut body, &mut replace);
+        for other in definitions.values_mut() {
+            each_node(other, &mut replace);
+        }
+    }
+    *root = into_object(body);
+    if !definitions.is_empty() {
+        root.insert(DEFINITIONS.to_owned(), Value::Object(definitions));
+    }
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -364,6 +591,166 @@ mod tests {
             json!({ "description": "How to sort.", "type": "string", "enum": ["Playtime", "Name"] })
         );
         assert!(schema.get("required").is_none(), "the field stays optional");
+    }
+
+    #[test]
+    fn output_schemas_keep_the_shape_and_nothing_else() {
+        assert_eq!(
+            tidied(
+                json!({
+                    "type": "array",
+                    "title": "Notes",
+                    "description": "Notes.",
+                    "default": [],
+                    "examples": [["a"]],
+                    "items": { "type": "integer", "minimum": 0, "maximum": 9, "default": 1 }
+                }),
+                Audience::Validator
+            ),
+            json!({ "type": "array", "items": { "type": "integer" } })
+        );
+    }
+
+    #[test]
+    fn a_tagged_union_becomes_one_object_for_validators() {
+        let union = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "type": { "type": "string", "const": "budget" },
+                        "max": { "type": "integer" },
+                        "percent": { "type": "integer" }
+                    },
+                    "required": ["type", "max"]
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "type": { "type": "string", "const": "min_discount" },
+                        "percent": { "type": "integer" }
+                    },
+                    "required": ["type", "percent"]
+                }
+            ]
+        });
+        assert_eq!(
+            tidied(union.clone(), Audience::Validator),
+            json!({
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "enum": ["budget", "min_discount"] },
+                    "max": { "type": "integer" },
+                    "percent": { "type": "integer" }
+                },
+                "required": ["type"]
+            })
+        );
+        // A model reads the union as it is.
+        assert_eq!(
+            tidied(union, Audience::Model)["oneOf"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+
+        // Left alone: no shared tag, the same tag twice, a property that
+        // means two things, a branch that is not a plain object.
+        let branch = |tag: Value, extra: Value| json!({ "type": "object", "properties": { "type": tag, "value": extra } });
+        let text = json!({ "type": "string" });
+        let number = json!({ "type": "integer" });
+        let constant = |value: &str| json!({ "type": "string", "const": value });
+        for kept in [
+            json!({ "oneOf": [branch(constant("a"), text.clone()), branch(text.clone(), text.clone())] }),
+            json!({ "oneOf": [branch(constant("a"), text.clone()), branch(constant("a"), text.clone())] }),
+            json!({ "oneOf": [branch(constant("a"), text.clone()), branch(constant("b"), number)] }),
+            json!({ "oneOf": [branch(constant("a"), text.clone()), { "type": "string" }] }),
+        ] {
+            assert_eq!(tidied(kept.clone(), Audience::Validator), kept);
+        }
+    }
+
+    #[test]
+    fn definitions_are_written_in_place_when_that_is_not_longer() {
+        let mut schema = into_object(json!({
+            "type": "object",
+            "properties": {
+                "id": { "$ref": "#/$defs/Id" },
+                "other": { "$ref": "#/$defs/Id" },
+                "once": { "$ref": "#/$defs/Once" },
+                "cards": { "type": "array", "items": { "$ref": "#/$defs/Card" } },
+                "best": { "$ref": "#/$defs/Card" }
+            },
+            "$defs": {
+                "Id": { "type": "integer" },
+                "Once": { "type": "object", "properties": { "inner": { "$ref": "#/$defs/Inner" } } },
+                "Inner": { "type": "object", "properties": { "id": { "$ref": "#/$defs/Id" } } },
+                "Card": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "$ref": "#/$defs/Id" },
+                        "name": { "type": "string" },
+                        "tags": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["id", "name", "tags"]
+                },
+                "Unused": { "type": "object", "properties": { "id": { "$ref": "#/$defs/Lost" } } },
+                "Lost": { "type": "string" }
+            }
+        }));
+        inline_definitions(&mut schema);
+        let card = json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer" },
+                "name": { "type": "string" },
+                "tags": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["id", "name", "tags"]
+        });
+        assert_eq!(
+            Value::Object(schema),
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "other": { "type": "integer" },
+                    "once": {
+                        "type": "object",
+                        "properties": {
+                            "inner": { "type": "object", "properties": { "id": { "type": "integer" } } }
+                        }
+                    },
+                    "cards": { "type": "array", "items": { "$ref": "#/$defs/Card" } },
+                    "best": { "$ref": "#/$defs/Card" }
+                },
+                "$defs": { "Card": card }
+            })
+        );
+
+        // Nothing left to refer to: no `$defs` at all.
+        let mut small = into_object(json!({
+            "type": "object",
+            "properties": { "id": { "$ref": "#/$defs/Id" } },
+            "$defs": { "Id": { "type": "integer" } }
+        }));
+        inline_definitions(&mut small);
+        assert_eq!(
+            Value::Object(small),
+            json!({ "type": "object", "properties": { "id": { "type": "integer" } } })
+        );
+
+        // A definition that contains itself stays a definition.
+        let recursive = json!({
+            "type": "object",
+            "properties": { "tree": { "$ref": "#/$defs/Tree" } },
+            "$defs": {
+                "Tree": { "type": "object", "properties": { "child": { "$ref": "#/$defs/Tree" } } }
+            }
+        });
+        let mut schema = into_object(recursive.clone());
+        inline_definitions(&mut schema);
+        assert_eq!(Value::Object(schema), recursive);
     }
 
     #[test]

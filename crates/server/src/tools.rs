@@ -1668,16 +1668,155 @@ mod tests {
                             );
                         }
                     }
+                    // No unions at any depth, in inputs and outputs alike.
+                    for combinator in ["oneOf", "anyOf", "allOf", "not"] {
+                        assert!(!node.contains_key(combinator), "{at}{path}: {combinator}");
+                    }
                     if kind == "input" {
-                        for combinator in ["oneOf", "anyOf", "allOf"] {
-                            assert!(!node.contains_key(combinator), "{at}{path}: {combinator}");
+                        for indirect in ["$ref", "$defs"] {
+                            assert!(!node.contains_key(indirect), "{at}{path}: {indirect}");
                         }
                     } else {
-                        assert!(!node.contains_key("description"), "{at}{path}: description");
+                        // Shape only: nothing a validator has no use for.
+                        for noise in ["description", "default", "title", "examples"] {
+                            assert!(!node.contains_key(noise), "{at}{path}: {noise}");
+                        }
                     }
                 });
             }
         }
+    }
+
+    /// Every reference in an output schema resolves inside that schema,
+    /// and `$defs` holds nothing that is not referred to: an unused
+    /// definition is paid for in every conversation.
+    #[test]
+    fn output_definitions_are_all_used_and_all_there() {
+        for route in routes() {
+            let tool = &route.attr;
+            let output = tool.output_schema.as_deref().expect("output schema");
+            let defined: Vec<&str> = output
+                .get("$defs")
+                .and_then(|defs| defs.as_object())
+                .map(|defs| defs.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            let mut used: Vec<String> = Vec::new();
+            let root = serde_json::Value::Object(output.clone());
+            walk(&root, "", &mut |node, path| {
+                assert!(
+                    path.is_empty() || !node.contains_key("$defs"),
+                    "{}{path}: nested $defs",
+                    tool.name
+                );
+                let Some(target) = node.get("$ref") else {
+                    return;
+                };
+                let name = target
+                    .as_str()
+                    .and_then(|target| target.strip_prefix("#/$defs/"))
+                    .unwrap_or_else(|| panic!("{}{path}: reference {target}", tool.name));
+                assert!(
+                    defined.contains(&name),
+                    "{}{path}: {name} is not defined",
+                    tool.name
+                );
+                assert_eq!(
+                    node.len(),
+                    1,
+                    "{}{path}: a reference stands alone",
+                    tool.name
+                );
+                used.push(name.to_owned());
+            });
+            for name in &defined {
+                let uses = used.iter().filter(|used| used == name).count();
+                // Used once, it would be shorter written in place.
+                assert!(
+                    uses >= 2,
+                    "{}: $defs/{name} is used {uses} times",
+                    tool.name
+                );
+            }
+            if defined.is_empty() {
+                assert!(!output.contains_key("$defs"), "{}: empty $defs", tool.name);
+            }
+        }
+    }
+
+    /// A memory's rule is a tagged union in Rust. In an output schema it
+    /// is one object with the tag as an enum, so that no consumer has to
+    /// understand `oneOf`; every variant the engine can produce is there.
+    #[test]
+    fn the_rule_of_a_memory_is_one_plain_object_in_output_schemas() {
+        let schema = schema::output::<MemoryList>();
+        let rule = &schema["properties"]["memories"]["items"]["properties"]["rule"];
+        assert_eq!(rule["type"], "object");
+        assert_eq!(rule["required"], serde_json::json!(["type"]));
+        assert_eq!(
+            rule["properties"]["type"],
+            serde_json::json!({
+                "type": "string",
+                "enum": [
+                    "taste",
+                    "budget",
+                    "min_discount",
+                    "platform",
+                    "min_review_score",
+                    "game_feedback"
+                ]
+            })
+        );
+        let mut fields: Vec<&str> = rule["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "app_id",
+                "currency",
+                "max_price_cents",
+                "name",
+                "percent",
+                "require",
+                "sentiment",
+                "subject",
+                "type",
+                "verdict"
+            ]
+        );
+        // Every rule the engine stores satisfies it.
+        let validator = jsonschema::validator_for(&serde_json::Value::Object((*schema).clone()))
+            .expect("the schema compiles");
+        for rule in [
+            serde_json::json!({ "type": "taste", "subject": "Horror", "sentiment": "avoid" }),
+            serde_json::json!({ "type": "budget", "max_price_cents": 2000, "currency": "USD" }),
+            serde_json::json!({ "type": "min_discount", "percent": 40 }),
+            serde_json::json!({ "type": "platform", "require": "deck_verified" }),
+            serde_json::json!({ "type": "min_review_score", "percent": 80 }),
+            serde_json::json!({ "type": "game_feedback", "app_id": 620, "name": "Portal 2", "verdict": "loved" }),
+        ] {
+            let parsed: Rule = serde_json::from_value(rule.clone()).expect("a rule");
+            assert_eq!(serde_json::to_value(&parsed).expect("json"), rule);
+            let list = serde_json::json!({ "memories": [{
+                "id": "m_1", "text": "t", "source": "conversation",
+                "created_at": 1, "updated_at": 1, "rule": rule
+            }] });
+            let problems: Vec<String> = validator
+                .iter_errors(&list)
+                .map(|error| error.to_string())
+                .collect();
+            assert!(problems.is_empty(), "{rule}: {problems:?}");
+        }
+        // What is not a rule is still refused.
+        let bad = serde_json::json!({ "memories": [{
+            "id": "m_1", "text": "t", "source": "conversation",
+            "created_at": 1, "updated_at": 1, "rule": { "type": "mood" }
+        }] });
+        assert!(!validator.is_valid(&bad));
     }
 
     /// Every input is bounded in the schema: strings in length (or to an
@@ -1729,7 +1868,8 @@ mod tests {
         println!("descriptions {descriptions}, inputs {inputs}, outputs {outputs}, list {whole}");
         assert!(descriptions < 4_000, "{descriptions}");
         assert!(inputs < 12_000, "{inputs}");
-        assert!(outputs < 45_000, "{outputs}");
+        assert!(outputs < 34_000, "{outputs}");
+        assert!(whole < 52_000, "{whole}");
     }
 
     mod erased {

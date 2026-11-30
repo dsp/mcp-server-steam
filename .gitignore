@@ -11,3 +11,6 @@ node_modules/
 .DS_Store
 *.swp
 .claude/
+.devenv/
+.devenv.flake.nix
+.direnv/

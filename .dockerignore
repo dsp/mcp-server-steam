@@ -1,6 +1,12 @@
 .git
 .github
 .claude
+.devenv
+.devenv.flake.nix
+.direnv
+devenv.nix
+devenv.yaml
+devenv.lock
 target
 **/node_modules
 docs

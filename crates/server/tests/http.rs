@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use common::{MODERN, PATIENCE, TestClient, call, modern, request, text};
 use mcp_server_steam::http::auth::{AuthMode, TokenSet};
+use mcp_server_steam::http::oauth::{LoginPolicy, OAuthParts, OAuthServer};
 use mcp_server_steam::http::{self, HttpConfig};
 use mcp_server_steam::testing::{self, StubAdvisor, StubCall, fixtures};
 use mcp_server_steam::{Secret, Services, SteamMcpServer, render};
@@ -21,7 +22,11 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientServiceExt, ServiceExt};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use steam_mcp_core::ports::SystemClock;
+use steam_mcp_core::testing::FakeSteam;
+use steam_mcp_storage::InMemoryAuthStore;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -44,15 +49,39 @@ fn token_auth() -> AuthMode {
     }
 }
 
+/// The oauth mode for a server reached at `address`, open to every Steam
+/// account. Signing in is the subject of `tests/oauth.rs`; here the mode
+/// only has to be in place.
+fn oauth_auth(address: SocketAddr) -> AuthMode {
+    let clock = Arc::new(SystemClock);
+    let parts = OAuthParts::production(
+        format!("http://{address}").parse().expect("public url"),
+        LoginPolicy::public(),
+        Arc::new(InMemoryAuthStore::new(clock.clone())),
+        Arc::new(FakeSteam::new()),
+        clock,
+    )
+    .expect("oauth parts");
+    AuthMode::OAuth(OAuthServer::new(parts).expect("oauth server"))
+}
+
 /// Starts a server the way `run` does: identity policy from the auth mode.
 async fn start_with(legacy: bool, configure: impl FnOnce(&mut HttpConfig)) -> Running {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("local address");
     let mut config = HttpConfig::new(address, AuthMode::None);
     configure(&mut config);
+    start_on(listener, legacy, config).await
+}
+
+async fn start_on(listener: TcpListener, legacy: bool, config: HttpConfig) -> Running {
+    let address = listener.local_addr().expect("local address");
     let stub = Arc::new(StubAdvisor::new());
     let server = SteamMcpServer::new(Services {
-        identity: config.auth.identity(testing::user()),
+        identity: config
+            .auth
+            .identity(Some(testing::user()))
+            .expect("a user is configured"),
         ..testing::services(stub.clone())
     })
     .accept_legacy_protocol(legacy);
@@ -448,15 +477,12 @@ async fn health_check_answers_without_touching_anything() {
     let response = send(running.http.get(running.url("/healthz"))).await;
     assert_eq!(response.status(), StatusCode::OK, "no token needed");
     assert!(content_type(&response).starts_with("application/json"));
-    let body = json_body(response).await;
-    assert_eq!(
-        body,
-        json!({
-            "status": "ok",
-            "name": "mcp-server-steam",
-            "version": env!("CARGO_PKG_VERSION")
-        })
-    );
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = response.text().await.expect("body");
+    // Nothing an unauthenticated caller could use to pick an exploit: no
+    // version, no name, no user.
+    assert_eq!(body, r#"{"status":"ok"}"#);
+    assert!(!body.contains(env!("CARGO_PKG_VERSION")));
     let post = send(running.http.post(running.url("/healthz"))).await;
     assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert!(running.stub.calls().is_empty());
@@ -466,6 +492,7 @@ async fn health_check_answers_without_touching_anything() {
 async fn unknown_hosts_are_rejected() {
     let running = start(|config| {
         config.public_url = Some("https://steam.example.com".parse().expect("url"));
+        config.allow_unauthenticated_remote = true;
     })
     .await;
     let with_host = |host: &str| running.get_profile().header(header::HOST, host);
@@ -500,6 +527,7 @@ async fn foreign_origins_are_rejected() {
     let running = start(|config| {
         config.public_url = Some("https://steam.example.com".parse().expect("url"));
         config.allowed_origins = vec!["https://claude.ai".parse().expect("origin")];
+        config.allow_unauthenticated_remote = true;
     })
     .await;
     let with_origin = |origin: &str| running.get_profile().header(header::ORIGIN, origin);
@@ -528,6 +556,13 @@ async fn foreign_origins_are_rejected() {
     ] {
         let response = send(with_origin(foreign)).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{foreign}");
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "a refused origin is told nothing: {foreign}"
+        );
         assert!(
             response
                 .text()
@@ -579,6 +614,18 @@ async fn slow_requests_time_out_and_are_cancelled() {
     assert!(
         started.elapsed() < Duration::from_millis(500),
         "answered at the deadline"
+    );
+    // An MCP client parses every answer of this endpoint as JSON-RPC.
+    assert!(content_type(&response).starts_with("application/json"));
+    let body = json_body(response).await;
+    assert_eq!(body["jsonrpc"], "2.0", "{body}");
+    assert_eq!(body["id"], Value::Null, "{body}");
+    assert_eq!(body["error"]["code"], -32001, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("timed out")),
+        "{body}"
     );
 
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -776,12 +823,43 @@ async fn serving_without_auth_is_refused_off_loopback() {
     .expect_err("refused");
     assert!(error.to_string().contains("--i-understand-no-auth"));
 
+    // A public URL exposes a loopback listener: a tunnel or proxy forwards
+    // outside traffic to it.
+    let tunnelled = |auth: AuthMode| HttpConfig {
+        public_url: Some("https://steam.example.com".parse().expect("url")),
+        ..HttpConfig::new("127.0.0.1:0".parse().expect("address"), auth)
+    };
+    let error = refuse(tunnelled(AuthMode::None))
+        .await
+        .expect_err("refused before binding");
+    let message = error.to_string();
+    assert!(
+        message.contains("--public-url https://steam.example.com"),
+        "{message}"
+    );
+    assert!(message.contains("--i-understand-no-auth"), "{message}");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let error = http::serve_on(
+        listener,
+        common::server(&stub),
+        tunnelled(AuthMode::None),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("refused on a bound listener too");
+    assert!(error.to_string().contains("--public-url"));
+
     // With a token, or with the explicit acknowledgement, it starts.
     for config in [
         HttpConfig::new(exposed, token_auth()),
         HttpConfig {
             allow_unauthenticated_remote: true,
             ..HttpConfig::new(exposed, AuthMode::None)
+        },
+        tunnelled(token_auth()),
+        HttpConfig {
+            allow_unauthenticated_remote: true,
+            ..tunnelled(AuthMode::None)
         },
     ] {
         let shutdown = CancellationToken::new();
@@ -795,4 +873,355 @@ async fn serving_without_auth_is_refused_off_loopback() {
             .expect("no panic")
             .expect("clean shutdown");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Browsers: CORS
+// ---------------------------------------------------------------------------
+
+const BROWSER_ORIGIN: &str = "https://app.example";
+
+fn header_text<'r>(response: &'r Response, name: &str) -> Option<&'r str> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+}
+
+/// Every value of a header that may be sent more than once.
+fn header_values(response: &Response, name: &str) -> String {
+    response
+        .headers()
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[tokio::test]
+async fn allowed_origins_get_cors_answers_in_every_auth_mode() {
+    for mode in ["none", "token", "oauth"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("local address");
+        let auth = match mode {
+            "none" => AuthMode::None,
+            "token" => token_auth(),
+            _ => oauth_auth(address),
+        };
+        let config = HttpConfig {
+            public_url: Some(format!("http://{address}").parse().expect("url")),
+            allowed_origins: vec![BROWSER_ORIGIN.parse().expect("origin")],
+            ..HttpConfig::new(address, auth)
+        };
+        let running = start_on(listener, false, config).await;
+        let own_origin = format!("http://{address}");
+
+        for origin in [BROWSER_ORIGIN, own_origin.as_str()] {
+            // The preflight carries no credentials, and needs none.
+            let preflight = running
+                .http
+                .request(reqwest::Method::OPTIONS, running.url("/mcp"))
+                .header(header::ORIGIN, origin)
+                .header("Access-Control-Request-Method", "POST")
+                .header(
+                    "Access-Control-Request-Headers",
+                    "authorization, content-type, mcp-protocol-version, mcp-method, mcp-name",
+                );
+            let response = send(preflight).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{mode} {origin}");
+            assert_eq!(
+                header_text(&response, "access-control-allow-origin"),
+                Some(origin),
+                "{mode}: the origin itself, never a wildcard"
+            );
+            assert_eq!(header_text(&response, "vary"), Some("origin"), "{mode}");
+            assert_eq!(
+                header_text(&response, "access-control-allow-methods"),
+                Some("POST, OPTIONS"),
+                "{mode}"
+            );
+            let allowed_headers = header_text(&response, "access-control-allow-headers")
+                .unwrap_or_default()
+                .to_owned();
+            for needed in [
+                "content-type",
+                "authorization",
+                "mcp-protocol-version",
+                "mcp-method",
+                "mcp-name",
+            ] {
+                assert!(
+                    allowed_headers.contains(needed),
+                    "{mode}: {allowed_headers}"
+                );
+            }
+            assert!(
+                header_text(&response, "access-control-max-age").is_some(),
+                "{mode}"
+            );
+            assert!(
+                header_text(&response, "access-control-allow-credentials").is_none(),
+                "{mode}: cookies play no part"
+            );
+
+            // The request itself: answered with the same headers, whether it
+            // succeeds or is refused for lack of a token.
+            let response = send(running.get_profile().header(header::ORIGIN, origin)).await;
+            let expected = if mode == "none" {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(response.status(), expected, "{mode} {origin}");
+            assert_eq!(
+                header_text(&response, "access-control-allow-origin"),
+                Some(origin),
+                "{mode}: errors are readable too"
+            );
+            assert!(
+                header_values(&response, "vary").contains("origin"),
+                "{mode}"
+            );
+            assert_eq!(
+                header_text(&response, "access-control-expose-headers"),
+                Some("www-authenticate"),
+                "{mode}: a script must be able to read the challenge"
+            );
+            if mode != "none" {
+                assert!(
+                    header_text(&response, "www-authenticate").is_some(),
+                    "{mode}"
+                );
+            }
+        }
+        if mode == "token" {
+            let authorized = running
+                .get_profile()
+                .header(header::ORIGIN, BROWSER_ORIGIN)
+                .bearer_auth(TOKEN);
+            let response = send(authorized).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                header_text(&response, "access-control-allow-origin"),
+                Some(BROWSER_ORIGIN)
+            );
+        }
+
+        // Any other origin: refused, preflight or not, and told nothing.
+        let calls_before = running.stub.calls().len();
+        let preflight = running
+            .http
+            .request(reqwest::Method::OPTIONS, running.url("/mcp"))
+            .header(header::ORIGIN, "https://evil.example")
+            .header("Access-Control-Request-Method", "POST");
+        let request = running
+            .get_profile()
+            .header(header::ORIGIN, "https://evil.example")
+            .bearer_auth(TOKEN);
+        for refused in [preflight, request] {
+            let response = send(refused).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{mode}");
+            for name in [
+                "access-control-allow-origin",
+                "access-control-allow-methods",
+                "access-control-allow-headers",
+                "access-control-expose-headers",
+            ] {
+                assert!(header_text(&response, name).is_none(), "{mode}: {name}");
+            }
+        }
+        assert_eq!(running.stub.calls().len(), calls_before, "{mode}");
+
+        // Without an Origin header nothing about CORS is said.
+        let plain = send(running.get_profile().bearer_auth(TOKEN)).await;
+        assert!(
+            header_text(&plain, "access-control-allow-origin").is_none(),
+            "{mode}"
+        );
+        // An OPTIONS request that is not a preflight is not answered as one.
+        let bare_options = running
+            .http
+            .request(reqwest::Method::OPTIONS, running.url("/mcp"))
+            .bearer_auth(TOKEN);
+        assert_ne!(
+            send(bare_options).await.status(),
+            StatusCode::NO_CONTENT,
+            "{mode}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compression
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn json_responses_are_compressed_on_request_and_streams_never() {
+    let mut running = start(|_| {}).await;
+    // A client that neither asks for compression by itself nor undoes it,
+    // so the test sees what is on the wire.
+    running.http = reqwest::Client::builder()
+        .no_proxy()
+        .no_gzip()
+        .timeout(PATIENCE)
+        .build()
+        .expect("http client");
+
+    // The tool list is the largest answer and compresses well.
+    let plain = send(running.post("tools/list", json!({}))).await;
+    assert!(header_text(&plain, "content-encoding").is_none());
+    let plain_bytes = plain.bytes().await.expect("body");
+    assert_eq!(plain_bytes[0], b'{');
+
+    let gzip = running
+        .post("tools/list", json!({}))
+        .header(header::ACCEPT_ENCODING, "gzip");
+    let compressed = send(gzip).await;
+    assert_eq!(compressed.status(), StatusCode::OK);
+    assert_eq!(header_text(&compressed, "content-encoding"), Some("gzip"));
+    assert!(content_type(&compressed).starts_with("application/json"));
+    assert!(
+        header_values(&compressed, "vary").contains("accept-encoding"),
+        "caches must keep the variants apart"
+    );
+    let compressed_bytes = compressed.bytes().await.expect("body");
+    assert_eq!(&compressed_bytes[..2], &[0x1f, 0x8b], "a gzip stream");
+    assert!(
+        compressed_bytes.len() * 2 < plain_bytes.len(),
+        "{} bytes instead of {}",
+        compressed_bytes.len(),
+        plain_bytes.len()
+    );
+
+    // An encoding the server does not have is not an error.
+    let other = running
+        .post("tools/list", json!({}))
+        .header(header::ACCEPT_ENCODING, "br, zstd");
+    let other = send(other).await;
+    assert_eq!(other.status(), StatusCode::OK);
+    assert!(header_text(&other, "content-encoding").is_none());
+
+    // Progress is delivered as it happens: an event stream is never held
+    // back by a compressor.
+    let params = json!({
+        "name": "get_taste_profile",
+        "arguments": { "depth": "full" },
+        "_meta": { "progressToken": "p-1" }
+    });
+    let stream = running
+        .post("tools/call", params)
+        .header(header::ACCEPT_ENCODING, "gzip");
+    let stream = send(stream).await;
+    assert!(content_type(&stream).starts_with("text/event-stream"));
+    assert!(header_text(&stream, "content-encoding").is_none());
+    let body = stream.text().await.expect("readable as text");
+    assert!(body.contains("notifications/progress"), "{body}");
+}
+
+// ---------------------------------------------------------------------------
+// Connections
+// ---------------------------------------------------------------------------
+
+/// Reads until the peer closes the connection, or gives up after `limit`.
+/// `None` means the connection was still open.
+async fn read_to_close(stream: &mut TcpStream, limit: Duration) -> Option<String> {
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(limit, stream.read_to_end(&mut received)).await;
+    match outcome {
+        Ok(_) => Some(String::from_utf8_lossy(&received).into_owned()),
+        Err(_) => None,
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_sends_no_complete_request_is_dropped() {
+    let running = start(|config| config.header_read_timeout = Duration::from_millis(200)).await;
+
+    // Nothing at all, and a request head that never ends (slowloris).
+    for opening in ["", "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Slow: 1"] {
+        let mut stream = TcpStream::connect(running.address).await.expect("connect");
+        stream.write_all(opening.as_bytes()).await.expect("write");
+        let answer = read_to_close(&mut stream, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| panic!("the connection stayed open after {opening:?}"));
+        assert!(
+            answer.is_empty() || answer.starts_with("HTTP/1.1 408"),
+            "{answer}"
+        );
+    }
+
+    // A connection that has been served is not kept for ever either.
+    let mut stream = TcpStream::connect(running.address).await.expect("connect");
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("write");
+    let answer = read_to_close(&mut stream, Duration::from_secs(5))
+        .await
+        .expect("an idle kept-alive connection is closed");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    // Honest clients are unaffected.
+    assert_eq!(send(running.get_profile()).await.status(), StatusCode::OK);
+    assert!(running.stub.calls().len() == 1);
+}
+
+#[tokio::test]
+async fn request_heads_have_a_size_limit() {
+    let running = start(|_| {}).await;
+    let mut stream = TcpStream::connect(running.address).await.expect("connect");
+    let head = format!(
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Padding: {}\r\n\r\n",
+        "x".repeat(64 * 1024)
+    );
+    // The server may close while this is still being written.
+    let _ = stream.write_all(head.as_bytes()).await;
+    let answer = read_to_close(&mut stream, Duration::from_secs(5))
+        .await
+        .expect("the connection is closed");
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(
+        answer.is_empty() || answer.starts_with("HTTP/1.1 431"),
+        "{answer}"
+    );
+
+    // A head of ordinary size passes.
+    let ordinary = running
+        .http
+        .get(running.url("/healthz"))
+        .header("X-Padding", "x".repeat(4 * 1024));
+    assert_eq!(send(ordinary).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn connections_are_capped() {
+    let running = start(|config| {
+        config.max_connections = 2;
+        config.header_read_timeout = Duration::from_secs(30);
+    })
+    .await;
+
+    // Two peers that connect and say nothing hold both slots.
+    let idle_a = TcpStream::connect(running.address).await.expect("connect");
+    let idle_b = TcpStream::connect(running.address).await.expect("connect");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // A third is not served while they do: it waits in the backlog.
+    let mut third = TcpStream::connect(running.address).await.expect("connect");
+    third
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write");
+    let mut first_byte = [0u8; 1];
+    let waiting = tokio::time::timeout(Duration::from_millis(300), third.peek(&mut first_byte));
+    assert!(waiting.await.is_err(), "served beyond the cap");
+
+    // As soon as a slot is free it is.
+    drop(idle_a);
+    let answer = read_to_close(&mut third, Duration::from_secs(5))
+        .await
+        .expect("served once a slot is free");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    drop(idle_b);
 }

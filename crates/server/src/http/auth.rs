@@ -8,6 +8,10 @@
 //! `AuthMode::authenticate` and one in [`AuthMode::identity`]; nothing
 //! downstream changes.
 //!
+//! The `oauth` mode keeps its checks in [`super::oauth`]: tokens issued by
+//! the embedded authorization server, looked up by hash, bound to this
+//! server as their audience and to a Steam account that is still allowed.
+//!
 //! Credentials are handled carefully:
 //! - tokens are stored as SHA-256 digests, never in the clear;
 //! - comparison is constant time and does not stop at the first match;
@@ -15,6 +19,7 @@
 //!   no handler or log line downstream can print it.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -25,6 +30,8 @@ use sha2::{Digest, Sha256};
 use steam_mcp_core::SteamId;
 use subtle::{Choice, ConstantTimeEq};
 
+use super::client_ip::ClientIp;
+use super::oauth::OAuthServer;
 use crate::identity::{AuthedUser, Identity};
 use crate::secret::Secret;
 
@@ -42,7 +49,15 @@ pub enum AuthMode {
     /// Static bearer tokens. Every token acts as `user`; several tokens
     /// exist so each client can have its own and be revoked separately.
     Token { tokens: TokenSet, user: SteamId },
+    /// Access tokens from the embedded authorization server. Each token
+    /// acts as the Steam account that signed in to obtain it.
+    OAuth(Arc<OAuthServer>),
 }
+
+/// `--auth none` was chosen but there is no account to act as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("serving without authentication needs a configured Steam account (STEAM_ID) to act as")]
+pub struct NoConfiguredUser;
 
 impl AuthMode {
     /// The mode's name as written on the command line, for logs.
@@ -50,6 +65,7 @@ impl AuthMode {
         match self {
             AuthMode::None => "none",
             AuthMode::Token { .. } => "token",
+            AuthMode::OAuth(_) => "oauth",
         }
     }
 
@@ -58,31 +74,44 @@ impl AuthMode {
         !matches!(self, AuthMode::None)
     }
 
-    /// The [`Identity`] policy that goes with this mode: only without
-    /// authentication may a request fall back to the configured user.
-    pub fn identity(&self, configured_user: SteamId) -> Identity {
+    /// The [`Identity`] policy that goes with this mode.
+    ///
+    /// Only without authentication may a request fall back to the
+    /// configured user, and then there has to be one. Every mode that
+    /// authenticates gets [`Identity::authenticated_only`], whatever
+    /// `configured_user` is: a request that reaches a tool without an
+    /// authenticated user fails, it never acts as a default account.
+    pub fn identity(&self, configured_user: Option<SteamId>) -> Result<Identity, NoConfiguredUser> {
         match self {
-            AuthMode::None => Identity::single_user(configured_user),
-            AuthMode::Token { .. } => Identity::authenticated_only(),
+            AuthMode::None => configured_user
+                .map(Identity::single_user)
+                .ok_or(NoConfiguredUser),
+            AuthMode::Token { .. } | AuthMode::OAuth(_) => Ok(Identity::authenticated_only()),
         }
     }
 
     /// Checks the credentials of one request.
     ///
     /// `Ok(None)` means the mode does not authenticate and the request
-    /// proceeds without an [`AuthedUser`]. Async because modes that verify
-    /// tokens against an authorization server need to wait for it.
-    async fn authenticate(&self, headers: &HeaderMap) -> Result<Option<AuthedUser>, Challenge> {
+    /// proceeds without an [`AuthedUser`]. `Err` is the complete response
+    /// that refuses the request. `caller` is only used to limit failed
+    /// attempts.
+    async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        caller: IpAddr,
+    ) -> Result<Option<AuthedUser>, Response> {
         match self {
             AuthMode::None => Ok(None),
             AuthMode::Token { tokens, user } => {
-                let token = bearer_token(headers)?;
-                if tokens.contains(token) {
-                    Ok(Some(AuthedUser { steam_id: *user }))
-                } else {
-                    Err(Challenge::InvalidToken)
+                let token = presented_bearer(headers).ok_or(Challenge::MissingCredentials);
+                match token {
+                    Ok(token) if tokens.contains(token) => Ok(Some(AuthedUser { steam_id: *user })),
+                    Ok(_) => Err(Challenge::InvalidToken.into_response()),
+                    Err(challenge) => Err(challenge.into_response()),
                 }
             }
+            AuthMode::OAuth(server) => server.authenticate(headers, caller).await.map(Some),
         }
     }
 }
@@ -121,19 +150,14 @@ impl IntoResponse for Challenge {
     }
 }
 
-/// The token of an `Authorization: Bearer <token>` header.
-fn bearer_token(headers: &HeaderMap) -> Result<&str, Challenge> {
-    let value = headers
-        .get(header::AUTHORIZATION)
-        .ok_or(Challenge::MissingCredentials)?
-        .to_str()
-        .map_err(|_| Challenge::MissingCredentials)?;
-    let (scheme, token) = value.split_once(' ').ok_or(Challenge::MissingCredentials)?;
+/// The token of an `Authorization: Bearer <token>` header; `None` when
+/// the header is absent or is not a bearer credential. Nothing else in a
+/// request is ever treated as a token, in particular not its query string.
+pub(crate) fn presented_bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
     let token = token.trim();
-    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
-        return Err(Challenge::MissingCredentials);
-    }
-    Ok(token)
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 /// Why a configured token was refused.
@@ -227,25 +251,30 @@ impl fmt::Debug for TokenSet {
     }
 }
 
-/// Middleware: authenticates a request, or answers `401`.
+/// Middleware: authenticates a request, or answers with the refusal.
 pub(crate) async fn authenticate(
     State(mode): State<Arc<AuthMode>>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let outcome = mode.authenticate(request.headers()).await;
+    let caller = ClientIp::of(&request);
+    let outcome = mode.authenticate(request.headers(), caller).await;
     // Whatever happens next, the credentials have served their purpose.
     request.headers_mut().remove(header::AUTHORIZATION);
     match outcome {
         Ok(user) => {
             if let Some(user) = user {
+                tracing::debug!(steam_id = %user.steam_id, "request authenticated");
                 request.extensions_mut().insert(user);
             }
             next.run(request).await
         }
-        Err(challenge) => {
-            tracing::debug!(?challenge, "rejected an unauthenticated request");
-            challenge.into_response()
+        Err(refusal) => {
+            tracing::debug!(
+                status = refusal.status().as_u16(),
+                "rejected an unauthenticated request"
+            );
+            refusal
         }
     }
 }
@@ -325,12 +354,12 @@ mod tests {
     #[test]
     fn bearer_headers_are_parsed_leniently_on_scheme_case_only() {
         assert_eq!(
-            bearer_token(&headers(Some(&format!("Bearer {TOKEN_A}")))),
-            Ok(TOKEN_A)
+            presented_bearer(&headers(Some(&format!("Bearer {TOKEN_A}")))),
+            Some(TOKEN_A)
         );
         assert_eq!(
-            bearer_token(&headers(Some(&format!("bearer {TOKEN_A}")))),
-            Ok(TOKEN_A)
+            presented_bearer(&headers(Some(&format!("bearer {TOKEN_A}")))),
+            Some(TOKEN_A)
         );
         for bad in [
             None,
@@ -339,42 +368,68 @@ mod tests {
             Some("Basic abc"),
             Some(TOKEN_A),
         ] {
-            assert_eq!(
-                bearer_token(&headers(bad)),
-                Err(Challenge::MissingCredentials),
-                "{bad:?}"
-            );
+            assert_eq!(presented_bearer(&headers(bad)), None, "{bad:?}");
         }
+    }
+
+    const CALLER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    /// The user a mode lets in, or the status and challenge it refuses with.
+    async fn outcome(
+        mode: &AuthMode,
+        authorization: Option<&str>,
+    ) -> Result<Option<AuthedUser>, (StatusCode, String)> {
+        mode.authenticate(&headers(authorization), CALLER)
+            .await
+            .map_err(|response| {
+                let challenge = response.headers()[header::WWW_AUTHENTICATE]
+                    .to_str()
+                    .expect("ascii")
+                    .to_owned();
+                (response.status(), challenge)
+            })
     }
 
     #[tokio::test]
     async fn modes_decide_who_acts() {
         let none = AuthMode::None;
         assert!(!none.authenticates());
-        assert_eq!(none.authenticate(&headers(None)).await, Ok(None));
-        assert_eq!(none.identity(user()), Identity::single_user(user()));
+        assert_eq!(outcome(&none, None).await, Ok(None));
+        assert_eq!(
+            none.identity(Some(user())),
+            Ok(Identity::single_user(user()))
+        );
+        assert_eq!(none.identity(None), Err(NoConfiguredUser));
 
         let token = AuthMode::Token {
             tokens: tokens(),
             user: user(),
         };
         assert!(token.authenticates());
-        assert_eq!(token.identity(user()), Identity::authenticated_only());
+        // Whatever account is configured, an authenticating mode never
+        // falls back to it.
         assert_eq!(
-            token
-                .authenticate(&headers(Some(&format!("Bearer {TOKEN_B}"))))
-                .await,
+            token.identity(Some(user())),
+            Ok(Identity::authenticated_only())
+        );
+        assert_eq!(token.identity(None), Ok(Identity::authenticated_only()));
+        assert_eq!(
+            outcome(&token, Some(&format!("Bearer {TOKEN_B}"))).await,
             Ok(Some(AuthedUser { steam_id: user() }))
         );
         assert_eq!(
-            token.authenticate(&headers(None)).await,
-            Err(Challenge::MissingCredentials)
+            outcome(&token, None).await,
+            Err((
+                StatusCode::UNAUTHORIZED,
+                "Bearer realm=\"mcp-server-steam\"".to_owned()
+            ))
         );
         assert_eq!(
-            token
-                .authenticate(&headers(Some("Bearer wrong-wrong-wrong-wrong-wrong-wrong")))
-                .await,
-            Err(Challenge::InvalidToken)
+            outcome(&token, Some("Bearer wrong-wrong-wrong-wrong-wrong-wrong")).await,
+            Err((
+                StatusCode::UNAUTHORIZED,
+                "Bearer realm=\"mcp-server-steam\", error=\"invalid_token\"".to_owned()
+            ))
         );
     }
 

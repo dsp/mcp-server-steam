@@ -14,6 +14,13 @@
 //! of the transport: with real authentication a request without an
 //! [`AuthedUser`] is a bug in the middleware stack and must fail closed
 //! rather than act as somebody.
+//!
+//! The configured user may be a custom URL name that Steam has to turn
+//! into an id. When that lookup cannot be made at startup (no network
+//! yet), the server starts with a [`PendingUser`] and requests have no
+//! user until the lookup succeeds.
+
+use std::sync::{Arc, OnceLock};
 
 use rmcp::model::Extensions;
 use steam_mcp_core::SteamId;
@@ -27,10 +34,49 @@ pub struct AuthedUser {
     pub steam_id: SteamId,
 }
 
+/// The configured account while Steam has not yet said which id its
+/// custom URL name stands for. Clones share the answer.
+#[derive(Debug, Clone, Default)]
+pub struct PendingUser(Arc<OnceLock<SteamId>>);
+
+impl PendingUser {
+    pub fn new() -> Self {
+        PendingUser::default()
+    }
+
+    /// Records the account. The first answer stays.
+    pub fn set(&self, user: SteamId) {
+        let _ = self.0.set(user);
+    }
+
+    /// The account, once it is known.
+    pub fn get(&self) -> Option<SteamId> {
+        self.0.get().copied()
+    }
+}
+
+impl PartialEq for PendingUser {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PendingUser {}
+
 /// Resolves the acting user of a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    fallback: Option<SteamId>,
+    fallback: Fallback,
+}
+
+/// Who acts when a request carries no [`AuthedUser`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fallback {
+    /// Nobody: the request fails.
+    Nobody,
+    User(SteamId),
+    /// The configured user, as soon as it is known; nobody until then.
+    Pending(PendingUser),
 }
 
 /// No user could be determined for a request.
@@ -43,14 +89,24 @@ impl Identity {
     /// and for HTTP with authentication switched off.
     pub fn single_user(user: SteamId) -> Self {
         Identity {
-            fallback: Some(user),
+            fallback: Fallback::User(user),
+        }
+    }
+
+    /// Like [`Identity::single_user`] for an account that is still being
+    /// looked up: requests fail with [`NoUser`] until it is known.
+    pub fn single_user_once_known(user: PendingUser) -> Self {
+        Identity {
+            fallback: Fallback::Pending(user),
         }
     }
 
     /// Only requests carrying an [`AuthedUser`] have a user. For every
     /// auth mode that authenticates requests.
     pub fn authenticated_only() -> Self {
-        Identity { fallback: None }
+        Identity {
+            fallback: Fallback::Nobody,
+        }
     }
 
     /// The user a request acts as, from the rmcp request context's
@@ -60,7 +116,11 @@ impl Identity {
             .get::<http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<AuthedUser>())
             .map(|user| user.steam_id)
-            .or(self.fallback)
+            .or_else(|| match &self.fallback {
+                Fallback::Nobody => None,
+                Fallback::User(user) => Some(*user),
+                Fallback::Pending(user) => user.get(),
+            })
             .ok_or(NoUser)
     }
 }
@@ -96,6 +156,25 @@ mod tests {
         assert_eq!(
             identity.resolve(&http_extensions(Some(user(2)))),
             Ok(user(2))
+        );
+    }
+
+    #[test]
+    fn a_pending_user_acts_only_once_known() {
+        let pending = PendingUser::new();
+        let identity = Identity::single_user_once_known(pending.clone());
+        assert_eq!(identity.resolve(&Extensions::new()), Err(NoUser));
+        assert_eq!(identity.resolve(&http_extensions(None)), Err(NoUser));
+        pending.set(user(4));
+        assert_eq!(identity.resolve(&Extensions::new()), Ok(user(4)));
+        // The first answer stays.
+        pending.set(user(5));
+        assert_eq!(pending.get(), Some(user(4)));
+        assert_eq!(identity.resolve(&Extensions::new()), Ok(user(4)));
+        assert_eq!(identity, Identity::single_user_once_known(pending));
+        assert_ne!(
+            identity,
+            Identity::single_user_once_known(PendingUser::new())
         );
     }
 

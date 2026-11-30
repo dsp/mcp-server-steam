@@ -14,6 +14,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::builder::FalseyValueParser;
@@ -22,6 +23,9 @@ use steam_mcp_core::SteamId;
 use steam_mcp_core::model::Region;
 
 use crate::http::auth::{AuthMode, TokenError, TokenSet};
+use crate::http::client_ip::ClientIpSource;
+use crate::http::oauth::urls::{InsecurePublicUrl, ServerUrls};
+use crate::http::oauth::{LoginPolicy, OAuthServer};
 use crate::http::origin::{Origin, PublicUrl};
 use crate::http::{self, HttpConfig, UnauthenticatedExposure};
 use crate::secret::Secret;
@@ -37,7 +41,8 @@ const SECRETS_HELP: &str = "\
 Secrets (environment only, never on the command line):
   STEAM_API_KEY    Steam Web API key, from https://steamcommunity.com/dev/apikey.
                    Needed for library, play history and wishlist tools; store
-                   search, game details and deals work without it.
+                   search, game details and deals work without it. Required
+                   for `http --auth oauth`.
   ITAD_API_KEY     IsThereAnyDeal API key. Optional: adds price history to buy
                    advice and deals.
   MCP_AUTH_TOKENS  Bearer tokens for `http --auth token`: comma separated, at
@@ -47,19 +52,45 @@ Examples:
   STEAM_ID=76561197960287930 STEAM_API_KEY=... mcp-server-steam
   docker run -i -e STEAM_ID -e STEAM_API_KEY mcp-server-steam
   MCP_AUTH_TOKENS=... mcp-server-steam http --listen 0.0.0.0:8080 --auth token \\
+      --public-url https://steam.example.com
+  STEAM_ID=7656... STEAM_API_KEY=... mcp-server-steam http --auth oauth \\
       --public-url https://steam.example.com";
 
 const HTTP_HELP: &str = "\
 Endpoints: POST /mcp (MCP, stateless, JSON responses) and GET /healthz.
 
+The server speaks plain HTTP. To reach it from the internet, put it behind a
+reverse proxy that terminates TLS, and give --public-url the https URL of that
+proxy. Without authentication the server refuses to start as soon as other
+machines can reach it: on a non-loopback --listen address, or with a
+--public-url that is not this machine.
+
 With `--auth token`, set MCP_AUTH_TOKENS in the environment: one or more
 comma-separated bearer tokens of at least 32 characters. Clients send
 `Authorization: Bearer <token>`; every token acts as the configured STEAM_ID.
 
+With `--auth oauth`, users sign in through Steam and each gets their own data.
+The server is then also an OAuth 2.1 authorization server: clients discover it
+from the 401 answer of /mcp, register themselves, and send the user's browser
+to /authorize. It needs --public-url (https; http only for localhost) and
+STEAM_API_KEY, and you have to say who may sign in:
+  private  STEAM_ALLOWED_IDS=7656...,7656... (or --allowed-steam-id), and/or
+           STEAM_ID for yourself. Everybody else is refused after signing in.
+  public   --oauth-public (MCP_OAUTH_PUBLIC=1): anyone with a Steam account.
+STEAM_ID is optional in this mode. Further endpoints: /authorize, /token,
+/register, /revoke, /auth/steam/callback and the /.well-known/ documents.
+
 Requests are checked before they reach a tool: the Host header must be
 localhost, the listen address or the --public-url host; an Origin header, when
-present, must be the --public-url or an --allowed-origin; bodies are limited
-to 1 MiB.";
+present, must be the --public-url or an --allowed-origin (those origins also
+get CORS answers, so browser-based clients can use the server); bodies are
+limited to 1 MiB.
+
+Sign-in and token endpoints are rate limited per client address. Behind a
+reverse proxy every request comes from the proxy's address, so name the header
+the proxy reports the caller in with --client-ip-header (for example
+X-Forwarded-For). Only set it when clients cannot reach the server except
+through that proxy: the right-most address in the header is trusted.";
 
 /// The command line, as clap parsed it.
 #[derive(Debug, Parser)]
@@ -83,6 +114,8 @@ pub struct Cli {
 }
 
 /// The transports.
+// One value per process: boxing the options would only add indirection.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Serve one client over stdin/stdout (the default). Logs go to stderr.
@@ -97,7 +130,8 @@ pub enum Command {
 #[command(next_help_heading = "Global options")]
 pub struct GlobalArgs {
     /// Steam account to act as: a 17-digit steamid64, a custom URL name
-    /// (vanity) or a profile URL. Required.
+    /// (vanity) or a profile URL. Required, except with `http --auth
+    /// oauth`, where it adds that account to the allowed ones.
     #[arg(
         long,
         env = "STEAM_ID",
@@ -107,16 +141,16 @@ pub struct GlobalArgs {
     )]
     pub steam_id: Option<String>,
 
-    /// Store region for prices and availability: a two-letter country code.
+    /// Store region for prices and availability: a two-letter country code
+    /// [default: US].
     #[arg(
         long,
         env = "STEAM_COUNTRY",
         hide_env_values = true,
         global = true,
-        value_name = "CC",
-        default_value = "US"
+        value_name = "CC"
     )]
-    pub country: String,
+    pub country: Option<String>,
 
     /// Language of store texts, as Steam names it (english, german, schinese, ...).
     #[arg(
@@ -140,7 +174,10 @@ pub struct GlobalArgs {
     )]
     pub data_dir: Option<PathBuf>,
 
-    /// How much to log, to stderr.
+    /// How much to log, to stderr. The MCP library's own messages are
+    /// kept one step quieter (warnings at `info`, `info` at `debug`):
+    /// its `debug` output contains tool arguments and results (memories,
+    /// libraries). Only `trace` shows everything.
     #[arg(
         long,
         env = "LOG_LEVEL",
@@ -182,8 +219,9 @@ pub struct HttpArgs {
     pub listen: SocketAddr,
 
     /// URL clients use to reach this server, e.g. https://steam.example.com
-    /// (scheme, host and optional port; the endpoint is always /mcp). Set
-    /// it behind a reverse proxy or tunnel so its host name is accepted.
+    /// (scheme, host and optional port, no path; the endpoint is always
+    /// /mcp). Set it behind a reverse proxy or tunnel so its host name is
+    /// accepted. Required for `--auth oauth`, where it must be https.
     #[arg(
         long,
         env = "MCP_PUBLIC_URL",
@@ -192,8 +230,8 @@ pub struct HttpArgs {
     )]
     pub public_url: Option<PublicUrl>,
 
-    /// How clients authenticate. `none` is refused on non-loopback
-    /// addresses unless --i-understand-no-auth is given.
+    /// How clients authenticate. `none` is refused where other machines
+    /// can reach the server unless --i-understand-no-auth is given.
     #[arg(
         long,
         env = "MCP_AUTH",
@@ -220,6 +258,52 @@ pub struct HttpArgs {
     #[arg(long = "i-understand-no-auth")]
     pub allow_unauthenticated_remote: bool,
 
+    /// With `--auth oauth`: a Steam account that may sign in, as a
+    /// 17-digit steamid64. Repeat the option or separate ids with commas.
+    /// STEAM_ID, when set, is allowed as well.
+    #[arg(
+        long = "allowed-steam-id",
+        env = "STEAM_ALLOWED_IDS",
+        hide_env_values = true,
+        value_name = "STEAMID64",
+        value_delimiter = ','
+    )]
+    pub allowed_steam_ids: Vec<SteamId>,
+
+    /// With `--auth oauth`: let anyone with a Steam account sign in, each
+    /// to their own data. Cannot be combined with an allow-list.
+    #[arg(
+        long = "oauth-public",
+        env = "MCP_OAUTH_PUBLIC",
+        hide_env_values = true,
+        action = ArgAction::SetTrue,
+        value_parser = FalseyValueParser::new()
+    )]
+    pub oauth_public: bool,
+
+    /// Header in which a reverse proxy reports the client address, e.g.
+    /// X-Forwarded-For; its right-most address is used for rate limits.
+    /// Off by default: the address of the TCP peer is used. Set it only
+    /// when every request passes through that proxy.
+    #[arg(
+        long,
+        env = "MCP_CLIENT_IP_HEADER",
+        hide_env_values = true,
+        value_name = "NAME"
+    )]
+    pub client_ip_header: Option<::http::HeaderName>,
+
+    /// Connections served at once; further ones wait.
+    #[arg(
+        long,
+        env = "MCP_MAX_CONNECTIONS",
+        hide_env_values = true,
+        value_name = "N",
+        default_value_t = http::DEFAULT_MAX_CONNECTIONS as u64,
+        value_parser = clap::value_parser!(u64).range(1..=65_535)
+    )]
+    pub max_connections: u64,
+
     /// Seconds one request may take before it is cancelled.
     #[arg(
         long,
@@ -239,6 +323,9 @@ pub enum AuthKind {
     None,
     /// Static bearer tokens from MCP_AUTH_TOKENS.
     Token,
+    /// Sign in through Steam; the server is its own OAuth 2.1
+    /// authorization server. Needs --public-url and STEAM_API_KEY.
+    Oauth,
 }
 
 /// Log verbosity.
@@ -317,6 +404,8 @@ impl FromStr for UserRef {
 }
 
 /// Which transport to serve, with its settings.
+// One value per process, like `Command`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Transport {
     Stdio,
@@ -327,7 +416,8 @@ pub enum Transport {
 ///
 /// One step short of [`HttpConfig`]: the token mode needs the configured
 /// user as a [`SteamId`], which is only known once a vanity name has been
-/// resolved. [`HttpSettings::into_http_config`] takes that last step.
+/// resolved, and the oauth mode needs the storage and Steam clients.
+/// [`HttpSettings::into_http_config`] takes that last step.
 #[derive(Debug, Clone)]
 pub struct HttpSettings {
     pub listen: SocketAddr,
@@ -336,6 +426,8 @@ pub struct HttpSettings {
     pub allowed_origins: Vec<Origin>,
     pub allow_unauthenticated_remote: bool,
     pub request_timeout: Duration,
+    pub client_ip_header: Option<::http::HeaderName>,
+    pub max_connections: usize,
 }
 
 /// The authentication mode with its validated credentials.
@@ -344,22 +436,69 @@ pub struct HttpSettings {
 pub enum AuthSetting {
     None,
     Token(TokenSet),
+    OAuth(LoginSetting),
+}
+
+/// Who may sign in with `--auth oauth`, as configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginSetting {
+    /// Anyone with a Steam account.
+    Public,
+    /// The accounts of `STEAM_ALLOWED_IDS`. The configured `STEAM_ID`
+    /// joins them once it is resolved; without one the list is not empty.
+    AllowList(Vec<SteamId>),
+}
+
+impl LoginSetting {
+    /// The sign-in policy, with the configured user added to an
+    /// allow-list. There is no fallback: a private server whose list
+    /// would be empty is an error, never a server open to everyone.
+    pub fn policy(&self, configured_user: Option<SteamId>) -> Result<LoginPolicy, ConfigError> {
+        match self {
+            LoginSetting::Public => Ok(LoginPolicy::public()),
+            LoginSetting::AllowList(ids) => {
+                LoginPolicy::allow_list(ids.iter().copied().chain(configured_user))
+                    .ok_or(ConfigError::OAuthNeedsLoginPolicy)
+            }
+        }
+    }
 }
 
 impl HttpSettings {
     /// The runtime configuration, with `user` as the configured account.
-    pub fn into_http_config(self, user: SteamId) -> HttpConfig {
+    ///
+    /// `oauth` builds the authorization server for the public URL and the
+    /// sign-in policy; it is only called in oauth mode.
+    pub fn into_http_config(
+        self,
+        user: Option<SteamId>,
+        oauth: impl FnOnce(PublicUrl, LoginPolicy) -> anyhow::Result<Arc<OAuthServer>>,
+    ) -> anyhow::Result<HttpConfig> {
         let auth = match self.auth {
             AuthSetting::None => AuthMode::None,
-            AuthSetting::Token(tokens) => AuthMode::Token { tokens, user },
+            AuthSetting::Token(tokens) => AuthMode::Token {
+                tokens,
+                user: user.ok_or(ConfigError::MissingSteamId)?,
+            },
+            AuthSetting::OAuth(login) => {
+                let public_url = self
+                    .public_url
+                    .clone()
+                    .ok_or(ConfigError::OAuthNeedsPublicUrl)?;
+                AuthMode::OAuth(oauth(public_url, login.policy(user)?)?)
+            }
         };
-        HttpConfig {
+        Ok(HttpConfig {
             public_url: self.public_url,
             allowed_origins: self.allowed_origins,
             allow_unauthenticated_remote: self.allow_unauthenticated_remote,
             request_timeout: self.request_timeout,
+            client_ip: ClientIpSource {
+                header: self.client_ip_header,
+            },
+            max_connections: self.max_connections,
             ..HttpConfig::new(self.listen, auth)
-        }
+        })
     }
 }
 
@@ -367,13 +506,20 @@ impl HttpSettings {
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The Steam account stdio requests, unauthenticated HTTP requests and
-    /// bearer tokens act as.
-    pub user: UserRef,
+    /// static bearer tokens act as. Always present for those; optional
+    /// with `http --auth oauth`, where every request acts as whoever
+    /// signed in and this account is merely one that may.
+    pub user: Option<UserRef>,
     /// Absent: tools that need the Steam Web API report "not configured".
     pub steam_api_key: Option<Secret>,
     /// Absent: no price history.
     pub itad_api_key: Option<Secret>,
     pub region: Region,
+    /// Whether the country of `region` was given (`--country` or
+    /// `STEAM_COUNTRY`) rather than being the default. A country somebody
+    /// chose should win over the one of a Steam profile; the default
+    /// should not.
+    pub region_explicit: bool,
     pub data_dir: PathBuf,
     pub log_level: LogLevel,
     /// Also accept MCP revisions before 2026-07-28.
@@ -410,12 +556,46 @@ pub enum ConfigError {
     #[error("MCP_AUTH_TOKENS is not usable: {0}")]
     Tokens(#[from] TokenError),
     #[error(
-        "MCP_AUTH_TOKENS is set but --auth is `none`, so the tokens would not be checked. Pass \
+        "MCP_AUTH_TOKENS is set but --auth is `{auth}`, so the tokens would not be checked. Pass \
          --auth token (or MCP_AUTH=token) to require them, or unset MCP_AUTH_TOKENS"
     )]
-    UnusedTokens,
+    UnusedTokens { auth: &'static str },
     #[error(transparent)]
     Exposure(#[from] UnauthenticatedExposure),
+    #[error(
+        "--auth oauth needs --public-url (MCP_PUBLIC_URL): the https URL clients use to reach \
+         this server, for example https://steam.example.com. The server itself speaks plain \
+         HTTP and expects a reverse proxy in front of it that terminates TLS"
+    )]
+    OAuthNeedsPublicUrl,
+    #[error(transparent)]
+    OAuthInsecurePublicUrl(#[from] InsecurePublicUrl),
+    #[error(
+        "--auth oauth needs STEAM_API_KEY in the environment: every signed-in user's library is \
+         read with the server's own Steam Web API key (https://steamcommunity.com/dev/apikey)"
+    )]
+    OAuthNeedsApiKey,
+    #[error(
+        "--auth oauth needs to know who may sign in, and there is no default. For a private \
+         server set STEAM_ALLOWED_IDS (or --allowed-steam-id) to a comma-separated list of \
+         17-digit steamid64, or set STEAM_ID to your own account. To let anyone with a Steam \
+         account sign in, pass --oauth-public (MCP_OAUTH_PUBLIC=1)"
+    )]
+    OAuthNeedsLoginPolicy,
+    #[error(
+        "--oauth-public opens sign-in to every Steam account, but {restriction} restricts it to \
+         some. Choose one: drop --oauth-public (MCP_OAUTH_PUBLIC) for a private server, or \
+         unset STEAM_ALLOWED_IDS and STEAM_ID for a public one"
+    )]
+    OAuthPolicyConflict { restriction: &'static str },
+    #[error(
+        "{option} only has an effect with --auth oauth, but --auth is `{auth}`. Pass --auth \
+         oauth (or MCP_AUTH=oauth), or remove the option"
+    )]
+    OAuthOptionWithoutOAuth {
+        option: &'static str,
+        auth: &'static str,
+    },
 }
 
 /// Reads a variable from the process environment.
@@ -430,6 +610,9 @@ fn secret(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<Secret> {
         .filter(|value| !value.is_empty())
         .map(Secret::new)
 }
+
+/// The store region when neither `--country` nor `STEAM_COUNTRY` is given.
+pub const DEFAULT_COUNTRY: &str = "US";
 
 fn region(country: &str, language: &str) -> Result<Region, ConfigError> {
     let country = country.trim();
@@ -451,28 +634,50 @@ impl Config {
     /// (pass [`process_env`]; tests pass a closure).
     pub fn resolve(cli: Cli, env: &dyn Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let global = cli.global;
+        let command = cli.command.unwrap_or(Command::Stdio);
+        // Only the oauth mode has no single account that every request
+        // acts as. Everywhere else a missing STEAM_ID stops the start.
+        let has_own_users = matches!(&command, Command::Http(args) if args.auth == AuthKind::Oauth);
         let user = global
             .steam_id
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or(ConfigError::MissingSteamId)?
-            .parse::<UserRef>()?;
-        let region = region(&global.country, &global.language)?;
+            .map(str::parse::<UserRef>)
+            .transpose()?;
+        if user.is_none() && !has_own_users {
+            return Err(ConfigError::MissingSteamId);
+        }
+        // An empty STEAM_COUNTRY counts as not set, like every other
+        // optional variable.
+        let country = global
+            .country
+            .as_deref()
+            .map(str::trim)
+            .filter(|country| !country.is_empty());
+        let region_explicit = country.is_some();
+        let region = region(country.unwrap_or(DEFAULT_COUNTRY), &global.language)?;
         let data_dir = global
             .data_dir
             .filter(|dir| !dir.as_os_str().is_empty())
             .or_else(|| dirs::data_dir().map(|dir| dir.join("mcp-server-steam")))
             .ok_or(ConfigError::NoDataDir)?;
-        let transport = match cli.command.unwrap_or(Command::Stdio) {
+        let steam_api_key = secret(env, STEAM_API_KEY_VAR);
+        let transport = match command {
             Command::Stdio => Transport::Stdio,
-            Command::Http(args) => Transport::Http(http_settings(args, env)?),
+            Command::Http(args) => Transport::Http(http_settings(
+                args,
+                env,
+                user.is_some(),
+                steam_api_key.is_some(),
+            )?),
         };
         Ok(Config {
             user,
-            steam_api_key: secret(env, STEAM_API_KEY_VAR),
+            steam_api_key,
             itad_api_key: secret(env, ITAD_API_KEY_VAR),
             region,
+            region_explicit,
             data_dir,
             log_level: global.log_level,
             legacy_protocol: global.legacy_protocol,
@@ -481,19 +686,66 @@ impl Config {
     }
 }
 
+fn auth_name(kind: AuthKind) -> &'static str {
+    match kind {
+        AuthKind::None => "none",
+        AuthKind::Token => "token",
+        AuthKind::Oauth => "oauth",
+    }
+}
+
 fn http_settings(
     args: HttpArgs,
     env: &dyn Fn(&str) -> Option<String>,
+    has_user: bool,
+    has_steam_api_key: bool,
 ) -> Result<HttpSettings, ConfigError> {
     let tokens = secret(env, AUTH_TOKENS_VAR);
+    if args.auth != AuthKind::Oauth {
+        // Options that would silently do nothing are refused: an operator
+        // who set an allow-list believes it is being enforced.
+        let unused = if !args.allowed_steam_ids.is_empty() {
+            Some("STEAM_ALLOWED_IDS (--allowed-steam-id)")
+        } else if args.oauth_public {
+            Some("--oauth-public (MCP_OAUTH_PUBLIC)")
+        } else {
+            None
+        };
+        if let Some(option) = unused {
+            return Err(ConfigError::OAuthOptionWithoutOAuth {
+                option,
+                auth: auth_name(args.auth),
+            });
+        }
+    }
     let auth = match (args.auth, tokens) {
         (AuthKind::None, None) => AuthSetting::None,
-        (AuthKind::None, Some(_)) => return Err(ConfigError::UnusedTokens),
-        (AuthKind::Token, None) => return Err(ConfigError::MissingTokens),
         (AuthKind::Token, Some(tokens)) => AuthSetting::Token(TokenSet::parse(&tokens)?),
+        (AuthKind::Token, None) => return Err(ConfigError::MissingTokens),
+        (kind @ (AuthKind::None | AuthKind::Oauth), Some(_)) => {
+            return Err(ConfigError::UnusedTokens {
+                auth: auth_name(kind),
+            });
+        }
+        (AuthKind::Oauth, None) => {
+            let public_url = args
+                .public_url
+                .as_ref()
+                .ok_or(ConfigError::OAuthNeedsPublicUrl)?;
+            ServerUrls::new(public_url)?;
+            if !has_steam_api_key {
+                return Err(ConfigError::OAuthNeedsApiKey);
+            }
+            AuthSetting::OAuth(login_setting(
+                args.oauth_public,
+                args.allowed_steam_ids.clone(),
+                has_user,
+            )?)
+        }
     };
     http::check_exposure(
         args.listen,
+        args.public_url.as_ref(),
         !matches!(auth, AuthSetting::None),
         args.allow_unauthenticated_remote,
     )?;
@@ -504,7 +756,30 @@ fn http_settings(
         allowed_origins: args.allowed_origins,
         allow_unauthenticated_remote: args.allow_unauthenticated_remote,
         request_timeout: Duration::from_secs(args.request_timeout),
+        client_ip_header: args.client_ip_header,
+        max_connections: usize::try_from(args.max_connections)
+            .unwrap_or(http::DEFAULT_MAX_CONNECTIONS),
     })
+}
+
+/// Who may sign in. Exactly one of "everyone" and "these accounts" has to
+/// be chosen; neither and both are errors.
+fn login_setting(
+    public: bool,
+    allowed: Vec<SteamId>,
+    has_user: bool,
+) -> Result<LoginSetting, ConfigError> {
+    match (public, !allowed.is_empty(), has_user) {
+        (true, true, _) => Err(ConfigError::OAuthPolicyConflict {
+            restriction: "STEAM_ALLOWED_IDS (--allowed-steam-id)",
+        }),
+        (true, false, true) => Err(ConfigError::OAuthPolicyConflict {
+            restriction: "STEAM_ID (--steam-id)",
+        }),
+        (true, false, false) => Ok(LoginSetting::Public),
+        (false, false, false) => Err(ConfigError::OAuthNeedsLoginPolicy),
+        (false, _, _) => Ok(LoginSetting::AllowList(allowed)),
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +802,11 @@ mod tests {
         Config::resolve(cli(args), &no_env)
     }
 
+    /// For modes that must not build an authorization server.
+    fn no_oauth(_: PublicUrl, _: LoginPolicy) -> anyhow::Result<Arc<OAuthServer>> {
+        panic!("this mode has no authorization server")
+    }
+
     fn http(config: Config) -> HttpSettings {
         match config.transport {
             Transport::Http(settings) => settings,
@@ -538,7 +818,7 @@ mod tests {
     fn stdio_is_the_default_transport() {
         let config = resolve(&["--steam-id", USER, "--data-dir", "/tmp/steam"]).expect("config");
         assert!(matches!(config.transport, Transport::Stdio));
-        assert_eq!(config.user, UserRef::Id(USER.parse().expect("id")));
+        assert_eq!(config.user, Some(UserRef::Id(USER.parse().expect("id"))));
         assert_eq!(config.region, Region::default());
         assert_eq!(config.data_dir, PathBuf::from("/tmp/steam"));
         assert_eq!(config.log_level, LogLevel::Info);
@@ -600,6 +880,14 @@ mod tests {
         .expect("config");
         assert_eq!(config.region.country, "DE");
         assert_eq!(config.region.language, "german");
+        assert!(config.region_explicit);
+        // Nobody chose the default country, and the configuration says so.
+        let defaulted = resolve(&["--steam-id", USER]).expect("config");
+        assert_eq!(defaulted.region.country, DEFAULT_COUNTRY);
+        assert!(!defaulted.region_explicit);
+        let blank = resolve(&["--steam-id", USER, "--country", " "]).expect("config");
+        assert_eq!(blank.region.country, DEFAULT_COUNTRY);
+        assert!(!blank.region_explicit);
         assert_eq!(
             resolve(&["--steam-id", USER, "--country", "DEU"]).err(),
             Some(ConfigError::InvalidCountry("DEU".to_owned()))
@@ -639,9 +927,14 @@ mod tests {
         assert!(settings.public_url.is_none());
         assert!(settings.allowed_origins.is_empty());
         assert_eq!(settings.request_timeout, http::DEFAULT_REQUEST_TIMEOUT);
-        let config = settings.into_http_config(USER.parse().expect("id"));
+        assert!(settings.client_ip_header.is_none());
+        assert_eq!(settings.max_connections, http::DEFAULT_MAX_CONNECTIONS);
+        let config = settings
+            .into_http_config(USER.parse().ok(), no_oauth)
+            .expect("http config");
         assert!(!config.auth.authenticates());
         assert_eq!(config.max_body_bytes, http::DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(config.client_ip, ClientIpSource::default());
     }
 
     #[test]
@@ -663,20 +956,42 @@ mod tests {
             "http://localhost:6274,https://example.org",
             "--request-timeout",
             "30",
+            "--client-ip-header",
+            "X-Forwarded-For",
+            "--max-connections",
+            "64",
         ];
         let settings = http(Config::resolve(cli(&args), &env).expect("config"));
         assert_eq!(settings.allowed_origins.len(), 3);
         assert_eq!(settings.request_timeout, Duration::from_secs(30));
+        assert_eq!(settings.max_connections, 64);
         assert_eq!(
             settings.public_url.as_ref().map(ToString::to_string),
             Some("https://steam.example.com".to_owned())
         );
         let user: SteamId = USER.parse().expect("id");
-        let config = settings.into_http_config(user);
+        // A token without an account to act as is not a configuration.
+        let error = settings
+            .clone()
+            .into_http_config(None, no_oauth)
+            .expect_err("no user");
+        assert!(error.to_string().contains("STEAM_ID is not set"), "{error}");
+        let config = settings
+            .into_http_config(Some(user), no_oauth)
+            .expect("http config");
         assert!(matches!(
             config.auth,
             AuthMode::Token { ref tokens, user: acting } if tokens.len() == 2 && acting == user
         ));
+        assert_eq!(
+            config
+                .client_ip
+                .header
+                .as_ref()
+                .map(::http::HeaderName::as_str),
+            Some("x-forwarded-for")
+        );
+        assert_eq!(config.max_connections, 64);
         assert!(config.validate().is_ok());
     }
 
@@ -695,8 +1010,252 @@ mod tests {
         let none_mode = ["http", "--steam-id", USER];
         assert_eq!(
             Config::resolve(cli(&none_mode), &with_tokens).err(),
-            Some(ConfigError::UnusedTokens)
+            Some(ConfigError::UnusedTokens { auth: "none" })
         );
+    }
+
+    // -- oauth ---------------------------------------------------------------
+
+    const OTHER: &str = "76561197960287931";
+    const PUBLIC_URL: &str = "https://steam.example.com";
+
+    fn with_api_key(name: &str) -> Option<String> {
+        (name == STEAM_API_KEY_VAR).then(|| "STEAMKEY0123456789".to_owned())
+    }
+
+    fn oauth(extra: &[&str]) -> Result<Config, ConfigError> {
+        let mut args = vec!["http", "--auth", "oauth"];
+        args.extend_from_slice(extra);
+        Config::resolve(cli(&args), &with_api_key)
+    }
+
+    fn login(config: Config) -> LoginSetting {
+        match http(config).auth {
+            AuthSetting::OAuth(login) => login,
+            other => panic!("expected oauth, got {other:?}"),
+        }
+    }
+
+    fn id(text: &str) -> SteamId {
+        text.parse().expect("id")
+    }
+
+    #[test]
+    fn oauth_refuses_to_start_without_saying_who_may_sign_in() {
+        let error = oauth(&["--public-url", PUBLIC_URL]).expect_err("no policy");
+        assert_eq!(error, ConfigError::OAuthNeedsLoginPolicy);
+        let message = error.to_string();
+        for needle in [
+            "STEAM_ALLOWED_IDS",
+            "STEAM_ID",
+            "--oauth-public",
+            "no default",
+        ] {
+            assert!(message.contains(needle), "{message}");
+        }
+    }
+
+    #[test]
+    fn oauth_private_mode_is_an_allow_list_united_with_steam_id() {
+        // The allow-list alone; STEAM_ID is optional in this mode.
+        let config = oauth(&[
+            "--public-url",
+            PUBLIC_URL,
+            "--allowed-steam-id",
+            &format!("{USER},{OTHER}"),
+        ])
+        .expect("config");
+        assert!(config.user.is_none());
+        let setting = login(config);
+        assert_eq!(setting, LoginSetting::AllowList(vec![id(USER), id(OTHER)]));
+        let policy = setting.policy(None).expect("policy");
+        assert!(policy.allows(id(USER)) && policy.allows(id(OTHER)));
+        assert_eq!(policy.allowed_accounts(), Some(2));
+
+        // STEAM_ID alone: just the owner.
+        let config = oauth(&["--public-url", PUBLIC_URL, "--steam-id", USER]).expect("config");
+        assert_eq!(config.user, Some(UserRef::Id(id(USER))));
+        let setting = login(config);
+        assert_eq!(setting, LoginSetting::AllowList(vec![]));
+        let policy = setting.policy(Some(id(USER))).expect("policy");
+        assert!(policy.allows(id(USER)));
+        assert!(!policy.allows(id(OTHER)));
+        // Without the account the list would be empty, which is an error
+        // and never an open door.
+        assert_eq!(
+            setting.policy(None).err(),
+            Some(ConfigError::OAuthNeedsLoginPolicy)
+        );
+
+        // Both: united.
+        let config = oauth(&[
+            "--public-url",
+            PUBLIC_URL,
+            "--steam-id",
+            USER,
+            "--allowed-steam-id",
+            OTHER,
+        ])
+        .expect("config");
+        let policy = login(config).policy(Some(id(USER))).expect("policy");
+        assert_eq!(policy.allowed_accounts(), Some(2));
+        assert!(!policy.is_public());
+    }
+
+    #[test]
+    fn oauth_public_mode_is_explicit_and_exclusive() {
+        let config = oauth(&["--public-url", PUBLIC_URL, "--oauth-public"]).expect("config");
+        assert!(config.user.is_none());
+        let setting = login(config);
+        assert_eq!(setting, LoginSetting::Public);
+        assert!(setting.policy(None).expect("policy").is_public());
+
+        let with_list = oauth(&[
+            "--public-url",
+            PUBLIC_URL,
+            "--oauth-public",
+            "--allowed-steam-id",
+            USER,
+        ])
+        .expect_err("both");
+        assert!(matches!(with_list, ConfigError::OAuthPolicyConflict { .. }));
+        assert!(
+            with_list.to_string().contains("STEAM_ALLOWED_IDS"),
+            "{with_list}"
+        );
+        let with_user = oauth(&[
+            "--public-url",
+            PUBLIC_URL,
+            "--oauth-public",
+            "--steam-id",
+            USER,
+        ])
+        .expect_err("both");
+        assert!(with_user.to_string().contains("STEAM_ID"), "{with_user}");
+        assert!(with_user.to_string().contains("Choose one"), "{with_user}");
+    }
+
+    #[test]
+    fn oauth_needs_a_secure_public_url_and_the_api_key() {
+        let private = ["--allowed-steam-id", USER];
+        assert_eq!(
+            oauth(&private).err(),
+            Some(ConfigError::OAuthNeedsPublicUrl)
+        );
+
+        let mut insecure = private.to_vec();
+        insecure.extend(["--public-url", "http://steam.example.com"]);
+        let error = oauth(&insecure).expect_err("plain http");
+        assert!(matches!(error, ConfigError::OAuthInsecurePublicUrl(_)));
+        assert!(error.to_string().contains("must use https"), "{error}");
+
+        // Plain http is fine on this machine, for trying things out.
+        let mut local = private.to_vec();
+        local.extend(["--public-url", "http://localhost:8080"]);
+        assert!(oauth(&local).is_ok());
+
+        let mut complete = vec!["http", "--auth", "oauth", "--public-url", PUBLIC_URL];
+        complete.extend(private);
+        let error = Config::resolve(cli(&complete), &no_env).expect_err("no key");
+        assert_eq!(error, ConfigError::OAuthNeedsApiKey);
+        assert!(error.to_string().contains("STEAM_API_KEY"), "{error}");
+
+        // A path prefix is not supported, and says so.
+        let parse = Cli::try_parse_from([
+            "mcp-server-steam",
+            "http",
+            "--public-url",
+            "https://example.com/steam",
+        ]);
+        let error = parse.expect_err("path prefix").to_string();
+        assert!(error.contains("no path"), "{error}");
+    }
+
+    #[test]
+    fn oauth_options_do_nothing_silently_in_other_modes() {
+        let stray_list = resolve(&["http", "--steam-id", USER, "--allowed-steam-id", OTHER]);
+        assert_eq!(
+            stray_list.err(),
+            Some(ConfigError::OAuthOptionWithoutOAuth {
+                option: "STEAM_ALLOWED_IDS (--allowed-steam-id)",
+                auth: "none"
+            })
+        );
+        let stray_public = resolve(&["http", "--steam-id", USER, "--oauth-public"]);
+        assert!(matches!(
+            stray_public.err(),
+            Some(ConfigError::OAuthOptionWithoutOAuth { auth: "none", .. })
+        ));
+        // And static tokens are not checked in oauth mode.
+        let env = |name: &str| match name {
+            AUTH_TOKENS_VAR => Some(TOKEN.to_owned()),
+            other => with_api_key(other),
+        };
+        let args = [
+            "http",
+            "--auth",
+            "oauth",
+            "--public-url",
+            PUBLIC_URL,
+            "--oauth-public",
+        ];
+        assert_eq!(
+            Config::resolve(cli(&args), &env).err(),
+            Some(ConfigError::UnusedTokens { auth: "oauth" })
+        );
+    }
+
+    #[test]
+    fn oauth_serves_on_any_address_and_never_has_a_default_user() {
+        let config = oauth(&[
+            "--public-url",
+            PUBLIC_URL,
+            "--listen",
+            "0.0.0.0:8080",
+            "--steam-id",
+            USER,
+        ])
+        .expect("authenticated, so not an exposure");
+        let settings = http(config);
+        // The policy handed to the authorization server is the united one.
+        let mut seen = None;
+        let outcome = settings.into_http_config(Some(id(USER)), |public_url, policy| {
+            seen = Some((public_url.to_string(), policy));
+            anyhow::bail!("stop here: building the server needs storage")
+        });
+        assert!(outcome.is_err());
+        let (public_url, policy) = seen.expect("the builder was called");
+        assert_eq!(public_url, PUBLIC_URL);
+        assert!(policy.allows(id(USER)));
+        assert!(!policy.allows(id(OTHER)));
+    }
+
+    #[test]
+    fn a_public_url_without_authentication_is_refused() {
+        // Loopback listener, default `--auth none`, but reachable through
+        // whatever serves the public URL.
+        let tunnelled = ["http", "--steam-id", USER, "--public-url", PUBLIC_URL];
+        let error = resolve(&tunnelled).expect_err("refused");
+        assert!(matches!(
+            error,
+            ConfigError::Exposure(UnauthenticatedExposure::PublicUrl { .. })
+        ));
+        assert!(
+            error.to_string().contains("--i-understand-no-auth"),
+            "{error}"
+        );
+
+        let mut acknowledged = tunnelled.to_vec();
+        acknowledged.push("--i-understand-no-auth");
+        assert!(resolve(&acknowledged).is_ok());
+        let local = [
+            "http",
+            "--steam-id",
+            USER,
+            "--public-url",
+            "http://localhost:8080",
+        ];
+        assert!(resolve(&local).is_ok());
     }
 
     #[test]
@@ -721,7 +1280,12 @@ mod tests {
             Cli::try_parse_from(std::iter::once("mcp-server-steam").chain(args.iter().copied()))
         };
         assert!(parse(&["http", "--listen", "localhost"]).is_err());
-        assert!(parse(&["http", "--auth", "oauth"]).is_err());
+        assert!(parse(&["http", "--auth", "oauth"]).is_ok());
+        assert!(parse(&["http", "--auth", "saml"]).is_err());
+        assert!(parse(&["http", "--allowed-steam-id", "gabe"]).is_err());
+        assert!(parse(&["http", "--allowed-steam-id", "12345"]).is_err());
+        assert!(parse(&["http", "--client-ip-header", "not a header"]).is_err());
+        assert!(parse(&["http", "--max-connections", "0"]).is_err());
         assert!(parse(&["http", "--public-url", "steam.example.com"]).is_err());
         assert!(parse(&["http", "--allowed-origin", "https://claude.ai/chat"]).is_err());
         assert!(parse(&["http", "--request-timeout", "0"]).is_err());
@@ -766,6 +1330,16 @@ mod tests {
             "--i-understand-no-auth",
             "MCP_AUTH_TOKENS",
             "/healthz",
+            "oauth",
+            "--allowed-steam-id",
+            "STEAM_ALLOWED_IDS",
+            "--oauth-public",
+            "MCP_OAUTH_PUBLIC",
+            "--client-ip-header",
+            "MCP_CLIENT_IP_HEADER",
+            "--max-connections",
+            "reverse proxy that terminates TLS",
+            "/authorize",
         ] {
             assert!(http.contains(needle), "http help lacks {needle}:\n{http}");
         }

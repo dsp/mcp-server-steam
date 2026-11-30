@@ -33,7 +33,7 @@ test('each view is one self-contained file', () => {
     absent(html, /<script[^>]+src=|<link\b|@import|<iframe|<object|<embed|<base\b|<form\b/i, file);
     absent(html, /\burl\(/, `${file}: no CSS url()`);
     absent(html, /\bfetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|importScripts|\bimport\(/, `${file}: no network APIs`);
-    assert.ok(Buffer.byteLength(html) < 32 * 1024, `${file} is ${Buffer.byteLength(html)} bytes; keep views small`);
+    assert.ok(Buffer.byteLength(html) < 36 * 1024, `${file} is ${Buffer.byteLength(html)} bytes; keep views small`);
   }
 });
 

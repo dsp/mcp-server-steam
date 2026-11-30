@@ -143,13 +143,18 @@ const hours = (n) => new Intl.NumberFormat(undefined, { minimumFractionDigits: 1
 const words = (value) => String(value ?? '').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
 const say = (text) => { live.textContent = text; };
 
-// Money arrives as integer hundredths plus an ISO 4217 code. Falls back to "19.99 EUR" when Intl rejects the code.
+// A label from a table keyed by a value from a tool result. Own keys only: "constructor" is not a label.
+const pick = (table, key) => (typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : undefined);
+
+// Money arrives as integer hundredths plus an ISO 4217 code. Anything but three capital letters is not
+// a currency; a code Intl does not know is shown as "19.99 EUR".
 function money(cents, currency) {
   const amount = (Number(cents) || 0) / 100;
+  if (!/^[A-Z]{3}$/.test(currency)) return `${amount.toFixed(2)} (currency unknown)`;
   try {
     return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(amount);
   } catch {
-    return `${amount.toFixed(2)} ${clean(currency, 8)}`.trim();
+    return `${amount.toFixed(2)} ${currency}`;
   }
 }
 
@@ -162,11 +167,70 @@ function when(value) {
   return h('time', { datetime: date.toISOString().slice(0, 10), text });
 }
 
-// Text derived from tool results that leaves the view (chat messages, memory text):
-// no control or bidi characters, single spaces, bounded length.
-function clean(text, max = 120) {
-  const plain = String(text ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ');
-  return Array.from(plain.replace(/\s+/g, ' ').trim()).slice(0, max).join('');
+// Text from tool results or from the user that leaves the view: chat messages, model context, labels.
+// A port of `sanitize` in src/render.rs; tests/sanitize-vectors.json holds the two to each other.
+// The result is one line with nothing invisible in it, and it holds no double quote of any kind
+// (each becomes '), so text this file puts between double quotes ends at its closing quote. A heading
+// marker at the start, a separator dot next to a space and the bracket of a memory tag are taken out.
+// The character sets of render.rs, as hexadecimal code points and ranges.
+const within = (set) => {
+  const ranges = set.split(' ').map((range) => range.split('-').map((point) => parseInt(point, 16)));
+  return (c) => { const p = c.codePointAt(0); return ranges.some(([from, to = from]) => p >= from && p <= to); };
+};
+const isInvisible = within('AD 34F 61C 115F-1160 17B4-17B5 180B-180F 200B-200F 202A-202E 2060-206F 3164 FE00-FE0F FEFF FFA0'
+  + ' FFF0-FFFB 1BCA0-1BCA3 1D173-1D17A E000-F8FF E0000-E0FFF F0000-10FFFF');
+const isQuote = within('22 AB BB 2BA 2DD 2EE 2F6 5F4 2018-201F 2033-2034 2036-2037 2039-203A 2057 275B-275E 2E02-2E05 2E09-2E0A'
+  + ' 2E0C-2E0D 2E1C-2E1D 2E20-2E21 2E42 3003 301D-301F FF02 1F676-1F678');
+const isSeparatorDot = within('B7 387 16EB 2022 2027 2219 22C5 2E31 2E33 30FB A78F FF65 10101');
+const isPictograph = within('2190-21FF 2300-23FF 2600-27BF 2B00-2BFF 1F000-1FAFF');
+const isAscii = (c) => c.codePointAt(0) < 0x80;
+const isLetter = (c) => /\p{Alphabetic}/u.test(c);
+const isLoneSurrogate = (c) => c.length === 1 && c >= '\uD800' && c <= '\uDFFF';
+// Zero-width joiners stay between characters whose shape they change: letters outside ASCII and pictographs.
+const joins = (c) => c !== undefined && !isAscii(c) && !isInvisible(c) && (isLetter(c) || isPictograph(c));
+const JOINER = '\u200D', NON_JOINER = '\u200C', EMOJI_STYLE = '\uFE0F';
+
+function sanitize(text, max = 120) {
+  const chars = Array.from(String(text ?? '')).filter((c) => !isLoneSurrogate(c));
+  const out = [];
+  let space = false;
+  let cut = false;
+  for (let i = 0; i < chars.length; i += 1) {
+    let c = chars[i];
+    const before = space ? undefined : out[out.length - 1]; // the character this one would touch
+    if (c === JOINER || c === NON_JOINER) {
+      if (!((joins(before) || before === EMOJI_STYLE) && joins(chars[i + 1]))) continue;
+    } else if (c === EMOJI_STYLE) {
+      if (before === undefined || isAscii(before) || isLetter(before) || isInvisible(before)) continue;
+    } else if (isInvisible(c)) {
+      continue;
+    } else if (/[\p{Cc}\p{White_Space}]/u.test(c)) {
+      space = out.length > 0;
+      continue;
+    } else if (isQuote(c)) {
+      c = "'";
+    }
+    if (out.length + (space ? 1 : 0) >= max) { cut = true; break; }
+    if (space) out.push(' ');
+    space = false;
+    out.push(c);
+  }
+  for (;;) { // "# x", "## x", "# # x": heading markers followed by a space or by nothing
+    let marks = 0;
+    while (out[marks] === '#') marks += 1;
+    if (!marks || (marks < out.length && out[marks] !== ' ')) break;
+    out.splice(0, marks + 1);
+  }
+  const spaced = (c) => c === undefined || c === ' ';
+  for (let i = 0; i < out.length; i += 1) {
+    if (isSeparatorDot(out[i]) && (spaced(out[i - 1]) || spaced(out[i + 1]))) out[i] = '-';
+    if (out[i] === '[' || out[i] === '\uFF3B') {
+      let at = i + 1;
+      while (out[at] === ' ') at += 1;
+      if (out.slice(at, at + 6).join('').replace(/[A-Z]/g, (letter) => letter.toLowerCase()) === 'memory') out[i] = '(';
+    }
+  }
+  return out.join('') + (cut ? '\u2026' : '');
 }
 
 const textOf = (result) => list(result && result.content)
@@ -355,7 +419,9 @@ const GROUPS = [['taste', 'Taste'], ['constraint', 'Constraints'], ['game_feedba
 const SENTIMENTS = { love: 'Loves', like: 'Likes', dislike: 'Dislikes', avoid: 'Avoids' };
 const VERDICTS = { loved: 'Loved', liked: 'Liked', mixed: 'Mixed feelings', disliked: 'Disliked', not_interested: 'Not interested' };
 const PLATFORMS = { windows: 'Windows', mac: 'macOS', linux: 'Linux', deck_verified: 'Steam Deck, Verified', deck_playable: 'Steam Deck, Playable or better' };
-const SOURCES = { conversation: 'from chat', ui: 'added here', import: 'imported' };
+// Where a memory came from is said only when that is unusual: the server records what this view saves
+// as coming from the conversation too, so "from chat" would be said of everything.
+const SOURCES = { import: 'imported' };
 
 let memories = [];
 let listArgs = {}; // arguments of the list_memories call that opened the view; refresh repeats them
@@ -369,17 +435,19 @@ const kindOf = (memory) => {
 // What the engine does with a rule, in plain words.
 function summary(rule) {
   switch (rule.type) {
-    case 'taste': return `${SENTIMENTS[rule.sentiment] || words(rule.sentiment)}: ${rule.subject}`;
+    case 'taste': return `${pick(SENTIMENTS, rule.sentiment) || words(rule.sentiment)}: ${rule.subject}`;
     case 'budget': return `Budget: at most ${money(rule.max_price_cents, rule.currency)}`;
     case 'min_discount': return `Discount: at least ${Number(rule.percent) || 0}% off`;
-    case 'platform': return `Platform: ${PLATFORMS[rule.require] || words(rule.require)}`;
+    case 'platform': return `Platform: ${pick(PLATFORMS, rule.require) || words(rule.require)}`;
     case 'min_review_score': return `Reviews: at least ${Number(rule.percent) || 0}% positive`;
-    case 'game_feedback': return `${VERDICTS[rule.verdict] || words(rule.verdict)}: ${rule.name}`;
+    case 'game_feedback': return `${pick(VERDICTS, rule.verdict) || words(rule.verdict)}: ${rule.name}`;
     default: return `Rule: ${words(rule.type)}`;
   }
 }
 
-const quote = (text) => `"${clean(text, 80)}"`;
+// Memory text in what the model is told: short and sanitised, so that it cannot close the double
+// quotes it is put between.
+const quote = (text) => `"${sanitize(text, 80)}"`;
 const button = (label, style, needs) => h('button', { class: 'btn ' + style, type: 'button', 'data-needs': needs }, label);
 const editor = (label, value) => h('textarea', { 'aria-label': label, maxlength: MAX_TEXT, rows: 2, text: value });
 
@@ -408,7 +476,7 @@ function row(memory) {
   const meta = [
     ['Saved ', when(memory.created_at)],
     memory.updated_at > memory.created_at && ['edited ', when(memory.updated_at)],
-    SOURCES[memory.source],
+    pick(SOURCES, memory.source),
     memory.expires_at != null && [expired ? 'expired ' : 'expires ', when(memory.expires_at)],
   ].filter(Boolean).map((part, i) => [i ? ' · ' : '', part]);
 
@@ -438,7 +506,7 @@ function row(memory) {
       const data = (await bridge.callTool('update_memory', { id: memory.id, text: value })).structuredContent || {};
       const updated = data.memory || (data.id ? data : { ...memory, text: value, updated_at: Math.floor(now) });
       memories = memories.map((other) => (other.id === memory.id ? updated : other));
-      changed(`edited ${clean(memory.id, 40)} to ${quote(value)}`, 'Saved your edit.');
+      changed(`edited ${sanitize(memory.id, 40)} to ${quote(value)}`, 'Saved your edit.');
       flash.focus();
     }));
     report('');
@@ -456,7 +524,7 @@ function row(memory) {
     confirm.addEventListener('click', () => run(confirm, (problemText) => { close(); report(problemText); }, async () => {
       await bridge.callTool('delete_memory', { id: memory.id });
       memories = memories.filter((other) => other.id !== memory.id);
-      changed(`deleted ${clean(memory.id, 40)} ${quote(memory.text)}`, 'Memory deleted. This cannot be undone.');
+      changed(`deleted ${sanitize(memory.id, 40)} ${quote(memory.text)}`, 'Memory deleted. This cannot be undone.');
       flash.focus();
     }));
     report('');

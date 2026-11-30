@@ -50,21 +50,23 @@ test('summaries cover the remaining enum values and survive unknown ones', async
   assert.deepEqual(await lines(v.frame.locator('.summary')), [
     'Adores: Puzzle',
     'Platform: Windows', 'Platform: macOS', 'Platform: Linux', 'Platform: Steam Deck, Playable or better',
-    'Budget: at most 19.99 NOPE', 'Rule: Max playtime',
+    'Budget: at most 19.99 (currency unknown)', 'Rule: Max playtime',
     'Liked: A', 'Mixed feelings: B', 'Disliked: C',
   ]);
 });
 
-test('shows the user text, dates, source and expiry', async () => {
+test('shows the user text, dates and expiry, and the source only when it is an import', async () => {
   const v = await open();
   assert.deepEqual(await lines(row(v, 'Avoids: Horror').locator('p')), [
-    'Avoids: Horror', "No horror games please, I can't stand jump scares.", 'Saved Aug 15, 2026 · edited Oct 3, 2026 · from chat', '',
+    'Avoids: Horror', "No horror games please, I can't stand jump scares.", 'Saved Aug 15, 2026 · edited Oct 3, 2026', '',
   ]);
-  assert.deepEqual(await lines(row(v, 'Steam Deck, Verified').locator('.muted')), ['Saved Nov 18, 2026 · from chat · expires Jan 8, 2027']);
-  assert.deepEqual(await lines(row(v, 'On holiday this week').locator('.muted')), ['Expired Saved Sep 21, 2026 · from chat · expired Sep 28, 2026']);
+  assert.deepEqual(await lines(row(v, 'Steam Deck, Verified').locator('.muted')), ['Saved Nov 18, 2026 · expires Jan 8, 2027']);
+  assert.deepEqual(await lines(row(v, 'On holiday this week').locator('.muted')), ['Expired Saved Sep 21, 2026 · expired Sep 28, 2026']);
   assert.equal(await row(v, 'On holiday this week').locator('.chip').innerText(), 'Expired');
   assert.equal(await v.frame.locator('.chip').count(), 1, 'only the expired memory is flagged');
-  assert.deepEqual(await lines(row(v, 'Not interested: Vampire Survivors').locator('.muted')), ['Saved Nov 10, 2026 · added here']);
+  assert.deepEqual(await lines(row(v, 'Not interested: Vampire Survivors').locator('.muted')), ['Saved Nov 10, 2026']);
+  assert.deepEqual(await v.frame.locator('.mem .muted').allInnerTexts().then((all) => all.filter((text) => /imported|from chat|added here/.test(text)).length), 1,
+    'only the imported memory names its source');
   // Line breaks the user typed are kept.
   assert.equal(await row(v, 'On holiday this week').locator('.text').innerText(), 'On holiday this week, so only short sessions.\nNothing that needs a mouse.');
   assert.equal(await row(v, 'Avoids: Horror').locator('time').first().getAttribute('datetime'), '2026-08-15');
@@ -87,7 +89,7 @@ test('edit: inline, saved with update_memory, then the model is told', async () 
     { name: 'update_memory', arguments: { id: 'm_5b77c1', text: 'My budget is 40 euros per game.' } },
   ]);
   assert.deepEqual(await lines(row(v, 'Budget: at most').locator('p')), [
-    'Budget: at most €30.00', 'My budget is 40 euros per game.', 'Saved Aug 23, 2026 · edited Nov 28, 2026 · from chat', '',
+    'Budget: at most €30.00', 'My budget is 40 euros per game.', 'Saved Aug 23, 2026 · edited Nov 28, 2026', '',
   ]);
   assert.equal(await v.frame.locator('textarea').count(), 1, 'the inline editor is gone; only the note box remains');
   await v.settle();

@@ -20,9 +20,15 @@ use steam_mcp_core::{AppId, Result};
 use crate::de;
 use crate::http::{ApiKey, Request, Upstream};
 use crate::region::Locale;
+use crate::text;
 
 /// ITAD's id for the Steam shop.
 const STEAM_SHOP: u64 = 61;
+
+/// ITAD accepts its key in this header as an alternative to the `key`
+/// query parameter. The header is used so that the key never becomes part
+/// of a URL, where proxies and access logs would record it.
+const KEY_HEADER: &str = "itad-api-key";
 
 /// [`PriceHistoryProvider`] backed by IsThereAnyDeal.
 ///
@@ -87,17 +93,14 @@ impl Deal {
     fn into_point(self) -> Option<PricePoint> {
         let price = self.price?;
         Some(PricePoint {
-            currency: price.currency.filter(|code| !code.is_empty())?,
+            currency: text::currency_code(price.currency)?,
             cents: price.amount_int?,
             discount_percent: u8::try_from(self.cut.min(100)).unwrap_or(100),
             at: self
                 .timestamp
                 .and_then(|text| text.parse::<jiff::Timestamp>().ok())
                 .map(jiff::Timestamp::as_second),
-            shop: self
-                .shop
-                .and_then(|shop| shop.name)
-                .filter(|name| !name.is_empty())?,
+            shop: text::clean_opt(self.shop.and_then(|shop| shop.name), text::MAX_LABEL_CHARS)?,
         })
     }
 }
@@ -107,10 +110,13 @@ impl IsThereAnyDeal {
         IsThereAnyDeal { api, key }
     }
 
-    /// ITAD documents the key as a query parameter; the transport layer
-    /// keeps it out of logs and errors.
+    /// Every call here is a lookup sent as a POST: identical ones in
+    /// flight at the same time share one answer.
     fn post(&self, path: &str, body: serde_json::Value) -> Request {
-        Request::post(path).key_query("key", &self.key).json(body)
+        Request::post(path)
+            .key_header(KEY_HEADER, Some(&self.key))
+            .json(body)
+            .idempotent()
     }
 
     /// ITAD's game id for a Steam app, or `None` when ITAD does not track it.

@@ -6,6 +6,17 @@
 //! (Valve removed `appreviews` in October 2026). The official source is
 //! always tried first, and each unofficial endpoint sits behind one method
 //! here so that replacing it is a local change.
+//!
+//! # Found, missing, or not looked up
+//!
+//! The `Catalog` port can only say "here are the pages I have". This
+//! module keeps the three possible answers per app apart ([`AppLookup`]):
+//! a page was **found**; the store was asked and **has no page** for the
+//! app in that country; or the app could **not be looked up** because the
+//! source that would know failed. Only the second is ever remembered as
+//! "does not exist" by the cache above. [`SteamStore`]'s own
+//! `Catalog::apps` fails rather than leave an app out that it could not
+//! look up.
 
 mod appdetails;
 mod currency;
@@ -18,7 +29,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use steam_mcp_core::model::{FeaturedLists, Price, Region, SearchHit, StoreApp};
 use steam_mcp_core::ports::{Catalog, Clock, KeyValueCache};
 use steam_mcp_core::{AppId, Error, Result};
@@ -26,6 +37,7 @@ use steam_mcp_core::{AppId, Error, Result};
 use crate::de;
 use crate::http::{ApiKey, Request, Upstream};
 use crate::region::Locale;
+use crate::text;
 use crate::web_api::KEY_HEADER;
 
 use self::currency::{Currencies, Lookup};
@@ -49,6 +61,74 @@ const FALLBACK_CONCURRENCY: usize = 2;
 /// together, so a whole library must never be fetched this way.
 const DEFAULT_FALLBACK_LIMIT: usize = 10;
 
+/// How long a metadata batch may queue for the Web API by default. Batches
+/// are what a cold library costs; they are worth waiting for longer than a
+/// single interactive lookup, because failing one fails the whole profile.
+pub(crate) const DEFAULT_BATCH_MAX_WAIT: Duration = Duration::from_secs(25);
+
+/// Longest search term sent to the store, in characters.
+const MAX_SEARCH_TERM_CHARS: usize = 200;
+
+/// Most hits one search returns, whatever the caller asks for.
+const MAX_SEARCH_HITS: usize = 50;
+
+/// Most apps kept per featured list.
+const MAX_FEATURED_APPS: usize = 200;
+
+/// What the store said about an app's availability in the requested
+/// country, beyond the page itself.
+///
+/// The page model has no field for this yet, so it travels next to the
+/// page ([`AppPage`]) and is kept with it in the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Availability {
+    /// Steam's `visible`: whether the page is shown in the country.
+    /// `None` when the source did not say (the per-app fallback never
+    /// does).
+    #[serde(default)]
+    pub visible: Option<bool>,
+    /// Steam's `unvailable_for_country_restriction` (their spelling): the
+    /// app exists but is not offered in the country.
+    #[serde(default)]
+    pub restricted_in_country: bool,
+}
+
+/// A store page together with what else the store said about it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppPage {
+    pub app: StoreApp,
+    #[serde(default)]
+    pub availability: Availability,
+}
+
+/// The outcome of looking up a set of apps, with every requested id in
+/// exactly one of the three lists.
+#[derive(Debug, Default)]
+pub struct AppLookup {
+    /// The store has a page.
+    pub found: Vec<AppPage>,
+    /// The store was asked and has no page for the app in this country
+    /// (unknown id, delisted, or not offered there).
+    pub missing: Vec<AppId>,
+    /// Nobody could be asked: the lookup that covers these apps failed.
+    /// They may well exist.
+    pub unresolved: Vec<AppId>,
+    /// Why, when `unresolved` is not empty.
+    pub failure: Option<Error>,
+}
+
+/// A store that can tell "has no page" from "could not look it up".
+///
+/// The `Catalog` port cannot, so [`crate::CachedCatalog`] asks through
+/// this trait when its source offers it.
+#[async_trait]
+pub trait AppSource: Send + Sync {
+    /// Looks up each of `ids` once. Fails as a whole only for requests
+    /// that can never work (a malformed region); upstream failures are
+    /// reported per app in [`AppLookup::unresolved`].
+    async fn lookup(&self, ids: &[AppId], region: &Region) -> Result<AppLookup>;
+}
+
 /// [`Catalog`] backed by the Steam Web API and the Steam store.
 ///
 /// Works without an API key: the store methods used here are public. A key
@@ -59,7 +139,11 @@ pub struct SteamStore {
     key: Option<ApiKey>,
     tags: TagDirectory,
     currencies: Currencies,
+    /// Held while the store is asked for a country's currency, so that
+    /// concurrent requests wait for one probe instead of each sending one.
+    currency_probe: tokio::sync::Mutex<()>,
     fallback_limit: usize,
+    batch_max_wait: Duration,
 }
 
 impl std::fmt::Debug for SteamStore {
@@ -171,8 +255,19 @@ impl SteamStore {
             store,
             key,
             currencies: Currencies::default(),
+            currency_probe: tokio::sync::Mutex::new(()),
             fallback_limit: DEFAULT_FALLBACK_LIMIT,
+            batch_max_wait: DEFAULT_BATCH_MAX_WAIT,
         }
+    }
+
+    /// Sets how long a `GetItems` batch may queue behind other requests
+    /// to the Web API before it is given up. The default is longer than
+    /// the upstream's own `max_wait`, because batches are background work
+    /// for a whole library.
+    pub fn with_batch_max_wait(mut self, max_wait: Duration) -> Self {
+        self.batch_max_wait = max_wait;
+        self
     }
 
     /// Keeps the tag dictionary in `cache` for `ttl`, so it survives
@@ -188,7 +283,9 @@ impl SteamStore {
     }
 
     /// Sets how many apps one [`Catalog::apps`] call may fetch through the
-    /// rate-limited per-app fallback; 0 disables the fallback.
+    /// rate-limited per-app fallback; 0 disables the fallback. The fallback
+    /// is used only for apps whose `GetItems` batch failed, never for apps
+    /// a successful batch left out.
     pub fn with_fallback_limit(mut self, limit: usize) -> Self {
         self.fallback_limit = limit;
         self
@@ -201,7 +298,8 @@ impl SteamStore {
     ) -> Result<HashMap<AppId, items::StoreItem>> {
         let request = Request::get("/IStoreBrowseService/GetItems/v1/")
             .query("input_json", items::request(ids, locale).to_string())
-            .key_header(KEY_HEADER, self.key.as_ref());
+            .key_header(KEY_HEADER, self.key.as_ref())
+            .max_wait(self.batch_max_wait);
         let reply = self.api.send(&request).await?.success()?;
         let items = reply
             .json::<ItemsEnvelope>()?
@@ -254,8 +352,11 @@ impl SteamStore {
         &self,
         ids: &[AppId],
         locale: &Locale,
-    ) -> Vec<Result<Option<StoreApp>>> {
-        let lookups: Vec<_> = ids.iter().map(|id| self.app_details(*id, locale)).collect();
+    ) -> Vec<(AppId, Result<Option<StoreApp>>)> {
+        let lookups: Vec<_> = ids
+            .iter()
+            .map(|id| async move { (*id, self.app_details(*id, locale).await) })
+            .collect();
         stream::iter(lookups)
             .buffer_unordered(FALLBACK_CONCURRENCY)
             .collect()
@@ -267,6 +368,12 @@ impl SteamStore {
     /// `priced` must be an app that has a price there; it is what the store
     /// is asked about when the country's currency is not known yet.
     async fn currency(&self, locale: &Locale, priced: AppId) -> String {
+        if let Lookup::Use(code) = self.currencies.lookup(&locale.country) {
+            return code;
+        }
+        // One probe at a time: whoever waited here finds the answer of the
+        // one that went first.
+        let _probing = self.currency_probe.lock().await;
         match self.currencies.lookup(&locale.country) {
             Lookup::Use(code) => code,
             Lookup::Probe => {
@@ -307,12 +414,14 @@ impl SteamStore {
     }
 }
 
-/// App ids in first-seen order, without repeats.
+/// App ids in first-seen order, without repeats, at most
+/// [`MAX_FEATURED_APPS`] of them.
 fn unique(ids: impl IntoIterator<Item = u32>) -> Vec<AppId> {
     let mut seen = HashSet::new();
     ids.into_iter()
         .filter(|id| seen.insert(*id))
         .map(AppId)
+        .take(MAX_FEATURED_APPS)
         .collect()
 }
 
@@ -328,16 +437,26 @@ fn app_ids(category: Option<FeaturedCategory>) -> Vec<AppId> {
 }
 
 #[async_trait]
-impl Catalog for SteamStore {
+impl AppSource for SteamStore {
     /// Order of work: `GetItems` in batches; the per-app fallback for
-    /// batches that failed and for ids `GetItems` did not mention at all;
-    /// then tag names and the currency for whatever `GetItems` returned.
+    /// batches that failed, when they are few apps; then tag names and the
+    /// currency for whatever `GetItems` returned.
     ///
-    /// An id that `GetItems` explicitly reports as unknown is not retried
-    /// through the fallback: the official source has answered. Apps that
-    /// came from the fallback have no tags, review summary or Deck rating,
-    /// because that endpoint does not carry them.
-    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+    /// An app is **missing** when `GetItems` answered for its batch and
+    /// either reported the id as unknown or left it out, or when the
+    /// per-app endpoint answered "no such page here". Such apps are not
+    /// looked up a second time: the official source has spoken, and old
+    /// libraries are full of delisted games that would otherwise each cost
+    /// a request to the tightly limited store host on every analysis.
+    ///
+    /// An app is **unresolved** when its batch failed and the fallback was
+    /// not allowed (too many apps) or failed too, or when its page was
+    /// found but the tag dictionary could not be obtained (a page without
+    /// tags would look complete and poison every cache above).
+    ///
+    /// Apps that came from the fallback have no tags, review summary or
+    /// Deck rating, because that endpoint does not carry them.
+    async fn lookup(&self, ids: &[AppId], region: &Region) -> Result<AppLookup> {
         let locale = Locale::new(region)?;
         let mut seen = HashSet::new();
         let ids: Vec<AppId> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
@@ -353,82 +472,104 @@ impl Catalog for SteamStore {
             .collect()
             .await;
 
+        let mut lookup = AppLookup::default();
         let mut found = Vec::new();
-        let mut unmentioned = Vec::new();
         let mut failed = Vec::new();
-        let mut failure = None;
         for batch in batches {
             match batch.answer {
                 Ok(mut items) => {
                     for id in batch.asked {
                         match items.remove(id) {
                             Some(item) if item.is_usable() => found.push((*id, item)),
-                            Some(_) => {}
-                            None => unmentioned.push(*id),
+                            // Reported as unknown, or left out of an answer
+                            // that did arrive: the store has no page.
+                            Some(_) | None => lookup.missing.push(*id),
                         }
                     }
                 }
                 Err(error) => {
                     failed.extend_from_slice(batch.asked);
-                    failure.get_or_insert(error);
+                    lookup.failure.get_or_insert(error);
                 }
             }
         }
 
-        let mut apps = Vec::with_capacity(ids.len());
-        if let Some(error) = failure {
+        if let Some(error) = &lookup.failure {
             if failed.len() > self.fallback_limit {
-                return Err(error);
-            }
-            tracing::warn!(
-                %error,
-                apps = failed.len(),
-                "GetItems failed; using the per-app store endpoint instead"
-            );
-            for fallback in self.app_details_many(&failed, &locale).await {
-                match fallback {
-                    Ok(app) => apps.extend(app),
-                    Err(fallback_error) => {
-                        tracing::warn!(error = %fallback_error, "the per-app store endpoint failed too");
-                        // The primary source's failure is the one to report.
-                        return Err(error);
+                lookup.unresolved.append(&mut failed);
+            } else {
+                tracing::warn!(
+                    %error,
+                    apps = failed.len(),
+                    "GetItems failed; using the per-app store endpoint instead"
+                );
+                for (id, fallback) in self.app_details_many(&failed, &locale).await {
+                    match fallback {
+                        Ok(Some(app)) => lookup.found.push(AppPage {
+                            app,
+                            availability: Availability::default(),
+                        }),
+                        Ok(None) => lookup.missing.push(id),
+                        Err(fallback_error) => {
+                            tracing::warn!(
+                                error = %fallback_error,
+                                "the per-app store endpoint failed too"
+                            );
+                            // The primary source's failure stays the one
+                            // to report.
+                            lookup.unresolved.push(id);
+                        }
                     }
                 }
             }
         }
 
-        // Best effort: the official source did answer, it just left these
-        // out, so a failure here means "still unknown", not an error.
-        let budget = self.fallback_limit.saturating_sub(failed.len());
-        unmentioned.truncate(budget);
-        for extra in self.app_details_many(&unmentioned, &locale).await {
-            match extra {
-                Ok(app) => apps.extend(app),
-                Err(error) => tracing::debug!(%error, "per-app lookup of an unlisted app failed"),
+        if !found.is_empty() {
+            match self.tags.names(&locale.language).await {
+                Ok(tag_names) => {
+                    let currency = match found.iter().find(|(_, item)| item.has_price()) {
+                        Some((priced, _)) => Some(self.currency(&locale, *priced).await),
+                        None => None,
+                    };
+                    lookup.found.extend(found.into_iter().map(|(id, item)| {
+                        let availability = item.availability();
+                        AppPage {
+                            app: item.into_app(id, &tag_names, currency.as_deref()),
+                            availability,
+                        }
+                    }));
+                }
+                Err(error) => {
+                    lookup
+                        .unresolved
+                        .extend(found.into_iter().map(|(id, _)| id));
+                    lookup.failure.get_or_insert(error);
+                }
             }
         }
-
-        if !found.is_empty() {
-            let tag_names = self.tags.names(&locale.language).await?;
-            let currency = match found.iter().find(|(_, item)| item.has_price()) {
-                Some((priced, _)) => Some(self.currency(&locale, *priced).await),
-                None => None,
-            };
-            apps.extend(
-                found
-                    .into_iter()
-                    .map(|(id, item)| item.into_app(id, &tag_names, currency.as_deref())),
-            );
+        if lookup.unresolved.is_empty() {
+            lookup.failure = None;
         }
-        Ok(apps)
+        Ok(lookup)
+    }
+}
+
+#[async_trait]
+impl Catalog for SteamStore {
+    /// The pages of [`AppSource::lookup`]. Fails when any app could not be
+    /// looked up: through this port an app that is left out means "the
+    /// store has no page for it", and an outage must not read like that.
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+        let lookup = self.lookup(ids, region).await?;
+        match lookup.failure {
+            Some(error) if !lookup.unresolved.is_empty() => Err(error),
+            _ => Ok(lookup.found.into_iter().map(|page| page.app).collect()),
+        }
     }
 
     async fn search(&self, term: &str, region: &Region, limit: usize) -> Result<Vec<SearchHit>> {
         let locale = Locale::new(region)?;
-        let term = term.trim();
-        if term.is_empty() {
-            return Err(Error::InvalidInput("the search term is empty".to_owned()));
-        }
+        let term = search_term(term)?;
         let request = Request::get("/api/storesearch/")
             .query("term", term)
             .query("cc", locale.cc)
@@ -441,11 +582,11 @@ impl Catalog for SteamStore {
             .filter_map(|item| {
                 Some(SearchHit {
                     app_id: AppId(item.id?),
-                    name: item.name.filter(|name| !name.is_empty())?,
+                    name: text::clean_opt(item.name, text::MAX_NAME_CHARS)?,
                     price: item.price.and_then(search_price),
                 })
             })
-            .take(limit)
+            .take(limit.min(MAX_SEARCH_HITS))
             .collect())
     }
 
@@ -485,6 +626,21 @@ impl Catalog for SteamStore {
     }
 }
 
+/// The term as it is sent to the store: trimmed, without invisible
+/// characters, and of bounded length.
+pub(crate) fn search_term(term: &str) -> Result<String> {
+    let cleaned = text::clean(term, MAX_SEARCH_TERM_CHARS + 1);
+    if cleaned.is_empty() {
+        return Err(Error::InvalidInput("the search term is empty".to_owned()));
+    }
+    if cleaned.chars().count() > MAX_SEARCH_TERM_CHARS {
+        return Err(Error::InvalidInput(format!(
+            "the search term is longer than {MAX_SEARCH_TERM_CHARS} characters"
+        )));
+    }
+    Ok(cleaned)
+}
+
 fn search_price(price: SearchPrice) -> Option<Price> {
     let final_cents = price.final_price?;
     let initial_cents = price.initial.unwrap_or(final_cents).max(final_cents);
@@ -496,7 +652,7 @@ fn search_price(price: SearchPrice) -> Option<Price> {
         0
     };
     Some(Price {
-        currency: price.currency.filter(|code| !code.is_empty())?,
+        currency: text::currency_code(price.currency)?,
         initial_cents,
         final_cents,
         discount_percent,

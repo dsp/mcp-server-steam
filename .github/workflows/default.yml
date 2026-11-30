@@ -29,7 +29,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features
       - name: Test
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --all-features --locked
+      - name: Documentation
+        run: cargo doc --workspace --no-deps --document-private-items --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   msrv:
     name: Minimum supported Rust version

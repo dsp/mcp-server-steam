@@ -145,7 +145,27 @@ Check each of these:
 - [ ] It reports the address of the caller in a header, as the last entry of that header, and you named the header with `--client-ip-header`. If the proxy appends to a value the caller sent, that is fine: the server reads only the last entry. If there is a CDN or a second proxy in front, read "Telling callers apart" above.
 - [ ] Nobody can reach the server except through the proxy. Keep `--listen` on `127.0.0.1`, or on a network only the proxy is in. Somebody who can reach the server directly can write the client address header themselves and so escape the rate limits.
 
-If you run the server in a container, listen on `0.0.0.0:8080` inside it and publish the port only to the proxy.
+If you run the server in a container, listen on `0.0.0.0:8080` inside it and publish the port only to the proxy. See "In a container" below.
+
+## In a container
+
+The image starts the stdio transport unless the command says `http`, so name it. Setting `MCP_AUTH` or `MCP_LISTEN` alone does not start the HTTP server.
+
+```sh
+docker run -d --name steam-mcp --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v steam-mcp-data:/data \
+  -e STEAM_API_KEY=... \
+  -e STEAM_ALLOWED_IDS=76561198000000000 \
+  ghcr.io/dsp/mcp-server-steam:2.0.0-alpha.1 \
+  http --listen 0.0.0.0:8080 --auth oauth \
+  --public-url https://steam.example.com \
+  --client-ip-header X-Forwarded-For
+```
+
+- `-p 127.0.0.1:8080:8080` publishes the port to the machine only, where the proxy reaches it. Do not publish it to the internet.
+- The database is in `/data`. A named volume, as above, works as it is. The server runs as user 65532 and has no root rights, so a directory of the host mounted there must belong to that user first: `sudo chown 65532:65532 /srv/steam-mcp`. Otherwise the server stops with "Permission denied".
+- Name a version. `latest` moves only with releases that are not pre-releases.
 
 ## Options
 
@@ -174,6 +194,8 @@ Every option can be given on the command line or through the environment variabl
 
 The address to give to a client is always the public URL followed by `/mcp`.
 
+The sign-in has been tested with the official MCP client library and a stand-in for Steam, not yet with the hosted clients below. Their steps are written from the clients' documentation. If a menu or a page differs from what is described here, please open an issue.
+
 ### Claude.ai
 
 1. Open Settings, then Connectors.
@@ -195,11 +217,11 @@ Any client that implements the MCP authorization specification works: it needs O
 
 ## What is stored
 
-Everything is in one SQLite file, `steam.db`, in the data directory. The file is created with permissions that let only the server's user read it.
+Everything is in one SQLite database, `steam.db`, in the data directory, with two companion files (`steam.db-wal`, `steam.db-shm`) while the server runs. The files are created with permissions that let only the server's user read them.
 
 - **Memories.** What users asked the server to remember about their taste, per SteamID. Users can list and delete their memories through the client at any time.
 - **A recommendation log.** Which games were recommended to which SteamID, so that the server does not repeat itself. Old rows are removed.
-- **A cache** of answers from Steam and the store, including the libraries of signed-in users. Stale rows are removed.
+- **A cache** of public store data: game pages, prices and tags. Stale rows are removed. The libraries and play time of signed-in users are not written to the database; they are kept in memory for a few minutes.
 - **Registered applications.** The name and the return addresses an application gave when it registered. At most 1,000 are kept.
 - **Sign-ins in progress.** Kept for ten minutes at most.
 - **Tokens and codes.** Only as SHA-256 hashes. Somebody who reads the database cannot use them. Each is stored with the SteamID, the application and the expiry.
@@ -243,3 +265,4 @@ What it does not protect against:
 - **The client says the server needs no sign-in, or cannot find it.** The proxy is probably removing the `WWW-Authenticate` header, or not passing `/.well-known/`. Check with `curl -i -X POST https://steam.example.com/mcp`: the answer must be `401` with a `WWW-Authenticate: Bearer resource_metadata=...` header.
 - **Everybody is rate limited at once.** `--client-ip-header` is missing, so all callers count as the proxy. Or it is set, but all callers count as your CDN: see `--client-ip-hops`.
 - **Refused requests do not show up in the log.** Requests answered `401`, `403` or `429` are logged at `debug`, because anybody can send them at any rate. At `info` there is one summary line a minute at most. Run with `--log-level debug` to see each one.
+- **In a container, the server exits at once or stops with "Permission denied".** See "In a container": the command has to say `http`, and a mounted directory has to belong to user 65532.

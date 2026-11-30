@@ -1,7 +1,6 @@
 /target/
 **/*.rs.bk
 node_modules/
-ui/dist-tmp/
 .env
 .env.*
 !.env.example

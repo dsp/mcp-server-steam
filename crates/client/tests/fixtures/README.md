@@ -7,10 +7,10 @@ fails against reality.
 
 ## Captured from the live service (this directory)
 
-Fetched on 2026-11-29 from `store.steampowered.com`, without a key. The
-capture went through an LLM-mediated fetch tool because direct access was
-blocked, so these are faithful transcriptions rather than byte-exact
-copies: long HTML strings are cut with `...`, some arrays are trimmed, and
+Fetched on 2026-11-29 from `store.steampowered.com`, without a key. Direct
+access was blocked, so the capture went through a tool that returns a
+transcription of the page. These are faithful transcriptions rather than
+byte-exact copies: long HTML strings are cut with `...`, some arrays are trimmed, and
 whitespace is normalised. Key names, nesting and scalar types are as
 returned.
 
@@ -33,8 +33,8 @@ return; they are not evidence that the services return them. Confirm with
 `cargo run -p steam-mcp-client --example live_smoke` and a real key, and
 replace these with captures when you can.
 
-From the research brief (field names from Valve's parameter listings, the
-SteamDatabase protobuf dumps and long-standing community documentation):
+Field names are from Valve's parameter listings, the SteamDatabase protobuf
+dumps and long-standing community documentation:
 
 | File | Stands for |
 |---|---|

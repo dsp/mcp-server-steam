@@ -2,7 +2,7 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server that turns an assistant into a Steam advisor. It knows what you have played, tells you whether a game is worth buying right now, and recommends what to play or buy next. It remembers your long-term preferences ("no horror", "never more than 30 euros", "must run on the Steam Deck") and applies them to every answer.
 
-> **Status: alpha.** Version 2 is a ground-up rewrite in Rust. It is tested against recorded Steam responses; see [Known limits](#known-limits).
+> **Status: alpha.** Version 2 is a ground-up rewrite in Rust. It has not yet been run against the live Steam Web API or a hosted client: read [Known limits](#known-limits) first. Coming from version 1? See [Upgrading from version 1](#upgrading-from-version-1).
 
 Things you can ask once it is connected:
 
@@ -40,10 +40,10 @@ With Docker:
         "run", "-i", "--rm",
         "-v", "mcp-server-steam:/data",
         "-e", "STEAM_ID", "-e", "STEAM_API_KEY",
-        "ghcr.io/dsp/mcp-server-steam:latest"
+        "ghcr.io/dsp/mcp-server-steam:2.0.0-alpha.1"
       ],
       "env": {
-        "STEAM_ID": "76561197960287930",
+        "STEAM_ID": "your SteamID64",
         "STEAM_API_KEY": "your key"
       }
     }
@@ -51,12 +51,12 @@ With Docker:
 }
 ```
 
-The volume keeps your saved preferences between runs.
+The volume keeps your saved preferences between runs. Name the version: while version 2 is in pre-release, `latest` still points at version 1. The image is published with each release; before the first one, build it yourself with `docker build -t mcp-server-steam .` and use that name.
 
 With a locally built binary:
 
 ```sh
-cargo install --git https://github.com/dsp/mcp-server-steam mcp-server-steam
+cargo install --locked --git https://github.com/dsp/mcp-server-steam mcp-server-steam
 ```
 
 ```json
@@ -65,7 +65,7 @@ cargo install --git https://github.com/dsp/mcp-server-steam mcp-server-steam
     "steam": {
       "command": "mcp-server-steam",
       "env": {
-        "STEAM_ID": "76561197960287930",
+        "STEAM_ID": "your SteamID64",
         "STEAM_API_KEY": "your key"
       }
     }
@@ -76,7 +76,7 @@ cargo install --git https://github.com/dsp/mcp-server-steam mcp-server-steam
 ### Claude Code
 
 ```sh
-claude mcp add steam -e STEAM_ID=76561197960287930 -e STEAM_API_KEY=... -- mcp-server-steam
+claude mcp add steam -e STEAM_ID=<your SteamID64> -e STEAM_API_KEY=<your key> -- mcp-server-steam
 ```
 
 ### Protocol revision
@@ -99,12 +99,13 @@ OAuth mode has two settings:
 - **Public.** With `--oauth-public`, anyone can sign in through Steam and gets their own library, advice and memories, isolated from everyone else.
 
 ```sh
-STEAM_API_KEY=... STEAM_ALLOWED_IDS=76561197960287930 \
+STEAM_API_KEY=... STEAM_ALLOWED_IDS=<your SteamID64> \
   mcp-server-steam http --listen 127.0.0.1:8080 \
-  --auth oauth --public-url https://steam.example.com
+  --auth oauth --public-url https://steam.example.com \
+  --client-ip-header X-Forwarded-For
 ```
 
-The server speaks plain HTTP and expects a reverse proxy in front of it that terminates TLS. [docs/HOSTING.md](docs/HOSTING.md) has the full walkthrough: reverse proxy setup, every option, connecting from Claude.ai and Claude Code, and the security model.
+The server speaks plain HTTP and expects a reverse proxy in front of it that terminates TLS. [docs/HOSTING.md](docs/HOSTING.md) has the full walkthrough: reverse proxy setup, running it in a container, every option, connecting from Claude.ai and Claude Code, and the security model.
 
 ## Tools
 
@@ -136,14 +137,14 @@ Each of these improves the experience in clients that support it. Clients that d
 
 ## Configuration
 
-Every option is also an environment variable. Run `mcp-server-steam --help` and `mcp-server-steam http --help` for the authoritative list.
+Nearly every option is also an environment variable. Run `mcp-server-steam --help` and `mcp-server-steam http --help` for the authoritative list.
 
 | Variable | Meaning |
 |---|---|
 | `STEAM_API_KEY` | Steam Web API key. Needed for library, play history and wishlist; store search, game facts and deals work without it. Environment only. |
 | `STEAM_ID` | The Steam account to act as: SteamID64, custom profile name or profile URL. Prefer the SteamID64, which stays with the account. Required except in OAuth mode, where only the SteamID64 is accepted. |
 | `ITAD_API_KEY` | Optional [IsThereAnyDeal](https://isthereanydeal.com) key. Adds price history ("lowest price ever", "usual sale price") to buy advice and deals. Environment only. |
-| `STEAM_COUNTRY` | Two-letter store region for prices. Default `US`. |
+| `STEAM_COUNTRY` | Two-letter store region for prices, such as `DE` or `GB`. Default: the country on the Steam profile, or `US` when the profile does not say. |
 | `STEAM_LANGUAGE` | Store language as Steam names it. Default `english`. |
 | `STEAM_MCP_DATA_DIR` | Where preferences and caches are stored. Default: the platform data directory. `/data` in the container image. |
 | `LOG_LEVEL` | `error`, `warn`, `info` (default), `debug`, `trace`. Logs go to stderr. |
@@ -157,9 +158,9 @@ Every option is also an environment variable. Run `mcp-server-steam --help` and 
 
 ## Your data
 
-- **What is stored.** A single SQLite file in the data directory holds your saved preferences, a log of past recommendations (so they are not repeated), a cache of public store data and, in OAuth mode, hashed login tokens. Library and play-time data is fetched from Steam when needed and kept in memory for a short time only.
-- **What leaves the machine.** Requests go to Steam (`api.steampowered.com`, `store.steampowered.com`, `steamcommunity.com`) and, if you set a key, to IsThereAnyDeal. Nothing is sent anywhere else. There is no telemetry.
-- **Deleting it.** `delete_all_memories` removes everything stored about you. Deleting the data directory removes everything for everyone.
+- **What is stored.** A SQLite database in the data directory (`steam.db`, with its `-wal` and `-shm` companions while the server runs) holds your saved preferences, a log of past recommendations (so they are not repeated) and a cache of public store data. In OAuth mode it also holds the registered client applications, sign-ins in progress and hashed login tokens. Library and play-time data is fetched from Steam when needed and kept in memory for a short time only.
+- **What leaves the machine.** The server sends requests to Steam (`api.steampowered.com`, `store.steampowered.com`, `steamcommunity.com`) and, if you set a key, to IsThereAnyDeal. In OAuth mode it also fetches the metadata document of a client application that identifies itself by a URL. There is no telemetry. The interactive views, where a client shows them, load game artwork from Steam's image servers directly in that client.
+- **Deleting it.** `delete_all_memories` removes your saved preferences and your recommendation history. Login tokens expire by themselves, or when you remove the connection in your client. Deleting the data directory removes everything for everyone.
 - **Keys.** API keys are read from the environment, never from the command line, and are never logged or returned to clients.
 
 This project is not affiliated with Valve or Steam. Steam and the Steam logo are trademarks of Valve Corporation. Use of the Steam Web API is subject to the [Steam Web API Terms of Use](https://steamcommunity.com/dev/apiterms).
@@ -169,7 +170,7 @@ This project is not affiliated with Valve or Steam. Steam and the Steam logo are
 ```sh
 cargo test --workspace --all-features     # unit, integration and protocol tests
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cd crates/server/ui/tests && npm ci && npm test   # MCP Apps views in a headless browser
+cd crates/server/ui/tests && npm ci && npx playwright install chromium && npm test   # MCP Apps views in a headless browser
 cargo build -p mcp-server-steam --features interop && (cd tests/interop && npm ci && npm test)   # the built binary against the official TypeScript client
 ```
 
@@ -185,9 +186,17 @@ STEAM_API_KEY=... STEAM_ID=... cargo run -p steam-mcp-client --example live_smok
 
 ## Known limits
 
-- The Steam and IsThereAnyDeal clients were built and tested against recorded and documented responses, not against the live services. Run the live smoke test above once and please report anything that fails.
-- The OAuth flow is tested end to end with the reference client and a fake Steam login page, not with Claude.ai or ChatGPT themselves.
+- **Never run against the live services.** The place this was built could not reach Steam. A few public store responses in the tests are transcriptions of real ones; every Steam Web API and IsThereAnyDeal response is written by hand from the documentation. The first run with a real key is the first real test: run the live smoke test above once, and please report anything that fails.
+- **Never run with a hosted client.** The OAuth sign-in is tested end to end with the official TypeScript client and a stand-in for Steam's login page, not with Claude.ai, ChatGPT or a real Steam login.
 - Recommendations draw candidates from your backlog, your wishlist and Steam's featured and top lists. The server does not crawl the whole store.
+- Background tasks live in the memory of one process. A restart forgets a running taste analysis, and several instances behind a load balancer are not supported.
+
+## Upgrading from version 1
+
+Version 1 was a Java server with two tools. Version 2 shares the image name and little else:
+
+- The tools `get-games` and `get-recent-games` are now `get_library` and `get_recent_activity`, next to thirteen new ones. The server calls itself `mcp-server-steam` instead of `steam-games`.
+- `STEAM_API_KEY` and `STEAM_ID` mean what they did. The `docker run -i` form still works; add a volume for `/data` to keep saved preferences.
 
 ## License
 

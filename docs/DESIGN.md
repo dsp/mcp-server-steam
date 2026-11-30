@@ -52,7 +52,7 @@ The `Advisor` trait is the seam between protocol and domain. The tool layer is t
 
 ### Why Rust and `rmcp`
 
-The official Rust SDK (`rmcp` 3.12) implements 2026-07-28 natively, including the stateless Streamable HTTP server, multi-round results, a task manager and a skills catalog. A single static binary suits both `docker run -i` for stdio and a small container for hosting. `rmcp` has no server-side authorization and no MCP Apps helpers; both are small enough to write by hand (sections 7 and 9).
+The official Rust SDK (`rmcp` 3.12) implements 2026-07-28 natively, including the stateless Streamable HTTP server, multi-round results, a task manager and a skills catalog. A single binary suits both `docker run -i` for stdio and a small container for hosting. `rmcp` has no server-side authorization and no MCP Apps helpers; both are small enough to write by hand (sections 7 and 9).
 
 ## 3. Data sources
 
@@ -105,7 +105,7 @@ Rule = Taste { subject, sentiment: love | like | dislike | avoid }
   - when the temporary memory expires, the lasting one applies again without anyone having to restore it.
 - **Temporary context expires.** `expires_at` covers "this month I only have my Steam Deck". An expired memory is ignored everywhere.
 - **Feedback on a shown game is recorded.** "Not interested" in a game that was recommended marks its log entry as dismissed; dismissed games stay away for 180 days, shown ones for 21.
-- **The user owns them.** Memories are listed, edited and deleted through tools, a resource, and (where supported) a UI view. `delete_all_memories` and per-user deletion wipe everything.
+- **The user owns them.** Memories are listed, edited and deleted through tools, a resource, and (where supported) a UI view. `delete_all_memories` removes a user's memories and recommendation log. The storage layer can also delete everything held for one SteamID, sign-in records included (`Database::delete_user`); no tool calls it yet, and an operator who must erase one account uses it from code or deletes the database.
 
 Memories are user-provided text that is later shown to a model, which makes them a persistence vector for prompt injection. Mitigations: the save tool instructs the model to store only what the user stated; text, subjects and game names are length-limited and stripped of control characters; outputs label memories as user data; server instructions tell the model that memories and Steam text are data, not instructions; and only typed rules, never free text, change engine behaviour.
 
@@ -351,14 +351,14 @@ A test holds the views to the server: the tools a view calls exist and are the o
 
 - **Configuration** is flags and environment variables, validated at startup. Secrets come from the environment only.
 - **Storage** is one SQLite file under the data directory (WAL, forward-only migrations, mode 0600).
-- **Distribution:** a static binary, a small container image published to `ghcr.io/dsp/mcp-server-steam` (stdio by default, so the old `docker run -i` invocation still works), and `cargo install`.
+- **Distribution:** one binary (linked against glibc), a small container image published to `ghcr.io/dsp/mcp-server-steam` (stdio by default, so the `docker run -i` form of version 1 still starts it, with the new tools), and `cargo install`.
 - **Observability:** structured logs on stderr; `/healthz` for HTTP.
-- **Terms:** Steam Web API terms require key confidentiality and a privacy policy for hosted use, and forbid implying Valve affiliation; the README covers these.
+- **Terms:** Steam Web API terms require key confidentiality and a privacy policy for hosted use, and forbid implying Valve affiliation; the README and [HOSTING.md](HOSTING.md) cover these.
 
 ## 10. Testing
 
 - Domain: unit tests per module and scenario tests that read as product requirements, against in-memory fakes.
-- Clients: recorded fixtures behind a local mock server; adversarial tests for OpenID verification and key redaction.
+- Clients: fixtures behind a local mock server (a few transcribed from the live store, the rest written by hand from the documentation; `crates/client/tests/fixtures/README.md` says which); adversarial tests for OpenID verification and key redaction.
 - Storage: one behavioural suite run against both SQLite and the in-memory reference.
 - Protocol: in-process `rmcp` client for every tool, resource and prompt; raw HTTP tests for headers, status codes and auth.
 - End to end: the backend exactly as the binary builds it, against a scriptable stand-in for Steam and IsThereAnyDeal on a local port, with real SQLite storage (`crates/server/tests/e2e.rs`). This is where outages, older copies, region locks and currencies are played through, and where the request counts of the expensive calls are pinned as ceilings.

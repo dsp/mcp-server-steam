@@ -48,6 +48,7 @@ mod progress;
 mod prompts;
 pub mod render;
 mod resources;
+mod schema;
 pub mod secret;
 pub mod server;
 mod skills;

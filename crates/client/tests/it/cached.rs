@@ -15,7 +15,8 @@ use steam_mcp_core::model::{
     SearchHit, StoreApp, WishlistItem,
 };
 use steam_mcp_core::ports::{
-    CacheEntry, Catalog, Clock, KeyValueCache, PlayerData, PriceHistoryProvider,
+    AppAnswer, CacheEntry, Catalog, CatalogAnswer, CatalogApp, Clock, KeyValueCache, PlayerData,
+    PriceHistoryProvider,
 };
 use steam_mcp_core::testing::{
     FakeSteam, FixedClock, InMemoryCache, other_user, owned, store_app, test_user,
@@ -146,17 +147,17 @@ impl AppSource for PartlyDown {
         let unreachable = self.unreachable.lock().unwrap().clone();
         let (unresolved, reachable): (Vec<AppId>, Vec<AppId>) =
             ids.iter().partition(|id| unreachable.contains(id));
-        let found = self.steam.apps(&reachable, region).await?;
+        let answer = self.steam.apps(&reachable, region).await?;
         let availability = *self.availability.lock().unwrap();
         Ok(AppLookup {
-            missing: reachable
-                .iter()
-                .copied()
-                .filter(|id| found.iter().all(|app| app.app_id != *id))
-                .collect(),
-            found: found
+            missing: answer.missing,
+            found: answer
+                .found
                 .into_iter()
-                .map(|app| AppPage { app, availability })
+                .map(|page| AppPage {
+                    app: page.app,
+                    availability,
+                })
                 .collect(),
             failure: (!unresolved.is_empty()).then(Self::outage),
             unresolved,
@@ -166,12 +167,22 @@ impl AppSource for PartlyDown {
 
 #[async_trait]
 impl Catalog for PartlyDown {
-    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer> {
         let lookup = self.lookup(ids, region).await?;
-        match lookup.failure {
-            Some(error) => Err(error),
-            None => Ok(lookup.found.into_iter().map(|page| page.app).collect()),
-        }
+        Ok(CatalogAnswer {
+            found: lookup
+                .found
+                .into_iter()
+                .map(|page| CatalogApp {
+                    app: page.app,
+                    fetched_at: 0,
+                    stale: false,
+                })
+                .collect(),
+            missing: lookup.missing,
+            unresolved: lookup.unresolved,
+            failure: lookup.failure,
+        })
     }
 
     async fn search(&self, term: &str, region: &Region, limit: usize) -> Result<Vec<SearchHit>> {
@@ -237,7 +248,7 @@ impl Scripted {
 
 #[async_trait]
 impl Catalog for Scripted {
-    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer> {
         self.apps_asked.lock().unwrap().push(ids.to_vec());
         self.enter()?;
         self.steam.apps(ids, region).await
@@ -385,10 +396,18 @@ async fn only_the_misses_of_a_batch_are_fetched() {
     let rig = Rig::with_games();
     let catalog = rig.catalog();
 
-    let first = catalog.apps(&ids(&[1, 2]), &us()).await.expect("apps");
+    let first = catalog
+        .apps(&ids(&[1, 2]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(sorted_ids(&first), [1, 2]);
 
-    let second = catalog.apps(&ids(&[2, 3, 3]), &us()).await.expect("apps");
+    let second = catalog
+        .apps(&ids(&[2, 3, 3]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(sorted_ids(&second), [2, 3]);
     assert_eq!(
         second
@@ -399,7 +418,11 @@ async fn only_the_misses_of_a_batch_are_fetched() {
         "Celeste"
     );
 
-    let third = catalog.apps(&ids(&[1, 2, 3]), &us()).await.expect("apps");
+    let third = catalog
+        .apps(&ids(&[1, 2, 3]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(sorted_ids(&third), [1, 2, 3]);
 
     assert_eq!(rig.upstream.apps_asked(), [vec![1, 2], vec![3]]);
@@ -409,14 +432,26 @@ async fn only_the_misses_of_a_batch_are_fetched() {
 async fn store_pages_are_refetched_after_an_hour() {
     let rig = Rig::with_games();
     let catalog = rig.catalog();
-    catalog.apps(&ids(&[1]), &us()).await.expect("apps");
+    catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
 
     rig.clock.advance(HOUR - 1);
-    catalog.apps(&ids(&[1]), &us()).await.expect("apps");
+    catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(rig.upstream.apps_asked().len(), 1, "still fresh");
 
     rig.clock.advance(1);
-    catalog.apps(&ids(&[1]), &us()).await.expect("apps");
+    catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(rig.upstream.apps_asked().len(), 2, "expired");
 }
 
@@ -424,23 +459,30 @@ async fn store_pages_are_refetched_after_an_hour() {
 async fn store_pages_are_cached_per_country_and_language() {
     let rig = Rig::with_games();
     let catalog = rig.catalog();
-    catalog.apps(&ids(&[1]), &us()).await.expect("apps");
+    catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     // Same region, written differently.
     catalog
         .apps(&ids(&[1]), &region("us", "English"))
         .await
-        .expect("apps");
+        .expect("apps")
+        .into_apps();
     assert_eq!(rig.upstream.apps_asked().len(), 1);
 
     // Prices differ by country and text by language.
     catalog
         .apps(&ids(&[1]), &region("DE", "english"))
         .await
-        .expect("apps");
+        .expect("apps")
+        .into_apps();
     catalog
         .apps(&ids(&[1]), &region("US", "german"))
         .await
-        .expect("apps");
+        .expect("apps")
+        .into_apps();
     assert_eq!(rig.upstream.apps_asked().len(), 3);
 }
 
@@ -449,13 +491,19 @@ async fn apps_the_store_has_no_page_for_are_remembered_like_pages() {
     let rig = Rig::with_games();
     let catalog = rig.catalog();
 
-    assert_eq!(
-        catalog.app(AppId(404), &us()).await.expect("answered"),
-        None
+    assert!(
+        catalog
+            .app(AppId(404), &us())
+            .await
+            .expect("answered")
+            .is_missing()
     );
-    assert_eq!(
-        catalog.app(AppId(404), &us()).await.expect("answered"),
-        None
+    assert!(
+        catalog
+            .app(AppId(404), &us())
+            .await
+            .expect("answered")
+            .is_missing()
     );
     assert_eq!(rig.upstream.apps_asked(), [vec![404]]);
 
@@ -468,21 +516,28 @@ async fn apps_the_store_has_no_page_for_are_remembered_like_pages() {
         .unwrap()
         .insert(AppId(404), store_app(404, "Late Arrival", &[]));
     rig.clock.advance(HOUR - 1);
-    assert_eq!(
-        catalog.app(AppId(404), &us()).await.expect("answered"),
-        None
+    assert!(
+        catalog
+            .app(AppId(404), &us())
+            .await
+            .expect("answered")
+            .is_missing()
     );
     assert_eq!(rig.upstream.apps_asked().len(), 1);
     rig.clock.advance(1);
     let app = catalog.app(AppId(404), &us()).await.expect("answered");
-    assert_eq!(app.expect("now listed").name, "Late Arrival");
+    assert_eq!(app.found().expect("now listed").name, "Late Arrival");
 }
 
 #[tokio::test]
 async fn stale_pages_are_served_while_the_store_is_down() {
     let rig = Rig::with_games();
     let catalog = rig.catalog();
-    catalog.apps(&ids(&[1, 2]), &us()).await.expect("apps");
+    catalog
+        .apps(&ids(&[1, 2]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
 
     rig.clock.advance(3 * HOUR);
     rig.upstream.fail(Outage::Throttled);
@@ -490,7 +545,16 @@ async fn stale_pages_are_served_while_the_store_is_down() {
         .apps(&ids(&[1, 2]), &us())
         .await
         .expect("stale data");
-    assert_eq!(sorted_ids(&stale), [1, 2]);
+    // The pages say that they are older copies, and from when.
+    assert!(
+        stale
+            .found
+            .iter()
+            .all(|page| page.stale && page.fetched_at == START)
+    );
+    assert!(stale.unresolved.is_empty() && stale.missing.is_empty());
+    assert!(matches!(stale.failure, Some(Error::RateLimited { .. })));
+    assert_eq!(sorted_ids(&stale.into_apps()), [1, 2]);
 
     // Recovery replaces the stale entries.
     rig.upstream.recover();
@@ -500,7 +564,11 @@ async fn stale_pages_are_served_while_the_store_is_down() {
         .lock()
         .unwrap()
         .insert(AppId(1), store_app(1, "Hades II", &[]));
-    let fresh = catalog.apps(&ids(&[1]), &us()).await.expect("apps");
+    let fresh = catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(fresh[0].name, "Hades II");
 }
 
@@ -531,10 +599,18 @@ async fn stale_pages_are_served_for_a_week_and_their_prices_for_a_day() {
 
     // A day old: still with its price. One second more: without.
     rig.clock.set(START + 24 * HOUR);
-    let apps = catalog.apps(&ids(&[1]), &us()).await.expect("stale");
+    let apps = catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("stale")
+        .into_apps();
     assert!(apps[0].price.is_some());
     rig.clock.set(START + 24 * HOUR + 1);
-    let apps = catalog.apps(&ids(&[1]), &us()).await.expect("stale");
+    let apps = catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("stale")
+        .into_apps();
     assert_eq!(apps[0].name, "Hades");
     assert_eq!(apps[0].price, None, "a day-old price is not shown");
     let lookup = catalog.lookup(&ids(&[1]), &us()).await.expect("lookup");
@@ -545,7 +621,12 @@ async fn stale_pages_are_served_for_a_week_and_their_prices_for_a_day() {
     // app is "not looked up", never "does not exist".
     rig.clock.set(START + 7 * 24 * HOUR);
     assert_eq!(
-        catalog.apps(&ids(&[1]), &us()).await.expect("stale").len(),
+        catalog
+            .apps(&ids(&[1]), &us())
+            .await
+            .expect("stale")
+            .into_apps()
+            .len(),
         1
     );
     rig.clock.set(START + 7 * 24 * HOUR + 1);
@@ -553,13 +634,20 @@ async fn stale_pages_are_served_for_a_week_and_their_prices_for_a_day() {
     assert!(lookup.found.is_empty());
     assert!(lookup.missing.is_empty());
     assert_eq!(lookup.unresolved, ids(&[1]));
-    assert!(catalog.apps(&ids(&[1]), &us()).await.is_err());
-    assert!(catalog.app(AppId(1), &us()).await.is_err());
+    let answer = catalog.apps(&ids(&[1]), &us()).await.expect("answered");
+    assert!(answer.found.is_empty() && answer.missing.is_empty());
+    assert_eq!(answer.unresolved, ids(&[1]));
+    let single = catalog.app(AppId(1), &us()).await.expect("answered");
+    assert!(matches!(single, AppAnswer::Unresolved(_)), "{single:?}");
 
     // The stored price itself was never altered: recovery is not needed
     // to see it again within the day.
     rig.clock.set(START + 3 * HOUR);
-    let apps = catalog.apps(&ids(&[1]), &us()).await.expect("stale");
+    let apps = catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("stale")
+        .into_apps();
     assert!(apps[0].price.is_some());
 }
 
@@ -609,22 +697,35 @@ async fn apps_that_were_not_looked_up_are_never_remembered_as_missing() {
     assert_eq!(
         written,
         [
-            ("steam.app.v2".to_owned(), "1:US:english".to_owned()),
-            ("steam.app.v2".to_owned(), "404:US:english".to_owned()),
+            ("steam.app.v3".to_owned(), "1:US:english".to_owned()),
+            ("steam.app.v3".to_owned(), "404:US:english".to_owned()),
         ]
     );
 
-    // Through the port: a partial answer for the batch, and for a single
-    // app an error, not "no such app".
-    let apps = catalog
+    // Through the port, the same three states: a partial answer for the
+    // batch, and for a single app "could not be looked up", not "no such
+    // app".
+    let answer = catalog
         .apps(&ids(&[1, 2, 9, 404]), &us())
         .await
         .expect("partial");
-    assert_eq!(sorted_ids(&apps), [1]);
-    assert!(catalog.app(AppId(2), &us()).await.is_err());
-    assert_eq!(
-        catalog.app(AppId(404), &us()).await.expect("answered"),
-        None
+    assert_eq!(answer.missing, ids(&[404]));
+    let mut unresolved = answer.unresolved.clone();
+    unresolved.sort();
+    assert_eq!(unresolved, ids(&[2, 9]));
+    assert!(answer.failure.as_ref().is_some_and(Error::is_transient));
+    assert_eq!(sorted_ids(&answer.into_apps()), [1]);
+    let single = catalog.app(AppId(2), &us()).await.expect("answered");
+    assert!(
+        matches!(&single, AppAnswer::Unresolved(error) if error.is_transient()),
+        "{single:?}"
+    );
+    assert!(
+        catalog
+            .app(AppId(404), &us())
+            .await
+            .expect("answered")
+            .is_missing()
     );
 
     // Each of those calls asked the store again, and only for the apps
@@ -678,33 +779,123 @@ async fn availability_is_cached_with_the_page() {
 }
 
 #[tokio::test]
-async fn an_outage_is_an_error_when_nothing_is_cached() {
+async fn an_outage_with_nothing_cached_leaves_every_app_unresolved() {
     let rig = Rig::with_games();
     rig.upstream.fail(Outage::Throttled);
     let catalog = rig.catalog();
 
-    let err = catalog
+    let answer = catalog
         .apps(&ids(&[1, 2]), &us())
         .await
-        .expect_err("nothing to serve");
-    assert!(matches!(err, Error::RateLimited { .. }), "{err:?}");
+        .expect("answered per app");
+    assert!(answer.found.is_empty(), "nothing to serve");
+    assert!(answer.missing.is_empty(), "and nothing is called missing");
+    assert_eq!(answer.unresolved, ids(&[1, 2]));
+    assert!(
+        matches!(answer.failure, Some(Error::RateLimited { .. })),
+        "{:?}",
+        answer.failure
+    );
     // In particular a single app is never reported as non-existent.
-    assert!(catalog.app(AppId(1), &us()).await.is_err());
+    let single = catalog.app(AppId(1), &us()).await.expect("answered");
+    assert!(
+        matches!(single, AppAnswer::Unresolved(Error::RateLimited { .. })),
+        "{single:?}"
+    );
+}
+
+/// What the cache holds can be read without asking the store: pages of
+/// any age, what the store had no page for, and what was never looked up.
+#[tokio::test]
+async fn the_cache_alone_says_what_is_known_without_asking_the_store() {
+    let rig = Rig::with_games();
+    let catalog = rig.catalog();
+    let nothing = catalog
+        .cached_apps(&ids(&[1, 2, 404]), &us())
+        .await
+        .expect("cache");
+    assert!(nothing.found.is_empty() && nothing.missing.is_empty());
+    assert_eq!(nothing.unresolved, ids(&[1, 2, 404]));
+    assert!(nothing.failure.is_none(), "not knowing is not a failure");
+    assert_eq!(rig.upstream.calls(), 0);
+
+    catalog
+        .apps(&ids(&[1, 404]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
+    let calls = rig.upstream.calls();
+
+    let known = catalog
+        .cached_apps(&ids(&[1, 2, 404, 1]), &us())
+        .await
+        .expect("cache");
+    assert_eq!(known.found.len(), 1);
+    assert_eq!(known.found[0].app.app_id, AppId(1));
+    assert!(!known.found[0].stale);
+    assert_eq!(known.found[0].fetched_at, START);
+    assert_eq!(known.missing, ids(&[404]));
+    assert_eq!(known.unresolved, ids(&[2]));
+    // Another region is another set of pages.
+    let elsewhere = catalog
+        .cached_apps(&ids(&[1]), &region("DE", "german"))
+        .await
+        .expect("cache");
+    assert_eq!(elsewhere.unresolved, ids(&[1]));
+
+    // Past its freshness a page is still known, and says how old it is.
+    rig.clock.set(START + 2 * HOUR);
+    let known = catalog
+        .cached_apps(&ids(&[1, 404]), &us())
+        .await
+        .expect("cache");
+    assert!(known.found[0].stale);
+    assert_eq!(known.found[0].fetched_at, START);
+    assert!(known.found[0].app.price.is_some());
+    assert_eq!(known.missing, ids(&[404]));
+
+    // A price too old to quote is not handed out. The page is: its tags
+    // still describe the game.
+    rig.clock.set(START + 30 * 24 * HOUR);
+    let known = catalog
+        .cached_apps(&ids(&[1, 404]), &us())
+        .await
+        .expect("cache");
+    assert_eq!(known.found[0].app.price, None);
+    assert_eq!(known.found[0].app.tags, ["Roguelike"]);
+    // "No page" is not believed forever: after a week it is unknown
+    // again, so that the store is asked.
+    assert!(known.missing.is_empty());
+    assert_eq!(known.unresolved, ids(&[404]));
+
+    assert_eq!(rig.upstream.calls(), calls, "the store was never asked");
 }
 
 #[tokio::test]
 async fn an_outage_serves_what_is_cached_and_leaves_out_the_rest() {
     let rig = Rig::with_games();
     let catalog = rig.catalog();
-    catalog.apps(&ids(&[1]), &us()).await.expect("apps");
+    catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
 
     rig.upstream.fail(Outage::Throttled);
-    let partial = catalog.apps(&ids(&[1, 2]), &us()).await.expect("partial");
+    let partial = catalog
+        .apps(&ids(&[1, 2]), &us())
+        .await
+        .expect("partial")
+        .into_apps();
     assert_eq!(sorted_ids(&partial), [1]);
 
     // The app that could not be fetched was not recorded as unknown.
     rig.upstream.recover();
-    let both = catalog.apps(&ids(&[1, 2]), &us()).await.expect("apps");
+    let both = catalog
+        .apps(&ids(&[1, 2]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(sorted_ids(&both), [1, 2]);
 }
 
@@ -712,7 +903,11 @@ async fn an_outage_serves_what_is_cached_and_leaves_out_the_rest() {
 async fn a_bad_request_is_not_papered_over_with_stale_data() {
     let rig = Rig::with_games();
     let catalog = rig.catalog();
-    catalog.apps(&ids(&[1]), &us()).await.expect("apps");
+    catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     catalog.search("hades", &us(), 5).await.expect("search");
     let before = rig.upstream.calls();
 
@@ -735,7 +930,7 @@ async fn entries_that_no_longer_parse_are_fetched_again() {
     // What an older release with a different model might have left behind.
     rig.cache
         .put(
-            "steam.app.v2",
+            "steam.app.v3",
             "1:US:english",
             r#"{"page": {"app_id": "one"}}"#,
             3600,
@@ -743,7 +938,12 @@ async fn entries_that_no_longer_parse_are_fetched_again() {
         .await
         .expect("put");
 
-    let apps = rig.catalog().apps(&ids(&[1]), &us()).await.expect("apps");
+    let apps = rig
+        .catalog()
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(apps[0].name, "Hades");
     assert_eq!(rig.upstream.apps_asked(), [vec![1]]);
 }
@@ -754,11 +954,12 @@ async fn store_pages_are_stored_under_a_versioned_namespace() {
     rig.catalog()
         .apps(&ids(&[1, 404]), &us())
         .await
-        .expect("apps");
+        .expect("apps")
+        .into_apps();
 
     let known = rig
         .cache
-        .get("steam.app.v2", "1:US:english")
+        .get("steam.app.v3", "1:US:english")
         .await
         .expect("get")
         .expect("stored");
@@ -776,7 +977,7 @@ async fn store_pages_are_stored_under_a_versioned_namespace() {
 
     let unknown = rig
         .cache
-        .get("steam.app.v2", "404:US:english")
+        .get("steam.app.v3", "404:US:english")
         .await
         .expect("get")
         .expect("stored");
@@ -785,10 +986,15 @@ async fn store_pages_are_stored_under_a_versioned_namespace() {
 
     // Entries of the previous format are not read as anything.
     rig.cache
-        .put("steam.app.v2", "2:US:english", "null", 3_600)
+        .put("steam.app.v3", "2:US:english", "null", 3_600)
         .await
         .expect("put");
-    let apps = rig.catalog().apps(&ids(&[2]), &us()).await.expect("apps");
+    let apps = rig
+        .catalog()
+        .apps(&ids(&[2]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(apps[0].name, "Celeste");
 }
 
@@ -799,7 +1005,11 @@ async fn a_broken_cache_costs_speed_not_answers() {
     let catalog = CachedCatalog::new(upstream.clone(), Arc::new(BrokenCache), clock.clone());
 
     for _ in 0..2 {
-        let apps = catalog.apps(&ids(&[1]), &us()).await.expect("apps");
+        let apps = catalog
+            .apps(&ids(&[1]), &us())
+            .await
+            .expect("apps")
+            .into_apps();
         assert_eq!(apps[0].name, "Hades");
         assert_eq!(
             catalog
@@ -853,11 +1063,15 @@ async fn search_results_are_remembered_in_memory_and_never_written_down() {
 
     // What is written for the pages a search leads to is keyed by app
     // id, country and language, and by nothing else.
-    catalog.apps(&ids(&[1, 404]), &us()).await.expect("apps");
+    catalog
+        .apps(&ids(&[1, 404]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     catalog.featured(&us()).await.expect("featured");
     for (namespace, key, value) in cache.written() {
         let allowed = match namespace.as_str() {
-            "steam.app.v2" => ["1:US:english", "404:US:english"].contains(&key.as_str()),
+            "steam.app.v3" => ["1:US:english", "404:US:english"].contains(&key.as_str()),
             "steam.featured.v2" => key == "US:english",
             _ => false,
         };
@@ -1215,8 +1429,16 @@ async fn the_clock_decides_freshness() {
     let rig = Rig::with_games();
     assert_eq!(rig.clock.now(), START);
     let catalog = rig.catalog();
-    catalog.apps(&ids(&[1]), &us()).await.expect("apps");
+    catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     rig.clock.set(START + 10 * HOUR);
-    catalog.apps(&ids(&[1]), &us()).await.expect("apps");
+    catalog
+        .apps(&ids(&[1]), &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(rig.upstream.apps_asked().len(), 2);
 }

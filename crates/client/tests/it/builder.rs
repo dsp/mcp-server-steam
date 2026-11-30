@@ -237,6 +237,7 @@ async fn store_and_price_data_go_through_the_shared_cache() {
             .app(cyberpunk, &us)
             .await
             .expect("catalog")
+            .found()
             .expect("listed");
         assert_eq!(app.name, "Cyberpunk 2077");
         assert_eq!(app.tags.len(), 5);
@@ -258,7 +259,7 @@ async fn store_and_price_data_go_through_the_shared_cache() {
     );
     assert_eq!(
         rig.cache.written(),
-        ["itad.price_history.v2", "steam.app.v2", "steam.tags.v2"]
+        ["itad.price_history.v2", "steam.app.v3", "steam.tags.v2"]
     );
 }
 
@@ -306,6 +307,7 @@ async fn without_keys_the_catalog_still_works() {
             .app(AppId(620), &region("US", "english"))
             .await
             .expect("catalog")
+            .found()
             .expect("listed");
         assert_eq!(portal.name, "Portal 2");
     }
@@ -474,9 +476,16 @@ async fn apps_the_store_could_not_look_up_are_not_cached_as_missing() {
     assert!(lookup.missing.is_empty(), "{:?}", lookup.missing);
     assert_eq!(lookup.unresolved.len(), 15);
     assert!(lookup.failure.is_some());
-    assert!(clients.catalog.apps(&library, &us).await.is_err());
+    let answer = clients
+        .catalog
+        .apps(&library, &us)
+        .await
+        .expect("answered per app");
+    assert!(answer.found.is_empty() && answer.missing.is_empty());
+    assert_eq!(answer.unresolved.len(), 15, "unknown, not nonexistent");
+    assert!(answer.failure.is_some());
     assert!(
-        !rig.cache.written().contains(&"steam.app.v2".to_owned()),
+        !rig.cache.written().contains(&"steam.app.v3".to_owned()),
         "something was remembered about apps nobody looked up"
     );
 

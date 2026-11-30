@@ -208,12 +208,18 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     check(report(
         "GetItems (+ tag list, currency probe)",
         store.apps(&SAMPLE_APPS, &region).await,
-        |apps| {
+        |answer| {
             format!(
-                "{} of {} apps{}",
-                apps.len(),
+                "{} of {} apps ({} without a page, {} not loaded){}",
+                answer.found.len(),
                 SAMPLE_APPS.len(),
-                apps.iter().map(describe).collect::<String>()
+                answer.missing.len(),
+                answer.unresolved.len(),
+                answer
+                    .found
+                    .iter()
+                    .map(|page| describe(&page.app))
+                    .collect::<String>()
             )
         },
     ));

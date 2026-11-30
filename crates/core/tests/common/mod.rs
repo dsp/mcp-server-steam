@@ -261,6 +261,7 @@ impl World {
             .buy_advice(player(), &[AppId(app)])
             .await
             .unwrap()
+            .advice
             .remove(0)
     }
 

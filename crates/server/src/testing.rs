@@ -16,7 +16,7 @@ use steam_mcp_core::memory::{
 };
 use steam_mcp_core::model::UnixSeconds;
 use steam_mcp_core::output::{
-    BuyAdvice, DealRequest, DealSet, GameCard, GameReport, LibraryPage, LibraryQuery,
+    AdviceSet, BuyAdvice, DealRequest, DealSet, GameCard, GameReport, LibraryPage, LibraryQuery,
     ProfileOverview, RecentActivity, RecommendRequest, RecommendationSet, TasteProfile,
     WishlistView,
 };
@@ -268,9 +268,10 @@ impl Advisor for StubAdvisor {
         }
     }
 
-    async fn buy_advice(&self, user: SteamId, apps: &[AppId]) -> Result<Vec<BuyAdvice>> {
+    async fn buy_advice(&self, user: SteamId, apps: &[AppId]) -> Result<AdviceSet> {
         self.enter(user, StubCall::BuyAdvice(apps.to_vec())).await?;
-        apps.iter()
+        let advice = apps
+            .iter()
             .map(|app| {
                 let game = known_card(*app).ok_or_else(|| unknown_app(*app))?;
                 Ok(BuyAdvice {
@@ -278,7 +279,8 @@ impl Advisor for StubAdvisor {
                     ..fixtures::buy_advice()
                 })
             })
-            .collect()
+            .collect::<Result<Vec<BuyAdvice>>>()?;
+        Ok(fixtures::advice_set(advice))
     }
 
     async fn wishlist(&self, user: SteamId, limit: usize) -> Result<WishlistView> {
@@ -392,13 +394,13 @@ pub mod fixtures {
     use steam_mcp_core::AppId;
     use steam_mcp_core::memory::{GameVerdict, Memory, MemoryId, MemorySource, Rule, Sentiment};
     use steam_mcp_core::model::{
-        AchievementProgress, AppKind, DeckCompat, Platforms, PlayerSummary, Price, PriceHistory,
-        PricePoint, ProfileVisibility, StoreList, UnixSeconds,
+        AchievementProgress, AppKind, Availability, DeckCompat, Platforms, PlayerSummary, Price,
+        PriceHistory, PricePoint, ProfileVisibility, StoreList, UnixSeconds,
     };
     use steam_mcp_core::output::{
-        BuyAdvice, Confidence, Coverage, Deal, DealSet, Direction, Exclusion, Factor, GameCard,
-        GameReport, LibraryEntry, LibraryPage, LibraryStats, Ownership, ProfileOverview,
-        RecentActivity, Recommendation, RecommendationSet, RecommendationSource, Signal,
+        AdviceSet, BuyAdvice, Confidence, Coverage, Deal, DealSet, Direction, Exclusion, Factor,
+        GameCard, GameReport, LibraryEntry, LibraryPage, LibraryStats, Ownership, ProfileOverview,
+        RecentActivity, Recommendation, RecommendationSet, RecommendationSource, Sampled, Signal,
         SimilarPlayed, TasteMatch, TasteProfile, TraitAffinity, TraitKind, UpcomingSale, Verdict,
         WishlistEntry, WishlistView,
     };
@@ -431,6 +433,8 @@ pub mod fixtures {
                 "Defy the god of the dead as you hack and slash out of the Underworld.".to_owned(),
             ),
             is_free: false,
+            availability: Availability::Available,
+            stale_as_of: None,
             price: Some(Price {
                 currency: "EUR".to_owned(),
                 initial_cents: 2499,
@@ -469,6 +473,8 @@ pub mod fixtures {
             header_image: None,
             short_description: None,
             is_free: false,
+            availability: Availability::Available,
+            stale_as_of: None,
             price: Some(Price {
                 currency: "EUR".to_owned(),
                 initial_cents: 1999,
@@ -503,6 +509,8 @@ pub mod fixtures {
             header_image: None,
             short_description: None,
             is_free: false,
+            availability: Availability::Available,
+            stale_as_of: None,
             price: Some(Price {
                 currency: "EUR".to_owned(),
                 initial_cents: 2899,
@@ -568,7 +576,13 @@ pub mod fixtures {
             played_games: 198,
             games_with_metadata: 150,
             hours_covered: 0.92,
-            complete: false,
+            // A quick analysis: the 150 most played games, by design.
+            complete: true,
+            sampled: Some(Sampled {
+                analysed: 150,
+                total: 198,
+                playtime_share: 0.92,
+            }),
         }
     }
 
@@ -651,6 +665,8 @@ pub mod fixtures {
             defining_games: vec![dota_entry()],
             stats: stats(),
             memories_applied: vec![memory_id("m_1"), memory_id("m_2")],
+            store_gaps: None,
+            caveats: Vec::new(),
         }
     }
 
@@ -687,6 +703,7 @@ pub mod fixtures {
                 }),
                 best_current_elsewhere: None,
             }),
+            store_gaps: None,
             taste: Some(TasteMatch {
                 score: 93,
                 liked_traits: strings(&["Action Roguelike", "Hack and Slash"]),
@@ -706,6 +723,17 @@ pub mod fixtures {
                 }],
             }),
             caveats: strings(&["Price history covers authorized shops only."]),
+        }
+    }
+
+    /// Advice for every requested game, with nothing missing.
+    pub fn advice_set(advice: Vec<BuyAdvice>) -> AdviceSet {
+        AdviceSet {
+            advice,
+            unanswered: Vec::new(),
+            degraded: false,
+            store_gaps: None,
+            caveats: Vec::new(),
         }
     }
 
@@ -780,7 +808,10 @@ pub mod fixtures {
             }],
             total: 42,
             on_sale: 5,
+            not_on_store: Vec::new(),
+            not_loaded: Vec::new(),
             degraded: false,
+            store_gaps: None,
             caveats: strings(&["Prices are for region DE."]),
         }
     }
@@ -800,6 +831,7 @@ pub mod fixtures {
             excluded: Vec::new(),
             notes: memories().into_iter().filter(|m| m.id.0 == "m_5").collect(),
             degraded: false,
+            store_gaps: None,
             caveats: Vec::new(),
         }
     }
@@ -826,7 +858,9 @@ pub mod fixtures {
             }],
             notes: memories().into_iter().filter(|m| m.id.0 == "m_5").collect(),
             coverage: coverage(),
+            backlog: None,
             degraded: false,
+            store_gaps: None,
             caveats: strings(&["Wishlist is private, so it was not searched."]),
         }
     }

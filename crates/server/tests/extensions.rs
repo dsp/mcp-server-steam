@@ -1022,6 +1022,7 @@ async fn without_tasks_a_full_analysis_is_bounded_by_a_time_budget() {
     // nothing is partial, so nothing says so.
     let mut complete = fixtures::taste_profile();
     complete.coverage.complete = true;
+    complete.coverage.sampled = None;
     stub.set_taste_profile(complete);
     let result = wire.tool("get_taste_profile", full()).await;
     assert!(

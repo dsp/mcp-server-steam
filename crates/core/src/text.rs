@@ -79,6 +79,21 @@ pub(crate) fn span(seconds: i64) -> String {
     format!("{value} {unit}{plural}")
 }
 
+/// How long ago something was fetched, for "store data from 3 days ago":
+/// hours up to two days, then the units of [`span`].
+pub(crate) fn age(seconds: i64) -> String {
+    const HOUR: i64 = 3_600;
+    let seconds = seconds.max(0);
+    if seconds < HOUR {
+        "less than an hour".to_owned()
+    } else if seconds < 2 * DAY {
+        let hours = seconds / HOUR;
+        format!("{hours} hour{}", if hours == 1 { "" } else { "s" })
+    } else {
+        span(seconds)
+    }
+}
+
 /// Formats an instant as a UTC calendar date, `YYYY-MM-DD`.
 pub(crate) fn date(at: UnixSeconds) -> Option<String> {
     let timestamp = jiff::Timestamp::from_second(at).ok()?;
@@ -126,6 +141,15 @@ mod tests {
         assert_eq!(span(400 * DAY), "13 months");
         assert_eq!(span(800 * DAY), "2 years");
         assert_eq!(span(-5), "0 days");
+    }
+
+    #[test]
+    fn ages_start_in_hours() {
+        assert_eq!(age(10), "less than an hour");
+        assert_eq!(age(3_600), "1 hour");
+        assert_eq!(age(20 * 3_600), "20 hours");
+        assert_eq!(age(3 * DAY), "3 days");
+        assert_eq!(age(-1), "less than an hour");
     }
 
     #[test]

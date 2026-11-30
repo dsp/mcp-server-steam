@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::ids::AppId;
 use crate::memory::{Memory, MemoryId};
 use crate::model::{
-    AppKind, DeckCompat, OwnedGame, Platforms, PlayerSummary, Price, PriceHistory, StoreApp,
-    StoreList, UnixSeconds,
+    AppKind, Availability, DeckCompat, OwnedGame, Platforms, PlayerSummary, Price, PriceHistory,
+    StoreApp, StoreList, UnixSeconds,
 };
 
 /// Converts minutes to hours rounded to one decimal place.
@@ -51,9 +51,20 @@ pub struct GameCard {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_description: Option<String>,
     pub is_free: bool,
-    /// Absent for free, unreleased or regionally unavailable games.
+    /// Absent for free and unreleased games, for games that are not sold
+    /// in the user's country (see `availability`), and when the price is
+    /// not known because the store could not be reached.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<Price>,
+    /// Whether the store sells the game in the user's country. Omitted
+    /// when it does.
+    #[serde(default, skip_serializing_if = "Availability::is_available")]
+    pub availability: Availability,
+    /// Present only when the store could not be reached and this card is
+    /// built from an older copy of the page: when that copy was fetched.
+    /// A price on such a card is the price at that time, not now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_as_of: Option<UnixSeconds>,
     /// Share of positive reviews, 0..=100.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_percent: Option<u8>,
@@ -93,6 +104,8 @@ impl GameCard {
             short_description: app.short_description.clone(),
             is_free: app.is_free,
             price: app.price.clone(),
+            availability: app.availability,
+            stale_as_of: None,
             review_percent: reviews
                 .and_then(|r| r.positive_ratio())
                 .map(|ratio| (ratio * 100.0).round() as u8),
@@ -107,6 +120,49 @@ impl GameCard {
             owned: None,
             on_wishlist: false,
         }
+    }
+}
+
+/// Serde helper: a flag that is only written when it is set, so that an
+/// answer without a problem looks the way it always did.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// What went less than well with the store pages behind an answer.
+/// Attached only when something did; the caveats say the same in words.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreGaps {
+    /// Store pages the answer needed.
+    pub looked_up: u32,
+    /// Pages that could not be loaded right now. These games may well
+    /// exist; they are unknown for this answer, and asking again later
+    /// may fill them in.
+    pub not_loaded: u32,
+    /// Pages that are older copies, used because the store could not be
+    /// reached. Their prices may have changed.
+    pub stale: u32,
+    /// When the oldest of those copies was fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_stale_as_of: Option<UnixSeconds>,
+}
+
+impl StoreGaps {
+    /// True when every page was loaded and none is an older copy.
+    pub fn is_empty(&self) -> bool {
+        self.not_loaded == 0 && self.stale == 0
+    }
+
+    /// Counts one more page that is an older copy fetched at `as_of`.
+    pub fn add_stale(&mut self, as_of: UnixSeconds) {
+        self.stale += 1;
+        self.oldest_stale_as_of = Some(self.oldest_stale_as_of.map_or(as_of, |at| at.min(as_of)));
+    }
+
+    /// The counts, when there is a gap to report.
+    pub fn reportable(self) -> Option<StoreGaps> {
+        (!self.is_empty()).then_some(self)
     }
 }
 
@@ -270,6 +326,10 @@ pub struct GameReport {
     pub price_history: Option<PriceHistory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taste: Option<TasteMatch>,
+    /// Present when store pages behind this report could not be loaded
+    /// or are older copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_gaps: Option<StoreGaps>,
     pub caveats: Vec<String>,
 }
 
@@ -305,7 +365,26 @@ pub struct TraitAffinity {
     pub memory_id: Option<MemoryId>,
 }
 
+/// A deliberate limit of an analysis: it looked at the most played games
+/// only. That is a complete answer at that depth, not a failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Sampled {
+    /// Played games the analysis looked at: the most played ones.
+    pub analysed: u32,
+    /// Played games in the library.
+    pub total: u32,
+    /// Share of total playtime the analysed games account for, 0.0..=1.0.
+    pub playtime_share: f64,
+}
+
 /// How much of the library the profile is based on.
+///
+/// Two different things can make that less than everything, and they are
+/// kept apart. `sampled` says the analysis was limited on purpose (the
+/// quick depth); asking again changes nothing, a full analysis looks at
+/// the rest. `complete: false` says something the analysis should have
+/// had is missing (store pages that could not be loaded, a time budget
+/// that ran out); asking again later may fill it in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Coverage {
     /// Played games in the library.
@@ -314,9 +393,15 @@ pub struct Coverage {
     pub games_with_metadata: u32,
     /// Share of total playtime those games account for, 0.0..=1.0.
     pub hours_covered: f64,
-    /// False when the analysis stopped early (time budget, rate limits);
-    /// calling again later yields a more complete profile.
+    /// False only when part of what this analysis set out to look at
+    /// could not be loaded or it was cut short; calling again later
+    /// yields a more complete profile. An analysis that is `sampled` by
+    /// design is still complete.
     pub complete: bool,
+    /// Present when the analysis was limited to the most played games on
+    /// purpose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled: Option<Sampled>,
 }
 
 /// What the user likes, derived from play history and memories.
@@ -333,6 +418,13 @@ pub struct TasteProfile {
     pub stats: LibraryStats,
     /// Memories that shaped the profile.
     pub memories_applied: Vec<MemoryId>,
+    /// Present when store pages of played games could not be loaded or
+    /// are older copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_gaps: Option<StoreGaps>,
+    /// Limits of this profile, in plain words. Empty when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caveats: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -414,11 +506,15 @@ pub struct Recommendation {
     pub memory_ids: Vec<MemoryId>,
 }
 
-/// Serde helper: a flag that is only written when it is set, so that an
-/// answer without a problem looks the way it always did.
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_false(flag: &bool) -> bool {
-    !*flag
+/// How much of the backlog has been examined so far. A large backlog is
+/// examined over several calls; what was examined is remembered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BacklogCoverage {
+    /// Backlog games whose store page has been looked at, in this call
+    /// or an earlier one.
+    pub examined: u32,
+    /// Backlog games that could be recommended.
+    pub total: u32,
 }
 
 /// A candidate that was removed, and why. Reported for transparency.
@@ -441,11 +537,18 @@ pub struct RecommendationSet {
     /// should weigh them when presenting the results.
     pub notes: Vec<Memory>,
     pub coverage: Coverage,
+    /// How much of the backlog the ranking could draw on. Present when
+    /// the request includes the backlog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog: Option<BacklogCoverage>,
     /// True when a source this answer should draw on could not be loaded
     /// (the library, the wishlist, the store lists or store pages), so the
     /// answer is partial. The caveats say which. State it up front.
     #[serde(default, skip_serializing_if = "is_false")]
     pub degraded: bool,
+    /// Present when store pages could not be loaded or are older copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_gaps: Option<StoreGaps>,
     /// Limits of this answer, e.g. "wishlist is private".
     pub caveats: Vec<String>,
 }
@@ -573,6 +676,48 @@ pub struct BuyAdvice {
     pub missing: Vec<String>,
 }
 
+/// Why a requested game got no advice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UnansweredReason {
+    /// The store has no page for this id: the game was removed from the
+    /// store, or the id is wrong.
+    NoStorePage,
+    /// The store could not be reached for this game right now. It may
+    /// well exist; asking again later is worth it.
+    NotLoaded,
+}
+
+/// A requested game the advice could not be given for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Unanswered {
+    pub app_id: AppId,
+    pub reason: UnansweredReason,
+    /// One sentence saying what that means and what to do.
+    pub detail: String,
+}
+
+/// Buy advice for the games of one request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AdviceSet {
+    /// Advice for every requested game that has a store page, in the
+    /// order the games were given.
+    pub advice: Vec<BuyAdvice>,
+    /// Requested games without advice, and why. Empty when every game
+    /// was answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unanswered: Vec<Unanswered>,
+    /// True when the store could not be reached for part of what this
+    /// answer needed, so it is partial or rests on older data.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_gaps: Option<StoreGaps>,
+    /// Limits of this answer as a whole, in plain words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caveats: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Deals and wishlist
 // ---------------------------------------------------------------------------
@@ -637,6 +782,9 @@ pub struct DealSet {
     /// so the answer is partial. The caveats say which.
     #[serde(default, skip_serializing_if = "is_false")]
     pub degraded: bool,
+    /// Present when store pages could not be loaded or are older copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_gaps: Option<StoreGaps>,
     pub caveats: Vec<String>,
 }
 
@@ -669,10 +817,21 @@ pub struct WishlistView {
     pub items: Vec<WishlistEntry>,
     pub total: u32,
     pub on_sale: u32,
+    /// Wishlist entries the store no longer has a page for (removed from
+    /// the store). They cannot be shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_on_store: Vec<AppId>,
+    /// Wishlist entries whose store page could not be loaded right now.
+    /// They are still on the wishlist; asking again later shows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_loaded: Vec<AppId>,
     /// True when a source this answer should draw on could not be loaded,
     /// so the answer is partial. The caveats say which.
     #[serde(default, skip_serializing_if = "is_false")]
     pub degraded: bool,
+    /// Present when store pages could not be loaded or are older copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_gaps: Option<StoreGaps>,
     pub caveats: Vec<String>,
 }
 

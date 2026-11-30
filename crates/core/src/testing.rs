@@ -3,9 +3,9 @@
 //! Enabled by the `testing` feature so other crates can use the same fakes
 //! in their tests. Nothing here is compiled into release builds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 
@@ -15,12 +15,13 @@ use crate::memory::{
     RecommendationLogEntry, SavedMemory, validate_text,
 };
 use crate::model::{
-    AchievementProgress, AppKind, FeaturedLists, OwnedGame, Platforms, PlayerSummary, Price,
-    PriceHistory, ProfileVisibility, Region, Release, ReviewSummary, SearchHit, StoreApp,
+    AchievementProgress, AppKind, Availability, FeaturedLists, OwnedGame, Platforms, PlayerSummary,
+    Price, PriceHistory, ProfileVisibility, Region, Release, ReviewSummary, SearchHit, StoreApp,
     UnixSeconds, WishlistItem,
 };
 use crate::ports::{
-    CacheEntry, Catalog, Clock, KeyValueCache, MemoryStore, PlayerData, PriceHistoryProvider,
+    CacheEntry, Catalog, CatalogAnswer, CatalogApp, Clock, KeyValueCache, MemoryStore, PlayerData,
+    PriceHistoryProvider,
 };
 use crate::{Error, Result};
 
@@ -86,6 +87,7 @@ pub fn store_app(app_id: u32, name: &str, tags: &[&str]) -> StoreApp {
         short_description: None,
         is_free: false,
         price: Some(price("USD", 1999, 0)),
+        availability: Availability::Available,
         release: Release {
             date: Some("2020-01-01".to_owned()),
             coming_soon: false,
@@ -126,7 +128,54 @@ pub fn price(currency: &str, initial_cents: u64, discount_percent: u8) -> Price 
     }
 }
 
+/// The same app as the store reports it in a country it is not sold in:
+/// the page exists, there is no price, and the store says why.
+pub fn region_locked(mut app: StoreApp) -> StoreApp {
+    app.availability = Availability::NotSoldInCountry;
+    app.price = None;
+    app
+}
+
+/// The same app after it was removed from sale: the page is still there
+/// for those who own the game, without a price.
+pub fn delisted(mut app: StoreApp) -> StoreApp {
+    app.availability = Availability::Delisted;
+    app.price = None;
+    app
+}
+
+/// The failure the fake store reports for apps it could not look up.
+pub fn store_unreachable() -> Error {
+    Error::Upstream {
+        service: "Steam store",
+        status: Some(503),
+        message: "the store did not answer".to_owned(),
+    }
+}
+
+/// How old a price may be and still be quoted from a stale page; the
+/// fake drops older ones like the real cache does.
+pub const FAKE_MAX_STALE_PRICE_SECONDS: i64 = 24 * 60 * 60;
+
 /// A scriptable fake of all Steam-facing ports.
+///
+/// # The store, state by state
+///
+/// For every app id the fake store answers in one of these ways:
+///
+/// - **found**: the id was given to [`FakeSteam::with_apps`];
+/// - **missing** (the store has no page): any id that was not;
+/// - **unresolved** (could not be looked up right now): ids named by
+///   [`FakeSteam::fail_lookups_of`], or every id after
+///   [`FakeSteam::take_store_down`];
+/// - **stale**: ids named by [`FakeSteam::serve_stale`] are found, as an
+///   older copy fetched at the given time, whether the store is up or not;
+/// - **region-locked** or **delisted**: pages built with
+///   [`region_locked`] and [`delisted`].
+///
+/// The fake also remembers which apps were looked up, and answers
+/// [`Catalog::cached_apps`] from that memory like a cache that never
+/// expires.
 #[derive(Default)]
 pub struct FakeSteam {
     pub players: Mutex<HashMap<SteamId, PlayerSummary>>,
@@ -141,6 +190,20 @@ pub struct FakeSteam {
     pub price_history: Mutex<HashMap<AppId, PriceHistory>>,
     /// Number of `Catalog::apps` calls made, to assert on batching and caching.
     pub catalog_calls: AtomicU64,
+    /// Number of apps asked for through `Catalog::apps` that were not in
+    /// the fake's memory: what a real catalog would have fetched upstream.
+    pub upstream_lookups: AtomicU64,
+    /// Apps whose lookup fails: they are reported as unresolved.
+    pub failing: Mutex<BTreeSet<AppId>>,
+    /// When set, no app can be looked up.
+    pub store_down: AtomicBool,
+    /// Apps served as an older copy, with the time that copy was fetched.
+    pub stale: Mutex<BTreeMap<AppId, UnixSeconds>>,
+    /// What "now" is for the fake: the fetch time of pages it serves
+    /// fresh, and what stale prices are measured against.
+    pub now: AtomicI64,
+    /// Apps looked up so far (found or missing), as a cache would hold them.
+    pub remembered: Mutex<BTreeSet<AppId>>,
 }
 
 impl FakeSteam {
@@ -197,6 +260,68 @@ impl FakeSteam {
 
     pub fn make_private(&self, user: SteamId) {
         self.private.lock().expect("lock").push(user);
+    }
+
+    /// Lookups of these apps fail from now on: they come back unresolved.
+    pub fn fail_lookups_of(&self, app_ids: &[u32]) {
+        let mut failing = self.failing.lock().expect("lock");
+        failing.extend(app_ids.iter().copied().map(AppId));
+    }
+
+    /// The store stops answering lookups (search and the featured lists
+    /// are not affected). Stale pages are still served.
+    pub fn take_store_down(&self) {
+        self.store_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn bring_store_up(&self) {
+        self.store_down.store(false, Ordering::SeqCst);
+        self.failing.lock().expect("lock").clear();
+    }
+
+    /// Serves this app as an older copy fetched at `fetched_at`, the way
+    /// a cache does while the store cannot be reached. Its price is
+    /// dropped when the copy is more than a day older than
+    /// [`FakeSteam::set_now`].
+    pub fn serve_stale(&self, app_id: u32, fetched_at: UnixSeconds) {
+        self.stale
+            .lock()
+            .expect("lock")
+            .insert(AppId(app_id), fetched_at);
+    }
+
+    /// Tells the fake what time it is.
+    pub fn set_now(&self, now: UnixSeconds) {
+        self.now.store(now, Ordering::SeqCst);
+    }
+
+    /// Marks apps as looked up before, so [`Catalog::cached_apps`]
+    /// knows them without a call to [`Catalog::apps`].
+    pub fn remember(&self, app_ids: impl IntoIterator<Item = AppId>) {
+        self.remembered.lock().expect("lock").extend(app_ids);
+    }
+
+    /// The page of one app as the fake serves it now.
+    fn page(&self, app: &StoreApp) -> CatalogApp {
+        let now = self.now.load(Ordering::SeqCst);
+        match self.stale.lock().expect("lock").get(&app.app_id) {
+            Some(fetched_at) => {
+                let mut app = app.clone();
+                if now.saturating_sub(*fetched_at) > FAKE_MAX_STALE_PRICE_SECONDS {
+                    app.price = None;
+                }
+                CatalogApp {
+                    app,
+                    fetched_at: *fetched_at,
+                    stale: true,
+                }
+            }
+            None => CatalogApp {
+                app: app.clone(),
+                fetched_at: now,
+                stale: false,
+            },
+        }
     }
 
     fn check_public(&self, user: SteamId) -> Result<()> {
@@ -269,10 +394,49 @@ impl PlayerData for FakeSteam {
 
 #[async_trait]
 impl Catalog for FakeSteam {
-    async fn apps(&self, ids: &[AppId], _region: &Region) -> Result<Vec<StoreApp>> {
+    async fn apps(&self, ids: &[AppId], _region: &Region) -> Result<CatalogAnswer> {
         self.catalog_calls.fetch_add(1, Ordering::SeqCst);
         let apps = self.apps.lock().expect("lock");
-        Ok(ids.iter().filter_map(|id| apps.get(id).cloned()).collect())
+        let down = self.store_down.load(Ordering::SeqCst);
+        let failing = self.failing.lock().expect("lock").clone();
+        let stale = self.stale.lock().expect("lock").clone();
+        let mut answer = CatalogAnswer::default();
+        let mut seen = BTreeSet::new();
+        for id in ids.iter().filter(|id| seen.insert(**id)) {
+            let known = self.remembered.lock().expect("lock").contains(id);
+            match apps.get(id) {
+                Some(app) if stale.contains_key(id) => answer.found.push(self.page(app)),
+                _ if down || failing.contains(id) => answer.unresolved.push(*id),
+                found => {
+                    if !known {
+                        self.upstream_lookups.fetch_add(1, Ordering::SeqCst);
+                    }
+                    self.remembered.lock().expect("lock").insert(*id);
+                    match found {
+                        Some(app) => answer.found.push(self.page(app)),
+                        None => answer.missing.push(*id),
+                    }
+                }
+            }
+        }
+        let degraded = !answer.unresolved.is_empty() || answer.found.iter().any(|p| p.stale);
+        answer.failure = degraded.then(store_unreachable);
+        Ok(answer)
+    }
+
+    async fn cached_apps(&self, ids: &[AppId], _region: &Region) -> Result<CatalogAnswer> {
+        let apps = self.apps.lock().expect("lock");
+        let remembered = self.remembered.lock().expect("lock");
+        let mut answer = CatalogAnswer::default();
+        let mut seen = BTreeSet::new();
+        for id in ids.iter().filter(|id| seen.insert(**id)) {
+            match apps.get(id) {
+                _ if !remembered.contains(id) => answer.unresolved.push(*id),
+                Some(app) => answer.found.push(self.page(app)),
+                None => answer.missing.push(*id),
+            }
+        }
+        Ok(answer)
     }
 
     async fn search(&self, term: &str, _region: &Region, limit: usize) -> Result<Vec<SearchHit>> {

@@ -9,14 +9,17 @@
 //!
 //! # Found, missing, or not looked up
 //!
-//! The `Catalog` port can only say "here are the pages I have". This
-//! module keeps the three possible answers per app apart ([`AppLookup`]):
-//! a page was **found**; the store was asked and **has no page** for the
-//! app in that country; or the app could **not be looked up** because the
-//! source that would know failed. Only the second is ever remembered as
-//! "does not exist" by the cache above. [`SteamStore`]'s own
-//! `Catalog::apps` fails rather than leave an app out that it could not
-//! look up.
+//! This module keeps the three possible answers per app apart
+//! ([`AppLookup`], and [`steam_mcp_core::ports::CatalogAnswer`] through
+//! the `Catalog` port): a page was **found**; the store was asked and
+//! **has no page** for the app in that country; or the app could **not be
+//! looked up** because the source that would know failed. Only the second
+//! is ever remembered as "does not exist" by the cache above.
+//!
+//! A page that was found also says whether the app can be bought in the
+//! country ([`steam_mcp_core::model::Availability`]): the store lists
+//! games it does not sell everywhere, and games it no longer sells at
+//! all, and neither is a game without a price.
 
 mod appdetails;
 mod currency;
@@ -31,7 +34,7 @@ use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use steam_mcp_core::model::{FeaturedLists, Price, Region, SearchHit, StoreApp};
-use steam_mcp_core::ports::{Catalog, Clock, KeyValueCache};
+use steam_mcp_core::ports::{Catalog, CatalogAnswer, CatalogApp, Clock, KeyValueCache};
 use steam_mcp_core::{AppId, Error, Result};
 
 use crate::de;
@@ -76,10 +79,10 @@ const MAX_SEARCH_HITS: usize = 50;
 const MAX_FEATURED_APPS: usize = 200;
 
 /// What the store said about an app's availability in the requested
-/// country, beyond the page itself.
-///
-/// The page model has no field for this yet, so it travels next to the
-/// page ([`AppPage`]) and is kept with it in the cache.
+/// country, as raw flags. The page itself carries what they mean
+/// ([`steam_mcp_core::model::Availability`], see [`Availability::meaning`]);
+/// the flags travel next to the page ([`AppPage`]) and are kept with it in
+/// the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Availability {
     /// Steam's `visible`: whether the page is shown in the country.
@@ -91,6 +94,40 @@ pub struct Availability {
     /// app exists but is not offered in the country.
     #[serde(default)]
     pub restricted_in_country: bool,
+}
+
+impl Availability {
+    /// What the flags mean for someone who wants to buy the app: a
+    /// country restriction first (the app exists and is sold elsewhere),
+    /// then a hidden page (delisted or withdrawn), otherwise available.
+    /// A source that says nothing is taken to mean available.
+    pub fn meaning(&self) -> steam_mcp_core::model::Availability {
+        use steam_mcp_core::model::Availability as Meaning;
+        if self.restricted_in_country {
+            Meaning::NotSoldInCountry
+        } else if self.visible == Some(false) {
+            Meaning::Delisted
+        } else {
+            Meaning::Available
+        }
+    }
+
+    /// The flags that mean `meaning`, for pages from a source that only
+    /// reports the meaning.
+    pub fn of(meaning: steam_mcp_core::model::Availability) -> Self {
+        use steam_mcp_core::model::Availability as Meaning;
+        match meaning {
+            Meaning::Available => Availability::default(),
+            Meaning::NotSoldInCountry => Availability {
+                visible: None,
+                restricted_in_country: true,
+            },
+            Meaning::Delisted => Availability {
+                visible: Some(false),
+                restricted_in_country: false,
+            },
+        }
+    }
 }
 
 /// A store page together with what else the store said about it.
@@ -117,10 +154,9 @@ pub struct AppLookup {
     pub failure: Option<Error>,
 }
 
-/// A store that can tell "has no page" from "could not look it up".
-///
-/// The `Catalog` port cannot, so [`crate::CachedCatalog`] asks through
-/// this trait when its source offers it.
+/// A store that reports each page with the store's raw availability
+/// flags. [`crate::CachedCatalog`] asks through this trait when its
+/// source offers it, and keeps the flags with the page.
 #[async_trait]
 pub trait AppSource: Send + Sync {
     /// Looks up each of `ids` once. Fails as a whole only for requests
@@ -556,15 +592,25 @@ impl AppSource for SteamStore {
 
 #[async_trait]
 impl Catalog for SteamStore {
-    /// The pages of [`AppSource::lookup`]. Fails when any app could not be
-    /// looked up: through this port an app that is left out means "the
-    /// store has no page for it", and an outage must not read like that.
-    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+    /// [`AppSource::lookup`] as the port reports it. Every page was
+    /// fetched just now, so none is stale.
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer> {
         let lookup = self.lookup(ids, region).await?;
-        match lookup.failure {
-            Some(error) if !lookup.unresolved.is_empty() => Err(error),
-            _ => Ok(lookup.found.into_iter().map(|page| page.app).collect()),
-        }
+        let fetched_at = jiff::Timestamp::now().as_second();
+        Ok(CatalogAnswer {
+            found: lookup
+                .found
+                .into_iter()
+                .map(|page| CatalogApp {
+                    app: page.app,
+                    fetched_at,
+                    stale: false,
+                })
+                .collect(),
+            missing: lookup.missing,
+            unresolved: lookup.unresolved,
+            failure: lookup.failure,
+        })
     }
 
     async fn search(&self, term: &str, region: &Region, limit: usize) -> Result<Vec<SearchHit>> {

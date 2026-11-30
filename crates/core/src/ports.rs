@@ -8,7 +8,6 @@
 
 use async_trait::async_trait;
 
-use crate::Result;
 use crate::ids::{AppId, SteamId};
 use crate::memory::{
     Memory, MemoryFilter, MemoryId, MemoryPatch, NewMemory, RecommendationLogEntry, SavedMemory,
@@ -17,6 +16,7 @@ use crate::model::{
     AchievementProgress, FeaturedLists, OwnedGame, PlayerSummary, PriceHistory, Region, SearchHit,
     StoreApp, UnixSeconds, WishlistItem,
 };
+use crate::{Error, Result};
 
 /// Per-account data from the Steam Web API.
 ///
@@ -42,16 +42,129 @@ pub trait PlayerData: Send + Sync {
     async fn resolve_vanity(&self, name: &str) -> Result<Option<SteamId>>;
 }
 
+/// The store pages of an answer that are older copies, served because the
+/// store could not be reached: when each was fetched.
+pub type StalePages = std::collections::BTreeMap<AppId, UnixSeconds>;
+
+/// A store page as a [`Catalog`] has it: the page, how old it is, and
+/// whether it is an older copy standing in for one that could not be
+/// fetched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogApp {
+    pub app: StoreApp,
+    /// When the page was fetched from the store.
+    pub fetched_at: UnixSeconds,
+    /// The page is past its freshness. From [`Catalog::apps`] that means
+    /// the store could not be asked and this older copy is all there is;
+    /// its price has been removed when it is too old to quote. Whoever
+    /// shows such a page says how old it is and never presents its price
+    /// as current.
+    pub stale: bool,
+}
+
+/// What a [`Catalog`] knows about each app of a batch. Every requested id
+/// is in exactly one of the three lists; order is not guaranteed.
+#[derive(Debug, Default)]
+pub struct CatalogAnswer {
+    /// The store has a page.
+    pub found: Vec<CatalogApp>,
+    /// The store was asked and has no page for the app in this region: a
+    /// wrong id, or a game that was removed from the store.
+    pub missing: Vec<AppId>,
+    /// Not looked up: the store could not be asked and nothing usable is
+    /// cached. These apps may well exist; they are unknown, not absent.
+    pub unresolved: Vec<AppId>,
+    /// Why, when `unresolved` is not empty or stale pages were served.
+    pub failure: Option<Error>,
+}
+
+impl CatalogAnswer {
+    /// An answer in which nothing could be looked up, because of `failure`.
+    pub fn unresolved(ids: &[AppId], failure: Error) -> Self {
+        CatalogAnswer {
+            unresolved: ids.to_vec(),
+            failure: Some(failure),
+            ..CatalogAnswer::default()
+        }
+    }
+
+    /// The pages alone, for callers that have dealt with the rest.
+    pub fn into_apps(self) -> Vec<StoreApp> {
+        self.found.into_iter().map(|page| page.app).collect()
+    }
+}
+
+/// What a [`Catalog`] knows about one app.
+#[derive(Debug)]
+pub enum AppAnswer {
+    Found(Box<CatalogApp>),
+    /// The store has no page for this id.
+    Missing,
+    /// The store could not be asked; the app may exist.
+    Unresolved(Error),
+}
+
+impl AppAnswer {
+    /// The page, when the catalog has one. Use it where only a page is
+    /// of interest; to tell "no page" from "could not be looked up",
+    /// match on the answer.
+    pub fn found(self) -> Option<StoreApp> {
+        match self {
+            AppAnswer::Found(page) => Some(page.app),
+            AppAnswer::Missing | AppAnswer::Unresolved(_) => None,
+        }
+    }
+
+    /// True when the store was asked and has no page for the app.
+    pub fn is_missing(&self) -> bool {
+        matches!(self, AppAnswer::Missing)
+    }
+}
+
 /// Public store data.
+///
+/// The three things that can be true of an app are kept apart everywhere:
+/// it has a page, the store has no page for it, or it could not be looked
+/// up right now. Missing data is unknown, never negative.
 #[async_trait]
 pub trait Catalog: Send + Sync {
-    /// Details for many apps at once. Unknown or delisted ids are simply
-    /// absent from the result; order is not guaranteed.
-    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>>;
+    /// Details for many apps at once.
+    ///
+    /// An upstream failure is not an error of this call: the apps it hit
+    /// are reported in [`CatalogAnswer::unresolved`] with the reason in
+    /// [`CatalogAnswer::failure`], next to whatever could be answered.
+    /// `Err` is for requests that can never work (a malformed region) and
+    /// for cancellation.
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer>;
 
-    /// Details for one app, `Ok(None)` when it does not exist.
-    async fn app(&self, id: AppId, region: &Region) -> Result<Option<StoreApp>> {
-        Ok(self.apps(&[id], region).await?.into_iter().next())
+    /// Details for one app.
+    async fn app(&self, id: AppId, region: &Region) -> Result<AppAnswer> {
+        let mut answer = self.apps(&[id], region).await?;
+        Ok(match answer.found.pop() {
+            Some(page) => AppAnswer::Found(Box::new(page)),
+            None if answer.unresolved.is_empty() => AppAnswer::Missing,
+            None => AppAnswer::Unresolved(answer.failure.unwrap_or(Error::Upstream {
+                service: "Steam store",
+                status: None,
+                message: "the store could not be reached".to_owned(),
+            })),
+        })
+    }
+
+    /// What is already known about these apps, without any upstream
+    /// request: cheap enough to ask about a whole library.
+    ///
+    /// `found` holds every page in the cache, however old (`stale` says
+    /// which are past their freshness; prices too old to quote are
+    /// removed); `missing` the apps the store was asked about and had no
+    /// page for; `unresolved` the apps nothing is known about yet, with no
+    /// `failure`. A catalog without a cache knows nothing: that is the
+    /// default.
+    async fn cached_apps(&self, ids: &[AppId], _region: &Region) -> Result<CatalogAnswer> {
+        Ok(CatalogAnswer {
+            unresolved: ids.to_vec(),
+            ..CatalogAnswer::default()
+        })
     }
 
     /// Free-text store search, best match first.

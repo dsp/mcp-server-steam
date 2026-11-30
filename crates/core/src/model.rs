@@ -195,6 +195,29 @@ pub struct Release {
     pub early_access: bool,
 }
 
+/// Whether a store page can be bought from in the region it was asked for.
+///
+/// This is what the store said, not what a missing price suggests: a page
+/// without a price is "price unknown" unless the store also said why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    /// Listed in the region, or the source said nothing to the contrary.
+    #[default]
+    Available,
+    /// The app exists but the store does not sell it in this country.
+    NotSoldInCountry,
+    /// The page still exists but the store no longer shows it: delisted
+    /// or hidden. People who own the game keep it.
+    Delisted,
+}
+
+impl Availability {
+    pub fn is_available(&self) -> bool {
+        *self == Availability::Available
+    }
+}
+
 /// Everything we know about one store app in one region.
 ///
 /// Fields are optional or empty when the upstream did not provide them; the
@@ -206,8 +229,14 @@ pub struct StoreApp {
     pub kind: AppKind,
     pub short_description: Option<String>,
     pub is_free: bool,
-    /// `None` for free, unreleased or regionally unavailable apps.
+    /// `None` for free and unreleased apps, for apps that are not sold in
+    /// the region (see `availability`), and when the price is not known:
+    /// a price too old to quote is removed from a page that is served
+    /// while the store cannot be reached.
     pub price: Option<Price>,
+    /// Whether the store offers the app in this region.
+    #[serde(default)]
+    pub availability: Availability,
     pub release: Release,
     pub developers: Vec<String>,
     pub publishers: Vec<String>,

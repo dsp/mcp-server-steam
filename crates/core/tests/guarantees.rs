@@ -26,12 +26,12 @@ use steam_mcp_core::memory::{
 };
 use steam_mcp_core::model::{
     AchievementProgress, AppKind, DeckCompat, FeaturedLists, OwnedGame, PlayerSummary, Region,
-    ReviewSummary, SearchHit, StoreApp, UnixSeconds, WishlistItem,
+    ReviewSummary, SearchHit, UnixSeconds, WishlistItem,
 };
 use steam_mcp_core::output::{
     Confidence, DealRequest, Direction, RecommendRequest, RecommendationSource, Signal, Verdict,
 };
-use steam_mcp_core::ports::{Catalog, MemoryStore, PlayerData};
+use steam_mcp_core::ports::{Catalog, CatalogAnswer, MemoryStore, PlayerData};
 use steam_mcp_core::sales::{SaleWindow, Season, outlook};
 use steam_mcp_core::taste::TasteModel;
 use steam_mcp_core::testing::{FakeSteam, FixedClock, InMemoryMemoryStore, owned, store_app};
@@ -168,7 +168,7 @@ struct WatchedCatalog {
 
 #[async_trait]
 impl Catalog for WatchedCatalog {
-    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer> {
         self.regions.lock().unwrap().push(region.clone());
         self.inner.apps(ids, region).await
     }
@@ -983,7 +983,7 @@ async fn at_most_five_games_are_advised_on_at_once() {
 
     assert_eq!(steam_mcp_core::service::MAX_ADVICE_APPS, 5);
     let five = world.advisor.buy_advice(player(), &ids[..5]).await.unwrap();
-    assert_eq!(five.len(), 5);
+    assert_eq!(five.advice.len(), 5);
     let six = world.advisor.buy_advice(player(), &ids).await;
     assert!(matches!(six, Err(Error::InvalidInput(m)) if m.contains("at most 5")));
 }
@@ -1145,7 +1145,11 @@ async fn a_library_that_failed_to_load_is_not_an_empty_library() {
     assert_plain_words(&view.caveats);
 
     // Buy advice answers, and leads with what it could not check.
-    let owned_game = &advisor.buy_advice(player(), &[AppId(1)]).await.unwrap()[0];
+    let owned_game = &advisor
+        .buy_advice(player(), &[AppId(1)])
+        .await
+        .unwrap()
+        .advice[0];
     assert_ne!(owned_game.verdict, Verdict::BuyNow);
     assert!(
         owned_game.missing[0].starts_with("Ownership could not be checked"),

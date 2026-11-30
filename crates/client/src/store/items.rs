@@ -229,8 +229,8 @@ impl StoreItem {
                 .is_some_and(|name| !text::name(name).is_empty())
     }
 
-    /// What the entry says about the app in the requested country. Kept
-    /// next to the page because the page model has no place for it yet.
+    /// What the entry says about the app in the requested country, as
+    /// raw flags.
     pub(super) fn availability(&self) -> Availability {
         Availability {
             visible: self.visible,
@@ -261,6 +261,7 @@ impl StoreItem {
             _ => None,
         };
         let tags = self.tag_names(tag_names);
+        let availability = self.availability().meaning();
         let (developers, publishers, short_description) = match self.basic_info {
             Some(info) => (
                 names(info.developers),
@@ -285,6 +286,7 @@ impl StoreItem {
             short_description,
             is_free: self.is_free,
             price,
+            availability,
             release: Release {
                 date: release
                     .and_then(|release| release.steam_release_date)

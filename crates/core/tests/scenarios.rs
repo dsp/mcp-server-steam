@@ -404,7 +404,10 @@ async fn a_private_library_still_gets_review_and_price_based_advice() {
 
     let advice = world.advice(50).await;
 
-    assert_eq!(advice.verdict, Verdict::BuyNow);
+    // Good reviews at a record low are a reason to look, not a reason to
+    // buy: "buy now" needs evidence that this player will like the game,
+    // and nothing is known about the player. (This used to be BuyNow.)
+    assert_eq!(advice.verdict, Verdict::Consider);
     assert_eq!(
         advice.confidence,
         Confidence::Low,
@@ -424,7 +427,10 @@ async fn a_private_library_still_gets_review_and_price_based_advice() {
     );
     assert_eq!(
         advice.missing,
-        ["Play history: your Steam library is private, so the taste fit could not be judged."]
+        [
+            "Ownership could not be checked: your Steam library is private, so you may already own this game.",
+            "Play history: your Steam library is private, so the taste fit could not be judged."
+        ]
     );
 }
 
@@ -662,10 +668,12 @@ async fn not_interested_hides_one_game_and_says_nothing_about_its_kind() {
 async fn a_temporary_rule_stops_applying_when_it_expires() {
     let mut verified = store_app(10, "Deck Souls", SOULS);
     verified.deck = Some(steam_mcp_core::model::DeckCompat::Verified);
-    let world = Script::souls_fan()
-        .store(verified)
-        .store(store_app(11, "Desktop Souls", SOULS))
-        .start();
+    // Valve rated this one as not working on the Deck. (A game without a
+    // rating used to be excluded here as well; a missing fact no longer
+    // decides anything, see `an_unrated_game_is_not_ruled_out_by_a_deck_rule`.)
+    let mut desktop = store_app(11, "Desktop Souls", SOULS);
+    desktop.deck = Some(steam_mcp_core::model::DeckCompat::Unsupported);
+    let world = Script::souls_fan().store(verified).store(desktop).start();
     let saved = world
         .advisor
         .remember(
@@ -687,8 +695,9 @@ async fn a_temporary_rule_stops_applying_when_it_expires() {
     assert_eq!(travelling.excluded[0].name, "Desktop Souls");
     assert_eq!(travelling.excluded[0].memory_id, Some(saved.memory.id));
     assert!(
-        travelling.excluded[0].reason.contains("unknown"),
-        "not claimed to be unsupported"
+        travelling.excluded[0].reason.contains("Unsupported"),
+        "{}",
+        travelling.excluded[0].reason
     );
 
     world.clock.advance(31 * DAY);

@@ -605,8 +605,16 @@ async fn a_failed_metadata_batch_costs_those_games_only() {
     assert!(
         set.caveats
             .iter()
-            .any(|c| c.starts_with("Store data could not be loaded for some games")),
+            .any(|c| c.starts_with("Store pages could not be loaded for some games")),
         "{:?}",
+        set.caveats
+    );
+    assert!(set.degraded, "a partial answer says that it is one");
+    assert!(
+        set.caveats
+            .iter()
+            .all(|c| !c.contains("503") && !c.contains("service unavailable")),
+        "transport details stay in the log: {:?}",
         set.caveats
     );
     assert!(!set.coverage.complete);
@@ -631,7 +639,7 @@ async fn missing_taste_evidence_is_listed_with_the_advice() {
         advice
             .missing
             .iter()
-            .any(|m| m.starts_with("Store data could not be loaded for some games")),
+            .any(|m| m.starts_with("Store pages could not be loaded for some games")),
         "{:?}",
         advice.missing
     );
@@ -694,14 +702,16 @@ async fn a_store_that_is_down_entirely_fails_what_is_about_the_store() {
         .await;
     assert!(matches!(profile, Err(Error::Upstream { .. })));
 
-    // Recommendations come back empty and say why, which the caller can relay.
-    let set = world.recommend(&RecommendRequest::default()).await;
-    assert!(set.items.is_empty());
-    assert!(
-        set.caveats
-            .iter()
-            .any(|c| c.starts_with("Store data could not be loaded"))
-    );
+    // Recommendations and deals have candidates and not one store page:
+    // that is an outage to report, not "nothing to recommend". (This
+    // used to be an empty success with a caveat, which callers took for
+    // a real answer.)
+    let set = advisor
+        .recommend(player(), &RecommendRequest::default(), &NoProgress)
+        .await;
+    assert!(matches!(set, Err(Error::Upstream { .. })), "{set:?}");
+    let deals = advisor.deals(player(), &DealRequest::default()).await;
+    assert!(matches!(deals, Err(Error::Upstream { .. })), "{deals:?}");
 
     // Search still returns names and prices from the search index.
     let hits = advisor
@@ -1097,7 +1107,8 @@ async fn buy_advice_validates_what_it_is_asked_about() {
 
     assert!(invalid(advisor.buy_advice(player(), &[]).await).contains("no app ids"));
     let too_many: Vec<AppId> = (1..=MAX_ADVICE_APPS as u32 + 1).map(AppId).collect();
-    assert!(invalid(advisor.buy_advice(player(), &too_many).await).contains("at most 10"));
+    assert!(invalid(advisor.buy_advice(player(), &too_many).await).contains("at most 5"));
+    assert_eq!(MAX_ADVICE_APPS, 5, "the limit the tool schema promises");
 
     let unknown = advisor.buy_advice(player(), &[AppId(50), AppId(999)]).await;
     assert!(matches!(unknown, Err(Error::NotFound(what)) if what == "app 999"));
@@ -1131,7 +1142,15 @@ async fn expansions_are_judged_against_the_base_game() {
         factors.iter().any(|f| f.detail == sentence)
     };
     assert!(says(0, "This is DLC for a game you own."));
-    assert!(says(1, "This is DLC and you do not own the base game."));
+    assert!(says(
+        1,
+        "This is DLC and you do not own the base game it needs, so it is at most worth considering together with the base game."
+    ));
+    // The sentence is acted on: the same expansion at the same price is
+    // a purchase for the owner of the base game and at most a maybe for
+    // everyone else.
+    assert_eq!(advice[0].verdict, Verdict::BuyNow, "{:#?}", advice[0]);
+    assert_eq!(advice[1].verdict, Verdict::Consider, "{:#?}", advice[1]);
 
     // With a private library, owning the base game is unknown, not denied.
     world.steam.make_private(player());

@@ -1,16 +1,28 @@
 //! Which address a request is counted under by the rate limits.
 //!
 //! By default it is the address of the TCP peer. Behind a reverse proxy
-//! that peer is the proxy for every request, so all callers would share
-//! one quota. The operator can then name the header in which the proxy
-//! reports the caller (`--client-ip-header`).
+//! that peer is the proxy for every request, so all callers share one
+//! quota. The operator can then name the header in which the proxy reports
+//! the caller (`--client-ip-header`).
 //!
-//! Such a header is only as trustworthy as the proxy that writes it. A
-//! proxy appends the address it saw to whatever the client sent, so only
-//! the right-most entry is the proxy's own statement; everything to its
-//! left is client-controlled and is ignored. Never set the option when
-//! clients can reach the server without passing the proxy: they could then
-//! choose their own address and escape the limits.
+//! Such a header is only as trustworthy as the proxies that write it. Each
+//! proxy appends the address it saw to whatever arrived, so entries are
+//! counted from the right: the last one is the statement of the proxy next
+//! to this server, the one before it the statement of the proxy in front
+//! of that one, and so on. `--client-ip-hops` says how many proxies the
+//! operator runs in a row (1 unless there is a CDN in front of the proxy),
+//! and that entry is used. Everything further left is client-controlled
+//! and ignored.
+//!
+//! - A header with fewer entries than hops came in without passing every
+//!   proxy. Its last entry is used: it is the one statement that is known
+//!   to come from the operator's own proxy.
+//! - A missing header, or a chosen entry that is not an address, means no
+//!   proxy vouched for anyone, and the peer address is used.
+//!
+//! Never set the option when clients can reach the server, or an inner
+//! proxy, without passing the proxies in front: they could then choose
+//! their own address and escape the limits.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -39,35 +51,90 @@ impl ClientIp {
     }
 }
 
+/// What a caller is counted under by limits and caps: an IPv4 address, or
+/// the /56 of an IPv6 address. IPv4-mapped IPv6 addresses count as their
+/// IPv4 address.
+///
+/// A /56 is what an internet provider commonly delegates to one home
+/// line, and one subscriber controls every address in it: counting per
+/// address, or per /64, would hand such a caller 256 identities or more.
+/// Larger sites that get a /48 still count as 256 callers; that is the
+/// price of not lumping neighbours together at providers that delegate
+/// less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CallerKey {
+    V4([u8; 4]),
+    V6Prefix([u8; 7]),
+}
+
+impl From<IpAddr> for CallerKey {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => CallerKey::V4(v4.octets()),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => CallerKey::V4(v4.octets()),
+                None => {
+                    let mut prefix = [0u8; 7];
+                    prefix.copy_from_slice(&v6.octets()[..7]);
+                    CallerKey::V6Prefix(prefix)
+                }
+            },
+        }
+    }
+}
+
 /// Where the client address comes from.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientIpSource {
     /// The header a trusted reverse proxy reports the caller in; `None`
     /// to use the TCP peer.
     pub header: Option<HeaderName>,
+    /// Which entry of the header counts, from the right: the number of
+    /// trusted proxies in a row. `1` is the last entry; `0` is read as 1.
+    pub hops: usize,
+}
+
+impl Default for ClientIpSource {
+    fn default() -> Self {
+        ClientIpSource {
+            header: None,
+            hops: 1,
+        }
+    }
 }
 
 impl ClientIpSource {
+    /// Whether requests of different callers are attributed to different
+    /// addresses. Without a header every request behind a proxy counts as
+    /// the proxy, and limits per address are limits for everybody.
+    pub fn tells_callers_apart(&self) -> bool {
+        self.header.is_some()
+    }
+
     /// The address to attribute a request to.
-    ///
-    /// With a header configured, the right-most address in it wins. When
-    /// the header is missing or its last entry is not an address, the
-    /// proxy did not vouch for anyone and the peer address is used.
     pub(crate) fn resolve(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> IpAddr {
         self.header
             .as_ref()
-            .and_then(|name| right_most_address(headers, name))
+            .and_then(|name| vouched_address(headers, name, self.hops.max(1)))
             .or(peer)
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
     }
 }
 
-/// The last entry of a comma-separated address list, taking the last
-/// header line when the header is repeated.
-fn right_most_address(headers: &HeaderMap, name: &HeaderName) -> Option<IpAddr> {
-    let last_line = headers.get_all(name).iter().next_back()?.to_str().ok()?;
-    let entry = last_line.rsplit(',').next()?.trim();
-    parse_address(entry)
+/// The entry `hops` from the right of the address list in header `name`,
+/// or the last entry when the list is shorter. A repeated header is one
+/// list, in the order of its lines.
+fn vouched_address(headers: &HeaderMap, name: &HeaderName, hops: usize) -> Option<IpAddr> {
+    let mut entries: Vec<&str> = Vec::new();
+    for line in headers.get_all(name) {
+        entries.extend(line.to_str().ok()?.split(',').map(str::trim));
+    }
+    let chosen = if entries.len() >= hops {
+        entries.get(entries.len() - hops)
+    } else {
+        entries.last()
+    };
+    chosen.copied().and_then(parse_address)
 }
 
 /// An address as proxies write it: bare, `[v6]`, or with a port.
@@ -118,9 +185,10 @@ mod tests {
         headers
     }
 
-    fn source() -> ClientIpSource {
+    fn source(hops: usize) -> ClientIpSource {
         ClientIpSource {
             header: Some(HeaderName::from_static("x-forwarded-for")),
+            hops,
         }
     }
 
@@ -132,6 +200,8 @@ mod tests {
     fn the_peer_is_used_unless_a_header_is_configured() {
         let headers = forwarded(&["198.51.100.7"]);
         let default = ClientIpSource::default();
+        assert!(!default.tells_callers_apart());
+        assert!(source(1).tells_callers_apart());
         assert_eq!(default.resolve(&headers, Some(PEER)), PEER);
         assert_eq!(
             default.resolve(&headers, None),
@@ -141,7 +211,7 @@ mod tests {
 
     #[test]
     fn the_right_most_entry_is_the_one_the_proxy_wrote() {
-        let source = source();
+        let source = source(1);
         let cases: [(&[&str], &str); 7] = [
             (&["198.51.100.7"], "198.51.100.7"),
             // A client can prepend whatever it likes.
@@ -159,11 +229,48 @@ mod tests {
                 "{lines:?}"
             );
         }
+        // Zero hops is not "trust nothing in particular": it is one.
+        let zero = self::source(0);
+        assert_eq!(
+            zero.resolve(&forwarded(&["127.0.0.1, 198.51.100.7"]), Some(PEER)),
+            ip("198.51.100.7")
+        );
+    }
+
+    #[test]
+    fn with_more_proxies_in_a_row_the_entry_of_the_outermost_one_counts() {
+        // client -> CDN -> proxy -> server: the CDN appended the client,
+        // the proxy appended the CDN.
+        let two = source(2);
+        let cases: [(&[&str], &str); 5] = [
+            (&["198.51.100.7, 192.0.2.10"], "198.51.100.7"),
+            // What the client sent itself is further left and ignored.
+            (&["127.0.0.1, 198.51.100.7, 192.0.2.10"], "198.51.100.7"),
+            (&["127.0.0.1", "198.51.100.7", "192.0.2.10"], "198.51.100.7"),
+            (&["127.0.0.1, 198.51.100.7", "192.0.2.10"], "198.51.100.7"),
+            // A request that skipped the CDN: only the proxy's statement
+            // exists, and it is the one that is used.
+            (&["203.0.113.9"], "203.0.113.9"),
+        ];
+        for (lines, expected) in cases {
+            assert_eq!(
+                two.resolve(&forwarded(lines), Some(PEER)),
+                ip(expected),
+                "{lines:?}"
+            );
+        }
+        let three = source(3);
+        assert_eq!(
+            three.resolve(
+                &forwarded(&["9.9.9.9, 198.51.100.7, 192.0.2.10, 192.0.2.20"]),
+                None
+            ),
+            ip("198.51.100.7")
+        );
     }
 
     #[test]
     fn a_missing_or_malformed_header_falls_back_to_the_peer() {
-        let source = source();
         let cases: [&[&str]; 5] = [
             &[],
             &[""],
@@ -173,10 +280,23 @@ mod tests {
         ];
         for lines in cases {
             assert_eq!(
-                source.resolve(&forwarded(lines), Some(PEER)),
+                source(1).resolve(&forwarded(lines), Some(PEER)),
                 PEER,
                 "{lines:?}"
             );
         }
+        // The chosen entry has to be an address; a neighbour is not taken
+        // in its place.
+        assert_eq!(
+            source(2).resolve(&forwarded(&["unknown, 192.0.2.10"]), Some(PEER)),
+            PEER
+        );
+        // A header line that is not text invalidates the whole list.
+        let mut headers = forwarded(&["198.51.100.7"]);
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff").expect("opaque bytes are a header value"),
+        );
+        assert_eq!(source(1).resolve(&headers, Some(PEER)), PEER);
     }
 }

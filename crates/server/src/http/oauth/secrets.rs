@@ -27,6 +27,14 @@ pub(crate) fn random_secret(prefix: &str) -> Result<String, RandomUnavailable> {
     Ok(secret)
 }
 
+/// Whether `text` has the shape of a secret from [`random_secret`] with
+/// this prefix. Anything else cannot be one and is refused without a
+/// lookup, which keeps guesses and garbage cheap.
+pub(crate) fn is_secret_shaped(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix)
+        .is_some_and(|random| random.len() == 43 && random.bytes().all(is_base64url))
+}
+
 /// A random identifier that is not itself a credential: 192 bits, 32
 /// base64url characters.
 pub(crate) fn random_id() -> Result<String, RandomUnavailable> {
@@ -40,7 +48,7 @@ pub(crate) fn is_random_id(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(is_base64url)
 }
 
-fn is_base64url(byte: u8) -> bool {
+pub(crate) fn is_base64url(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
 }
 
@@ -101,6 +109,22 @@ mod tests {
             assert_eq!(random.len(), 43, "256 bits");
             assert!(random.bytes().all(is_base64url), "{secret}");
         }
+    }
+
+    #[test]
+    fn secrets_have_a_checkable_shape() {
+        let secret = random_secret("smcp_at_").expect("random");
+        assert!(is_secret_shaped(&secret, "smcp_at_"));
+        assert!(!is_secret_shaped(&secret, "smcp_rt_"), "another kind");
+        assert!(!is_secret_shaped(&secret[..50], "smcp_at_"));
+        assert!(!is_secret_shaped(&format!("{secret}A"), "smcp_at_"));
+        assert!(!is_secret_shaped(
+            &secret.replace("smcp_at_", "SMCP_AT_"),
+            "smcp_at_"
+        ));
+        let odd = format!("smcp_at_{}", "+".repeat(43));
+        assert!(!is_secret_shaped(&odd, "smcp_at_"));
+        assert!(!is_secret_shaped("", "smcp_at_"));
     }
 
     #[test]

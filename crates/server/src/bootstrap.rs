@@ -120,10 +120,13 @@ pub struct Backend {
 
 impl Backend {
     /// The authorization server of `--auth oauth` on this backend.
+    /// `callers_are_told_apart` says whether the address a request is
+    /// counted under identifies its caller (a proxy reports it).
     pub fn oauth_server(
         &self,
         public_url: PublicUrl,
         policy: LoginPolicy,
+        callers_are_told_apart: bool,
     ) -> anyhow::Result<Arc<OAuthServer>> {
         let steam_login_endpoint = match &self.openid_endpoint {
             Some(endpoint) => endpoint.clone(),
@@ -144,6 +147,7 @@ impl Backend {
             steam_login_endpoint,
             metadata_fetcher,
             limits: self.oauth_limits.unwrap_or_default(),
+            callers_are_told_apart,
         };
         Ok(OAuthServer::new(parts)?)
     }
@@ -546,6 +550,7 @@ mod tests {
             allow_unauthenticated_remote: false,
             request_timeout: Duration::from_secs(1),
             client_ip_header: None,
+            client_ip_hops: 1,
             max_connections: 1,
         })
     }

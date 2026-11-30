@@ -303,7 +303,9 @@ pub fn form_body(pairs: &[(&str, &str)]) -> String {
 /// A user's browser: keeps cookies, never follows a redirect by itself.
 pub struct Browser {
     http: reqwest::Client,
-    cookies: Mutex<BTreeMap<String, String>>,
+    /// In the order they were set, which is the order browsers send them
+    /// in (RFC 6265, section 5.4).
+    cookies: Mutex<Vec<(String, String)>>,
 }
 
 impl Default for Browser {
@@ -321,23 +323,25 @@ impl Browser {
                 .timeout(PATIENCE)
                 .build()
                 .expect("http client"),
-            cookies: Mutex::new(BTreeMap::new()),
+            cookies: Mutex::new(Vec::new()),
         }
     }
 
+    /// The cookies by name.
     pub fn cookies(&self) -> BTreeMap<String, String> {
-        self.cookies.lock().expect("lock").clone()
+        self.cookies.lock().expect("lock").iter().cloned().collect()
     }
 
     pub fn set_cookie(&self, name: &str, value: &str) {
-        self.cookies
-            .lock()
-            .expect("lock")
-            .insert(name.to_owned(), value.to_owned());
+        let mut cookies = self.cookies.lock().expect("lock");
+        match cookies.iter_mut().find(|(known, _)| known == name) {
+            Some((_, known)) => value.clone_into(known),
+            None => cookies.push((name.to_owned(), value.to_owned())),
+        }
     }
 
     fn with_cookies(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let cookies = self.cookies();
+        let cookies = self.cookies.lock().expect("lock");
         if cookies.is_empty() {
             return builder;
         }
@@ -350,15 +354,17 @@ impl Browser {
     }
 
     fn remember(&self, response: &Response) {
-        let mut cookies = self.cookies.lock().expect("lock");
         for line in response.headers().get_all(header::SET_COOKIE) {
             let line = line.to_str().expect("cookie text");
             let (pair, attributes) = line.split_once(';').unwrap_or((line, ""));
             let (name, value) = pair.split_once('=').expect("name=value");
             if value.is_empty() || attributes.contains("Max-Age=0") {
-                cookies.remove(name);
+                self.cookies
+                    .lock()
+                    .expect("lock")
+                    .retain(|(known, _)| known != name);
             } else {
-                cookies.insert(name.to_owned(), value.to_owned());
+                self.set_cookie(name, value);
             }
         }
     }

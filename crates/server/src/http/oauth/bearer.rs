@@ -13,7 +13,15 @@
 //!
 //! Anything else is answered here, before the request reaches the MCP
 //! service, so a rejected request costs one indexed lookup at most and no
-//! call to Steam.
+//! call to Steam. Something that does not even have the shape of a token
+//! costs no lookup.
+//!
+//! Invalid tokens are counted per caller address, and a caller that keeps
+//! sending them gets `429` for them instead of `401`. A token that is
+//! valid is never refused for that: the token is checked first, and only
+//! failures meet the limiter. Otherwise anybody who shares an address
+//! with a user (and behind a proxy that does not report callers, that is
+//! everybody) could lock that user out with twenty junk requests a minute.
 
 use std::net::IpAddr;
 
@@ -21,13 +29,12 @@ use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use steam_mcp_storage::{SecretHash, TokenKind};
 
+use super::secrets::is_secret_shaped;
+use super::token::ACCESS_PREFIX;
 use super::urls::ServerUrls;
 use super::{OAuthServer, SCOPE_STEAM, has_scope};
 use crate::http::auth::presented_bearer;
 use crate::identity::AuthedUser;
-
-/// Longest token looked up. Real ones are 51 bytes.
-const MAX_TOKEN_BYTES: usize = 256;
 
 /// The `WWW-Authenticate` values, built once from the configured URLs.
 pub(crate) struct Challenges {
@@ -86,30 +93,31 @@ impl OAuthServer {
                  WWW-Authenticate header.",
             ));
         };
-        // A caller that keeps presenting bad tokens is not looked up any
-        // more until its window ends.
-        if let Some(limited) = self.failed_bearer_limit.is_exhausted(caller) {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                [(
-                    header::RETRY_AFTER,
-                    HeaderValue::from(limited.retry_after_seconds),
-                )],
-                "Too Many Requests: too many invalid tokens from this address.",
-            )
-                .into_response());
-        }
+        // The limiter is only ever asked about a token that failed.
         let invalid = |reason: &'static str| {
-            let _ = self.failed_bearer_limit.hit(caller);
             tracing::debug!(reason, "rejected a bearer token");
-            challenge(
-                StatusCode::UNAUTHORIZED,
-                &self.challenges.invalid,
-                "Unauthorized: the access token is not valid for this server.",
-            )
+            match self.failed_bearer_limit.hit(caller) {
+                Ok(()) => challenge(
+                    StatusCode::UNAUTHORIZED,
+                    &self.challenges.invalid,
+                    "Unauthorized: the access token is not valid for this server.",
+                ),
+                Err(limited) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [
+                        (
+                            header::RETRY_AFTER,
+                            HeaderValue::from(limited.retry_after_seconds),
+                        ),
+                        (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    ],
+                    "Too Many Requests: too many invalid tokens from this address.",
+                )
+                    .into_response(),
+            }
         };
-        if token.len() > MAX_TOKEN_BYTES {
-            return Err(invalid("too long to be a token"));
+        if !is_secret_shaped(token, ACCESS_PREFIX) {
+            return Err(invalid("not shaped like an access token"));
         }
         let record = match self
             .store

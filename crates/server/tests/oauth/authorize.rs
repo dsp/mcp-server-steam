@@ -5,26 +5,40 @@ use serde_json::json;
 use steam_mcp_core::testing::test_user;
 
 use crate::support::{
-    AuthRequest, Browser, Harness, WEB_REDIRECT, base_of, handoff, header_text, json_body,
-    location, oauth_error, page, query_of,
+    AuthRequest, Browser, Harness, WEB_REDIRECT, handoff, header_text, json_body, location,
+    oauth_error, page, query_of,
 };
 
-/// The error a request is sent back to the client with.
-async fn client_error(harness: &Harness, request: &AuthRequest) -> (String, Option<String>) {
+/// The page a request that the application got wrong is answered with.
+/// Nobody has acted yet, so the browser is sent nowhere.
+async fn refusal_page(harness: &Harness, request: &AuthRequest) -> String {
     let browser = Browser::new();
     let response = harness.authorize(&browser, request).await;
-    assert_eq!(response.status(), StatusCode::FOUND, "{:?}", request.params);
     assert!(
         browser.cookies().is_empty(),
         "no sign-in was started, so no cookie is set"
     );
-    let target = location(&response);
-    assert_eq!(base_of(&target), base_of(&request.redirect_uri));
-    let answer = query_of(&target);
-    assert_eq!(answer["iss"], harness.issuer);
-    assert!(!answer.contains_key("code"));
-    assert!(answer.contains_key("error_description"));
-    (answer["error"].clone(), answer.get("state").cloned())
+    // `page` asserts that there is no Location header.
+    let (status, html) = page(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{:?}", request.params);
+    assert!(
+        html.contains("The application sent a request this server does not accept."),
+        "{html}"
+    );
+    assert!(html.contains("Nothing was shared with it."), "{html}");
+    html
+}
+
+/// Where the client is sent when the user cancels at Steam.
+async fn cancelled_at_steam(harness: &Harness, request: &AuthRequest) -> String {
+    let browser = Browser::new();
+    let return_to = harness.begin(&browser, request).await;
+    let response = browser
+        .get(&harness.local(&format!("{return_to}&openid.mode=cancel")))
+        .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(browser.cookies().is_empty(), "the cookie is cleared");
+    location(&response)
 }
 
 #[tokio::test]
@@ -175,107 +189,104 @@ async fn requests_that_cannot_be_trusted_are_answered_with_a_page_not_a_redirect
 }
 
 #[tokio::test]
-async fn other_mistakes_are_reported_to_the_client() {
+async fn other_mistakes_are_shown_to_the_user_and_nobody_is_redirected() {
     let harness = Harness::start(&["--oauth-public"]).await;
     let good = harness.web_client().await;
     let resource = harness.resource();
 
+    let pkce = "PKCE is required";
+    let challenge = "code_challenge must be the base64url SHA-256";
+    let other_resource = "does not name this server&#x27;s MCP endpoint";
+    let scopes = "Supported scopes: steam, offline_access.";
     let cases = [
         // PKCE with S256 is mandatory.
-        ("invalid_request", good.clone().without("code_challenge")),
+        (challenge, good.clone().without("code_challenge")),
+        (pkce, good.clone().without("code_challenge_method")),
+        (pkce, good.clone().with("code_challenge_method", "plain")),
         (
-            "invalid_request",
-            good.clone().without("code_challenge_method"),
-        ),
-        (
-            "invalid_request",
-            good.clone().with("code_challenge_method", "plain"),
-        ),
-        (
-            "invalid_request",
+            pkce,
             good.clone()
                 .with("code_challenge", &good.verifier)
                 .with("code_challenge_method", "plain"),
         ),
+        (challenge, good.clone().with("code_challenge", "too-short")),
         (
-            "invalid_request",
-            good.clone().with("code_challenge", "too-short"),
-        ),
-        (
-            "invalid_request",
+            challenge,
             good.clone().with("code_challenge", &"a".repeat(44)),
         ),
         (
-            "invalid_request",
+            challenge,
             good.clone().with("code_challenge", &"=".repeat(43)),
         ),
         (
-            "invalid_request",
+            challenge,
             good.clone().with_another("code_challenge", &"a".repeat(43)),
         ),
         // Only the code flow.
-        ("invalid_request", good.clone().without("response_type")),
         (
-            "unsupported_response_type",
+            "response_type is missing.",
+            good.clone().without("response_type"),
+        ),
+        (
+            "Only response_type=code is supported.",
             good.clone().with("response_type", "token"),
         ),
         (
-            "unsupported_response_type",
+            "Only response_type=code is supported.",
             good.clone().with("response_type", "code id_token"),
         ),
         (
-            "invalid_request",
+            "response_type is repeated.",
             good.clone().with_another("response_type", "code"),
         ),
         // The token has to be asked for this server's MCP endpoint (RFC 8707).
-        ("invalid_target", good.clone().without("resource")),
         (
-            "invalid_target",
+            "The resource parameter is required",
+            good.clone().without("resource"),
+        ),
+        (
+            other_resource,
             good.clone().with("resource", "https://other.example/mcp"),
         ),
         (
-            "invalid_target",
+            other_resource,
             good.clone().with("resource", &harness.issuer),
         ),
         (
-            "invalid_target",
+            other_resource,
             good.clone().with("resource", &format!("{resource}/extra")),
         ),
         (
-            "invalid_target",
+            other_resource,
             good.clone().with("resource", &format!("{resource}?x=1")),
         ),
         (
-            "invalid_target",
+            other_resource,
             good.clone().with_another("resource", &resource),
         ),
         // Scopes this server does not have.
-        ("invalid_scope", good.clone().with("scope", "admin")),
-        ("invalid_scope", good.clone().with("scope", "steam admin")),
-        ("invalid_scope", good.clone().with_another("scope", "steam")),
+        (scopes, good.clone().with("scope", "admin")),
+        (scopes, good.clone().with("scope", "steam admin")),
+        (scopes, good.clone().with_another("scope", "steam")),
+        // A state that could not be carried.
+        (
+            "state is repeated or too long.",
+            good.clone().with("state", &"s".repeat(1_025)),
+        ),
+        (
+            "state is repeated or too long.",
+            good.clone().with_another("state", "second"),
+        ),
     ];
     for (expected, request) in cases {
-        let (error, state) = client_error(&harness, &request).await;
-        assert_eq!(error, expected, "{:?}", request.params);
-        assert_eq!(
-            state.as_deref(),
-            Some("state-1"),
-            "state is echoed with errors"
-        );
+        let html = refusal_page(&harness, &request).await;
+        assert!(html.contains(expected), "{:?}: {html}", request.params);
+        // Nothing of the request is on the page, and nothing on it leads
+        // to the client.
+        assert!(!html.contains("state-1"), "{html}");
+        assert!(!html.contains("claude.ai"), "{html}");
+        assert!(!html.contains("href="), "{html}");
     }
-    // A state that cannot be echoed is not.
-    for request in [
-        good.clone().with("state", &"s".repeat(1_025)),
-        good.clone().with_another("state", "second"),
-    ] {
-        let (error, state) = client_error(&harness, &request).await;
-        assert_eq!(error, "invalid_request");
-        assert_eq!(state, None);
-    }
-    // And a request without one gets none back.
-    let (error, state) =
-        client_error(&harness, &good.clone().without("state").without("resource")).await;
-    assert_eq!((error.as_str(), state), ("invalid_target", None));
 
     // What a careful client may vary: a trailing slash on the resource,
     // no scope at all, `offline_access` next to `steam`.
@@ -315,10 +326,57 @@ async fn state_comes_back_exactly_as_it_was_sent() {
     assert_eq!(answer["state"], odd);
     assert!(!answer.contains_key("code"));
 
-    // With an error from `/authorize`.
-    let (error, state) = client_error(&harness, &request.clone().with("scope", "admin")).await;
-    assert_eq!(error, "invalid_scope");
-    assert_eq!(state.as_deref(), Some(odd));
+    // With an error from Steam: the user cancelled there.
+    let answer = query_of(&cancelled_at_steam(&harness, &request).await);
+    assert_eq!(answer["error"], "access_denied");
+    assert_eq!(answer["state"], odd);
+    assert_eq!(answer["iss"], harness.issuer);
+    assert!(!answer.contains_key("code"));
+
+    // A request without a state gets none back.
+    let answer = query_of(&cancelled_at_steam(&harness, &request.clone().without("state")).await);
+    assert_eq!(answer["error"], "access_denied");
+    assert!(!answer.contains_key("state"));
+}
+
+#[tokio::test]
+async fn a_registered_address_is_not_a_way_to_forward_visitors() {
+    // Anybody can register a client with any redirect URI. A link to
+    // `/authorize` that names it must not take whoever opens it there
+    // (or into an app on their device) without them doing anything.
+    let harness = Harness::start(&["--allowed-steam-id", &test_user().to_string()]).await;
+    for target in [
+        "https://evil.example/steam-login",
+        "com.epicgames.launcher://apps/x?action=launch",
+    ] {
+        let client_id = harness.register("x", &[target]).await;
+        let bare = harness.url(&format!(
+            "/authorize?{}",
+            crate::support::form_body(&[("client_id", &client_id), ("redirect_uri", target)])
+        ));
+        let response = Browser::new().get(&bare).await;
+        assert!(header_text(&response, "set-cookie").is_none());
+        // `page` asserts that there is no Location header.
+        let (status, html) = page(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{target}");
+        assert!(!html.contains("evil.example"), "{html}");
+        assert!(!html.contains("epicgames"), "{html}");
+        assert!(!html.contains("http-equiv"), "{html}");
+
+        // Every other way of getting the request wrong ends the same way.
+        let request = AuthRequest::new(&harness, &client_id, target);
+        for broken in [
+            request.clone().with("response_type", "token"),
+            request.clone().with("scope", "admin"),
+            request.clone().without("code_challenge"),
+            request
+                .clone()
+                .with("resource", "https://other.example/mcp"),
+        ] {
+            refusal_page(&harness, &broken).await;
+        }
+    }
+    assert_eq!(harness.steam().confirmations(), 0);
 }
 
 #[tokio::test]
@@ -356,10 +414,12 @@ async fn hostile_text_is_neither_markup_nor_a_header() {
     let lowered = consent.html.to_ascii_lowercase();
     assert!(!lowered.contains("<script"), "{}", consent.html);
     assert!(!lowered.contains("<img"), "{}", consent.html);
+    // What is left of the name is letters, digits and spaces, in quotes.
     assert!(
-        consent
-            .html
-            .contains("&lt;script&gt;alert(1)&lt;/script&gt;&quot;&gt;&lt;img src=x"),
+        consent.html.contains(
+            "An application calling itself &quot;script alert 1 script img src x onerror alert 2 \
+             Set-Cookie pwned 1&quot; <span class=\"note\">(unverified)</span>"
+        ),
         "{}",
         consent.html
     );
@@ -386,17 +446,18 @@ async fn hostile_text_is_neither_markup_nor_a_header() {
     assert!(!target.contains('\r') && !target.contains('\n') && !target.contains('<'));
 
     // In an error redirect it is a percent-encoded query value.
-    let response = harness
-        .authorize(&Browser::new(), &request.clone().with("scope", "admin"))
-        .await;
-    assert_eq!(response.status(), StatusCode::FOUND);
-    assert!(response.headers().get("set-cookie").is_none());
-    let target = location(&response);
+    let target = cancelled_at_steam(&harness, &request).await;
     assert!(
         target.is_ascii() && !target.contains('<') && !target.contains('"'),
         "{target}"
     );
     assert_eq!(query_of(&target)["state"], state);
+    // And on an error page it does not appear at all.
+    let html = refusal_page(&harness, &request.clone().with("scope", "admin")).await;
+    assert!(
+        !html.contains("alert(3)") && !html.contains("pwned"),
+        "{html}"
+    );
 }
 
 #[tokio::test]

@@ -621,7 +621,11 @@ impl SteamAdvisor {
             owned,
             library,
             wishlist,
-            library_failure: library_failure.filter(|e| !matches!(e, Error::PrivateProfile)),
+            // A private library and a server without a Web API key are
+            // standing conditions with their own caveat, not outages: the
+            // store-based answers are still worth giving.
+            library_failure: library_failure
+                .filter(|e| !matches!(e, Error::PrivateProfile | Error::NotConfigured(_))),
             wishlist_failure,
             memories: memories?,
             caveats,

@@ -1161,6 +1161,51 @@ async fn a_library_that_failed_to_load_is_not_an_empty_library() {
     assert_plain_words(&owned_game.missing);
 }
 
+/// A server without a Web API key never has a library to load. That is a
+/// way to run the server, not an outage: the store-based answers are
+/// given, and say that ownership is unknown.
+#[tokio::test]
+async fn a_server_without_a_key_still_answers_from_the_store() {
+    fn no_key() -> Error {
+        Error::NotConfigured("no Steam Web API key is configured".to_owned())
+    }
+    let mut script = Script::souls_fan()
+        .store(priced(store_app(10, "Store Souls", SOULS), 3999, 50))
+        .exists(priced(store_app(50, "Ember", SOULS), 3999, 50));
+    script.featured.specials.push(AppId(50));
+    let outage = Outage {
+        library: Some(no_key),
+        wishlist: Some(no_key),
+        ..Outage::default()
+    };
+    let (world, _) = world_with(script, outage);
+    let advisor = &world.advisor;
+
+    let request = RecommendRequest {
+        sources: vec![RecommendationSource::Store],
+        ..RecommendRequest::default()
+    };
+    let set = advisor
+        .recommend(player(), &request, &NoProgress)
+        .await
+        .expect("recommendations from the store");
+    assert!(!set.items.is_empty(), "{:?}", set.caveats);
+    let deals = advisor
+        .deals(player(), &DealRequest::default())
+        .await
+        .expect("deals from the store");
+    assert!(!deals.items.is_empty(), "{:?}", deals.caveats);
+    for caveats in [&set.caveats, &deals.caveats] {
+        assert!(
+            caveats
+                .iter()
+                .any(|c| c.contains("which games you own") && c.contains("not configured")),
+            "{caveats:?}"
+        );
+        assert_plain_words(caveats);
+    }
+}
+
 #[tokio::test]
 async fn when_every_source_failed_the_answer_is_an_error_not_an_empty_list() {
     let script = || Script::souls_fan().store(store_app(10, "Store Souls", SOULS));

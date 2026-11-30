@@ -168,7 +168,7 @@ Sales start and end at 10:00 Pacific time. Within the margin around an estimated
 
 ### When Steam cannot be reached
 
-A failure is never read as an empty answer. A library that fails to load for any reason other than being private is an error, not "owns nothing"; a private library is answered from the store alone and says so. When no source of a request could be loaded, the request fails with the upstream error. When some sources failed, the partial result carries `degraded: true` (on recommendations, deals and the wishlist view; omitted when false) and a caveat that names the unavailable source in plain words, without transport details. Cancellation always stops the request.
+A failure is never read as an empty answer. A library that fails to load for any reason other than being private is an error, not "owns nothing"; a private library is answered from the store alone and says so. When no source of a request could be loaded, the request fails with the upstream error. When some sources failed, the partial result carries `degraded: true` (on recommendations, deals and the wishlist view; omitted when false) and a caveat that names the unavailable source in plain words, without transport details; the text rendering opens with "Partial result" in its first line. Cancellation always stops the request.
 
 The store region is the configured one when the operator set it explicitly (`AdvisorConfig::region_is_explicit`); otherwise it is the country on the player's profile, with the configured region as the fallback.
 

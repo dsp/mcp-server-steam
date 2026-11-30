@@ -157,7 +157,7 @@ docker run -d --name steam-mcp --restart unless-stopped \
   -v steam-mcp-data:/data \
   -e STEAM_API_KEY=... \
   -e STEAM_ALLOWED_IDS=76561198000000000 \
-  ghcr.io/dsp/mcp-server-steam:2.0.0-alpha.1 \
+  ghcr.io/dsp/mcp-server-steam:2.0.0 \
   http --listen 0.0.0.0:8080 --auth oauth \
   --public-url https://steam.example.com \
   --client-ip-header X-Forwarded-For

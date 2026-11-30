@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/core", "crates/client", "crates/storage", "crates/server"]
 
 [workspace.package]
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -11,9 +11,9 @@ publish = false
 repository = "https://github.com/dsp/mcp-server-steam"
 
 [workspace.dependencies]
-steam-mcp-core = { path = "crates/core", version = "2.0.0-alpha.1" }
-steam-mcp-client = { path = "crates/client", version = "2.0.0-alpha.1" }
-steam-mcp-storage = { path = "crates/storage", version = "2.0.0-alpha.1" }
+steam-mcp-core = { path = "crates/core", version = "2.0.0" }
+steam-mcp-client = { path = "crates/client", version = "2.0.0" }
+steam-mcp-storage = { path = "crates/storage", version = "2.0.0" }
 
 anyhow = "1"
 async-trait = "0.1"

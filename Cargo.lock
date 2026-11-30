@@ -1336,7 +1336,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-server-steam"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2283,7 +2283,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "steam-mcp-client"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -2304,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "steam-mcp-core"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2320,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "steam-mcp-storage"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "getrandom 0.4.3",

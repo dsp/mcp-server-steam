@@ -40,7 +40,7 @@ With Docker:
         "run", "-i", "--rm",
         "-v", "mcp-server-steam:/data",
         "-e", "STEAM_ID", "-e", "STEAM_API_KEY",
-        "ghcr.io/dsp/mcp-server-steam:2.0.0-alpha.1"
+        "ghcr.io/dsp/mcp-server-steam:2.0.0"
       ],
       "env": {
         "STEAM_ID": "your SteamID64",

@@ -195,7 +195,9 @@ The store region is the configured one when the operator set it explicitly (`Adv
 
 ## 6. MCP surface
 
-Protocol revision **2026-07-28 only** by default. `--legacy-protocol` additionally accepts the older revisions `rmcp` supports, served statelessly, for clients that have not migrated; it exists because support in hosted clients was still rolling out when this was written.
+Protocol revision **2026-07-28**, and by default also the older revisions `rmcp` supports, served statelessly, because support in clients was still rolling out when this was written and a server that refuses the handshake looks dead. `--strict-protocol` accepts 2026-07-28 only.
+
+`--tool-prefix` (`TOOL_PREFIX`) puts a prefix in front of every tool name, for hosts where names collide with another server. Names are translated at the edge of the server: the tool list, calls, and every text that names a tool (instructions, prompts, skills, hints in results, the views) carry the prefixed names, and nothing behind that edge knows about it.
 
 ### Tools
 
@@ -352,7 +354,7 @@ A test holds the views to the server: the tools a view calls exist and are the o
 - **Configuration** is flags and environment variables, validated at startup. Secrets come from the environment only.
 - **Storage** is one SQLite file under the data directory (WAL, forward-only migrations, mode 0600).
 - **Distribution:** one binary (linked against glibc), a small container image published to `ghcr.io/dsp/mcp-server-steam` (stdio by default, so the `docker run -i` form of version 1 still starts it, with the new tools), and `cargo install`.
-- **Observability:** structured logs on stderr; `/healthz` for HTTP.
+- **Observability:** structured logs on stderr; `/healthz` for HTTP. `GET /` names the server, its version and `/mcp`, so that somebody who opens the address in a browser sees what it is.
 - **Terms:** Steam Web API terms require key confidentiality and a privacy policy for hosted use, and forbid implying Valve affiliation; the README and [HOSTING.md](HOSTING.md) cover these.
 
 ## 10. Testing

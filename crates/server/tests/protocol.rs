@@ -1871,7 +1871,7 @@ async fn closing_stdin_cancels_work_in_flight() {
 }
 
 // ---------------------------------------------------------------------------
-// Review findings: deadline, unknown tool, hostile text
+// Deadline, unknown tool, hostile text
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

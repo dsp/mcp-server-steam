@@ -108,10 +108,10 @@ test('excluded games with their reason, notes, caveats and coverage sit below th
 
   await sections.nth(0).locator('summary').click();
   assert.deepEqual(await lines(sections.nth(0).getByRole('listitem')), [
-    'Resident Evil 4 — You avoid horror games',
-    'ELDEN RING — Costs 59.99 EUR, above your budget of 30.00 EUR',
-    'Vampire Survivors — You marked it as not interested',
-    'Stardew Valley — Recommended two weeks ago',
+    'Resident Evil 4: You avoid horror games',
+    'ELDEN RING: Costs 59.99 EUR, above your budget of 30.00 EUR',
+    'Vampire Survivors: You marked it as not interested',
+    'Stardew Valley: Recommended two weeks ago',
   ]);
   await sections.nth(1).locator('summary').press('Enter');
   assert.deepEqual(await lines(sections.nth(1).getByRole('listitem')), data.notes.map((note) => note.text));

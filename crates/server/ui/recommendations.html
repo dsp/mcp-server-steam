@@ -625,7 +625,7 @@ function render(data) {
     items.length ? h('ul', { class: 'grid' }, items.map(card)) : h('div', { class: 'state' }, h('p', { class: 'state-title', text: 'Nothing to recommend right now' }),
       h('p', { class: 'state-detail', text: 'Try a different mood, a higher budget, or allow repeats.' })),
     h('section', { class: 'extras', 'aria-label': 'About these results' },
-      fold('Filtered out', list(data.excluded).map((x) => h('li', {}, h('b', { text: x.name }), ' — ', String(x.reason)))),
+      fold('Filtered out', list(data.excluded).map((x) => h('li', {}, h('b', { text: x.name }), ': ', String(x.reason)))),
       fold('Your notes', list(data.notes).map((note) => h('li', { text: note.text }))),
       fold('Caveats', list(data.caveats).map((text) => h('li', { text }))),
       h('p', { class: 'muted small', text: coverageLine(data) })));

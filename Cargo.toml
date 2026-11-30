@@ -7,6 +7,7 @@ version = "2.0.0-alpha.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
+publish = false
 repository = "https://github.com/dsp/mcp-server-steam"
 
 [workspace.dependencies]
@@ -26,6 +27,10 @@ tracing = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[workspace.lints.rustdoc]
+# The docs are built with private items, where such links resolve.
+private_intra_doc_links = "allow"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

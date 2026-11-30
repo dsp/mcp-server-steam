@@ -81,7 +81,7 @@ claude mcp add steam -e STEAM_ID=<your SteamID64> -e STEAM_API_KEY=<your key> --
 
 ### Protocol revision
 
-The server speaks MCP revision **2026-07-28**. If your client still starts with `initialize` (an older revision), add `--legacy-protocol` or set `MCP_LEGACY_PROTOCOL=1`.
+The server speaks MCP revision **2026-07-28** and also serves clients of older revisions, the ones that start with `initialize`. To accept 2026-07-28 only, add `--strict-protocol` or set `MCP_STRICT_PROTOCOL=1`.
 
 ## Hosting it
 
@@ -142,13 +142,14 @@ Nearly every option is also an environment variable. Run `mcp-server-steam --hel
 | Variable | Meaning |
 |---|---|
 | `STEAM_API_KEY` | Steam Web API key. Needed for library, play history and wishlist. Store search, game facts, buy advice, deals and store recommendations work without it and say that ownership and taste are unknown. Environment only. |
-| `STEAM_ID` | The Steam account to act as: SteamID64, custom profile name or profile URL. Prefer the SteamID64, which stays with the account. Required except in OAuth mode, where only the SteamID64 is accepted. |
+| `STEAM_ID` | The Steam account to act as: SteamID64, custom profile name or profile URL. Prefer the SteamID64, which stays with the account. Ids written as `STEAM_0:0:1` or `[U:1:2]` are converted. A custom profile name needs `STEAM_API_KEY` to be looked up. Required except in OAuth mode, where only the SteamID64 is accepted. |
 | `ITAD_API_KEY` | Optional [IsThereAnyDeal](https://isthereanydeal.com) key. Adds price history ("lowest price ever", "usual sale price") to buy advice and deals. Environment only. |
-| `STEAM_COUNTRY` | Two-letter store region for prices, such as `DE` or `GB`. Default: the country on the Steam profile, or `US` when the profile does not say. |
-| `STEAM_LANGUAGE` | Store language as Steam names it. Default `english`. |
+| `STEAM_COUNTRY` | Two-letter store region for prices, such as `DE` or `GB` (not `UK`). Default: the country on the Steam profile, or `US` when the profile does not say. |
+| `STEAM_LANGUAGE` | Store language as Steam names it (`german`, not `de`). Default `english`. |
 | `STEAM_MCP_DATA_DIR` | Where preferences and caches are stored. Default: the platform data directory. `/data` in the container image. |
-| `LOG_LEVEL` | `error`, `warn`, `info` (default), `debug`, `trace`. Logs go to stderr. |
-| `MCP_LEGACY_PROTOCOL` | Also accept MCP revisions before 2026-07-28. |
+| `LOG_LEVEL` | `error`, `warn`, `info` (default), `debug`, `trace`. Logs go to stderr. An unknown value logs at `info`. |
+| `MCP_STRICT_PROTOCOL` | Accept MCP revision 2026-07-28 only. By default older revisions are served too. |
+| `TOOL_PREFIX` | Text put in front of every tool name, for example `steam_`, for when names collide with another server. At most 32 letters, digits, `_` or `-`. |
 | `MCP_LISTEN` | HTTP listen address. Default `127.0.0.1:8080`. |
 | `MCP_PUBLIC_URL` | The URL clients use to reach the server. Required behind a proxy and in OAuth mode. |
 | `MCP_AUTH` | `none`, `token` or `oauth`. |
@@ -196,7 +197,7 @@ STEAM_API_KEY=... STEAM_ID=... cargo run -p steam-mcp-client --example live_smok
 Version 1 was a Java server with two tools. Version 2 shares the image name and little else:
 
 - The tools `get-games` and `get-recent-games` are now `get_library` and `get_recent_activity`, next to thirteen new ones. The server calls itself `mcp-server-steam` instead of `steam-games`.
-- `STEAM_API_KEY` and `STEAM_ID` mean what they did. The `docker run -i` form still works; add a volume for `/data` to keep saved preferences.
+- `STEAM_API_KEY`, `STEAM_ID` and `TOOL_PREFIX` mean what they did. The `docker run -i` form still works; add a volume for `/data` to keep saved preferences.
 
 ## License
 

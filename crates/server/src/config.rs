@@ -149,8 +149,8 @@ pub enum Command {
 #[derive(Debug, Args)]
 #[command(next_help_heading = "Global options")]
 pub struct GlobalArgs {
-    /// Steam account to act as: a 17-digit steamid64 (STEAM_0:0:11101 and
-    /// [U:1:22202] are converted), a custom URL name (vanity, needs
+    /// Steam account to act as: a 17-digit steamid64 (`STEAM_0:0:11101` and
+    /// `[U:1:22202]` are converted), a custom URL name (vanity, needs
     /// STEAM_API_KEY) or a profile URL. The number is the safer choice: a
     /// name can pass to another account. Required, except with `http
     /// --auth oauth`, where it adds that account to the allowed ones and

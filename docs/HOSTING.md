@@ -137,7 +137,7 @@ Whatever you choose, it only holds if nobody can reach the server, or the inner 
 Check each of these:
 
 - [ ] It terminates TLS for the host in `--public-url` and forwards everything to the address in `--listen`. The server must be reachable at the root of the host. A path prefix such as `https://example.com/steam` is not supported, and `--public-url` rejects it.
-- [ ] It passes the original `Host` header. The server answers only requests whose `Host` is the public host, `localhost` or the listen address.
+- [ ] It passes the original `Host` header. The server answers only requests whose `Host` is the public host, `localhost` or the listen address. With `--listen 0.0.0.0:PORT` there is no listen address to match, so the public URL is the only name it answers to from outside.
 - [ ] It passes the `Authorization` request header and the `WWW-Authenticate` response header unchanged. Clients find the sign-in through the latter.
 - [ ] It does not cache responses and does not rewrite redirects or cookies.
 - [ ] It forwards these paths: `/mcp`, `/authorize`, `/authorize/consent`, `/authorize/decision`, `/auth/steam/callback`, `/token`, `/register`, `/revoke`, everything under `/.well-known/`, and `/healthz` if you monitor it.
@@ -176,7 +176,7 @@ Every option can be given on the command line or through the environment variabl
 | `--auth oauth` | `MCP_AUTH=oauth` | Turns this mode on. |
 | `--public-url URL` | `MCP_PUBLIC_URL` | Required. The https URL users reach the server by, without a path. It becomes the issuer of the tokens, and `URL/mcp` is the address clients connect to. Plain `http` is accepted only for `localhost` and loopback addresses, for trying things out. |
 | (none) | `STEAM_API_KEY` | Required. Environment only, so that it does not show up in process listings. |
-| `--allowed-steam-id ID` | `STEAM_ALLOWED_IDS` | Private mode: the accounts that may sign in. Repeat the option or separate ids with commas. Only SteamID64 numbers are accepted. |
+| `--allowed-steam-id ID` | `STEAM_ALLOWED_IDS` | Private mode: the accounts that may sign in. Repeat the option or separate ids with commas; spaces after the commas are fine. Only SteamID64 numbers are accepted. |
 | `--steam-id ID` | `STEAM_ID` | Optional. Adds this account to the allowed accounts. Only a SteamID64 number is accepted in this mode. |
 | `--oauth-public` | `MCP_OAUTH_PUBLIC=1` | Public mode: any Steam account may sign in. |
 | `--listen ADDR` | `MCP_LISTEN` | Where the server listens for the proxy. Default `127.0.0.1:8080`. |
@@ -185,6 +185,8 @@ Every option can be given on the command line or through the environment variabl
 | `--allowed-origin ORIGIN` | `MCP_ALLOWED_ORIGINS` | Web origins whose pages may call `/mcp` from a browser. Not needed for hosted clients, which call from their servers. |
 | `--max-connections N` | `MCP_MAX_CONNECTIONS` | Open connections accepted at once. Default 1024. |
 | `--request-timeout SECONDS` | `MCP_REQUEST_TIMEOUT` | Time limit for one request. Default 120. |
+| `--strict-protocol` | `MCP_STRICT_PROTOCOL=1` | Serve MCP revision 2026-07-28 only. By default clients of older revisions are served too. |
+| `--tool-prefix TEXT` | `TOOL_PREFIX` | Put this in front of every tool name, for example `steam_`. |
 | `--data-dir DIR` | `STEAM_MCP_DATA_DIR` | Where the database lives. |
 | `--log-level LEVEL` | `LOG_LEVEL` | `info` by default. |
 

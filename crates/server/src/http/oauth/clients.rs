@@ -1,7 +1,7 @@
 //! Finding out who a `client_id` is.
 //!
 //! Two kinds of client exist, and the id says which: an `https://` URL is
-//! a Client ID Metadata Document, fetched and validated by [`cimd`];
+//! a Client ID Metadata Document, fetched and validated by [`super::cimd`];
 //! anything else must be an id this server handed out at `/register`.
 //! Registered ids are random and never start with `https://`, so the two
 //! cannot be confused.

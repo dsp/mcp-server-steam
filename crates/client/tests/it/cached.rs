@@ -1000,7 +1000,17 @@ async fn store_pages_are_stored_under_a_versioned_namespace() {
 
 #[tokio::test]
 async fn a_broken_cache_costs_speed_not_answers() {
-    let upstream = Scripted::new(FakeSteam::new().with_apps(vec![store_app(1, "Hades", &[])]));
+    // Complete featured lists: a half-empty answer would be held in
+    // process memory for a minute, whatever the cache does.
+    let upstream = Scripted::new(
+        FakeSteam::new()
+            .with_apps(vec![store_app(1, "Hades", &[])])
+            .with_featured(FeaturedLists {
+                specials: ids(&[1]),
+                most_played: ids(&[1]),
+                ..FeaturedLists::default()
+            }),
+    );
     let clock = Arc::new(FixedClock::new(START));
     let catalog = CachedCatalog::new(upstream.clone(), Arc::new(BrokenCache), clock.clone());
 
@@ -1125,6 +1135,56 @@ async fn featured_lists_are_cached_and_served_stale() {
     assert_eq!(catalog.featured(&us()).await.expect("stale"), lists);
     rig.clock.advance(1);
     assert!(catalog.featured(&us()).await.is_err());
+}
+
+/// One of the two sources behind the featured lists failing leaves its
+/// half empty. That answer is not written to the shared cache, but it is
+/// not fetched again on every call either.
+#[tokio::test]
+async fn half_failed_featured_lists_are_retried_after_a_minute() {
+    let half = FeaturedLists {
+        specials: ids(&[1, 2]),
+        ..FeaturedLists::default()
+    };
+    let full = FeaturedLists {
+        specials: ids(&[1, 2]),
+        most_played: ids(&[3]),
+        ..FeaturedLists::default()
+    };
+    let rig = Rig::new(FakeSteam::new().with_featured(half.clone()));
+    let catalog = rig.catalog();
+    let set = |lists: &FeaturedLists| *rig.upstream.steam.featured.lock().unwrap() = lists.clone();
+
+    // Nothing cached and one half missing: asked once, then held briefly.
+    assert_eq!(catalog.featured(&us()).await.expect("half"), half);
+    assert_eq!(catalog.featured(&us()).await.expect("half"), half);
+    assert_eq!(rig.upstream.calls(), 1);
+    rig.clock.advance(60);
+    set(&full);
+    assert_eq!(catalog.featured(&us()).await.expect("full"), full);
+    assert_eq!(rig.upstream.calls(), 2);
+
+    // With a stale copy the missing half comes from it, again held briefly
+    // and never written over the full copy for the full TTL.
+    rig.clock.advance(15 * 60);
+    set(&FeaturedLists {
+        specials: ids(&[4]),
+        ..FeaturedLists::default()
+    });
+    let merged = FeaturedLists {
+        specials: ids(&[4]),
+        most_played: ids(&[3]),
+        ..FeaturedLists::default()
+    };
+    assert_eq!(catalog.featured(&us()).await.expect("merged"), merged);
+    assert_eq!(catalog.featured(&us()).await.expect("merged"), merged);
+    assert_eq!(rig.upstream.calls(), 3);
+    rig.clock.advance(60);
+    set(&full);
+    assert_eq!(catalog.featured(&us()).await.expect("full"), full);
+    assert_eq!(rig.upstream.calls(), 4);
+    assert_eq!(catalog.featured(&us()).await.expect("cached"), full);
+    assert_eq!(rig.upstream.calls(), 4);
 }
 
 fn history() -> PriceHistory {

@@ -143,11 +143,6 @@ const NEAR_SALE_DAYS: u32 = 30;
 /// How many similar unplayed games make the backlog a weight-2 factor.
 const CROWDED_BACKLOG: usize = 3;
 
-/// A recorded low below this share of the regular price is a giveaway or
-/// a pricing error, not a price to wait for: 5%, as discounts beyond 95%
-/// are practically never sales.
-const PLAUSIBLE_LOW_SHARE: u64 = 20;
-
 /// A spending rule is out of reach when the game has never cost less
 /// than this many times the price the rule asks for.
 const OUT_OF_REACH_FACTOR: u64 = 2;
@@ -815,23 +810,14 @@ impl<'a> Weighing<'a> {
         };
         let same_currency =
             |point: &&PricePoint| point.currency.eq_ignore_ascii_case(&price.currency);
-        let lows = [history.steam_low.as_ref(), history.all_time_low.as_ref()];
-        let comparable: Vec<&PricePoint> =
-            lows.into_iter().flatten().filter(same_currency).collect();
-        if comparable.is_empty() {
+        let Some(odd) = history.comparable_lows(price).next() else {
             self.missing.push(format!(
                 "Price history in {}: the price tracker has no prices in the store's currency.",
                 price.currency
             ));
             return;
-        }
-        // A low of zero, or of a few percent of the regular price, is a
-        // giveaway or a pricing error. Nobody should wait for it.
-        let plausible = |low: &&PricePoint| {
-            low.cents > 0 && low.cents.saturating_mul(PLAUSIBLE_LOW_SHARE) >= price.initial_cents
         };
-        let Some(low) = comparable.iter().copied().find(plausible) else {
-            let odd = comparable[0];
+        let Some(low) = history.reference_low(price) else {
             let detail = format!(
                 "The price tracker records a low of {}, which looks like a giveaway or a pricing error; it is not treated as a price to wait for.",
                 money(odd.cents, &odd.currency)

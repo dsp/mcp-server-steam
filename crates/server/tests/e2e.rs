@@ -837,7 +837,7 @@ async fn without_a_steam_key_buy_advice_answers_and_marks_what_is_missing() {
     }
     assert!(item.get("price_history").is_some());
     assert!(
-        advice.text.contains("Data that was unavailable: Ownership could not be checked: no Steam Web API key is set (STEAM_API_KEY)"),
+        advice.text.contains("Data that was unavailable:\n- Ownership could not be checked: no Steam Web API key is set (STEAM_API_KEY)"),
         "{}",
         advice.text
     );

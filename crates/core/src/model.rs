@@ -356,6 +356,32 @@ pub struct PriceHistory {
     pub best_current_elsewhere: Option<PricePoint>,
 }
 
+/// A recorded low below this share of the regular price is a giveaway or
+/// a pricing error, not a price to wait for: 5%, as discounts beyond 95%
+/// are practically never sales.
+const PLAUSIBLE_LOW_SHARE: u64 = 20;
+
+impl PriceHistory {
+    /// Recorded lows in the currency of `price`: Steam's own first, then
+    /// the lowest on any tracked shop.
+    pub fn comparable_lows<'a>(&'a self, price: &'a Price) -> impl Iterator<Item = &'a PricePoint> {
+        [self.steam_low.as_ref(), self.all_time_low.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|low| low.currency.eq_ignore_ascii_case(&price.currency))
+    }
+
+    /// The low `price` is judged against, by every tool: the first of
+    /// [`PriceHistory::comparable_lows`] that is a real price. A low of
+    /// zero, or of a few percent of the regular price, is a giveaway or a
+    /// pricing error; nobody should wait for it.
+    pub fn reference_low<'a>(&'a self, price: &'a Price) -> Option<&'a PricePoint> {
+        self.comparable_lows(price).find(|low| {
+            low.cents > 0 && low.cents.saturating_mul(PLAUSIBLE_LOW_SHARE) >= price.initial_cents
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

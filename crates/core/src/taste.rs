@@ -1215,12 +1215,8 @@ fn compile_memories(
     let mut rules = Vec::new();
     let mut feedback = BTreeMap::new();
     let mut active: Vec<&Memory> = memories.iter().filter(|m| m.is_active(now)).collect();
-    // Oldest first, so a newer verdict on the same game replaces an older one.
-    active.sort_by(|a, b| {
-        a.updated_at
-            .cmp(&b.updated_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    // The memory in force last, so it replaces the others on its subject.
+    active.sort_by(|a, b| a.precedence().cmp(&b.precedence()));
     for memory in active {
         match &memory.rule {
             Some(Rule::Taste { subject, sentiment }) => {
@@ -1248,8 +1244,8 @@ fn compile_memories(
         }
     }
     // Several live memories may name the same subject (a temporary one
-    // shadowing a lasting one): only the most recently updated counts.
-    // `rules` is oldest first here, so the last of each subject is kept.
+    // shadowing a lasting one): only the one in force counts. `rules` is
+    // in order of precedence here, so the last of each subject is kept.
     let mut latest: BTreeMap<String, TasteRule> = BTreeMap::new();
     for rule in rules {
         latest.insert(rule.matcher.canonical().to_owned(), rule);
@@ -2107,6 +2103,14 @@ mod tests {
             model
                 .profile(library::stats(&games), true, 10)
                 .memories_applied,
+            [MemoryId("temporary".into())]
+        );
+        // Editing the lasting one does not end that: it is still shadowed.
+        let mut edited = lasting.clone();
+        edited.updated_at = NOW - 10;
+        let model = TasteModel::build(&games, &apps, &[edited, temporary.clone()], NOW);
+        assert_eq!(
+            model.score(&ember).memory_ids,
             [MemoryId("temporary".into())]
         );
         // Once it has expired, the lasting one applies again.

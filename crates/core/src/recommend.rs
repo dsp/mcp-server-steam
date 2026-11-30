@@ -369,14 +369,11 @@ impl Ruled {
 }
 
 /// The feedback memory in force for each rated game: of several live
-/// memories on one game, the most recently updated.
+/// memories on one game, a temporary one before a lasting one, then the
+/// most recently updated.
 fn live_feedback(memories: &[Memory], now: UnixSeconds) -> BTreeMap<AppId, &Memory> {
     let mut live: Vec<&Memory> = memories.iter().filter(|m| m.is_active(now)).collect();
-    live.sort_by(|a, b| {
-        a.updated_at
-            .cmp(&b.updated_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    live.sort_by(|a, b| a.precedence().cmp(&b.precedence()));
     live.into_iter()
         .filter_map(|memory| match &memory.rule {
             Some(Rule::GameFeedback { app_id, .. }) => Some((*app_id, memory)),
@@ -1278,7 +1275,11 @@ impl<'a> Pipeline<'a> {
         }
         let weight: f64 = parts.iter().map(|(w, _)| w).sum();
         let value: f64 = parts.iter().map(|(w, v)| w * v).sum();
-        let deal = candidate.payable().map_or(0.0, deal_depth) * DEAL_BONUS;
+        // A discount on an older copy of the page may be over: it earns
+        // nothing, as in the deals tool, which leaves such pages out.
+        let stale = self.input.stale.contains_key(&candidate.app.app_id);
+        let current = candidate.payable().filter(|_| !stale);
+        let deal = current.map_or(0.0, deal_depth) * DEAL_BONUS;
         // A saved rule that could not be checked never excludes, but a
         // candidate that verifiably satisfies every rule is preferred.
         let unverified = if candidate.rules.unverified.is_empty() {
@@ -1390,7 +1391,7 @@ impl<'a> Pipeline<'a> {
             &mut reasons,
         );
         reasons.push(self.origin_fact(candidate));
-        reasons_from_store(candidate, &mut reasons);
+        reasons_from_store(candidate, game.stale_as_of.is_some(), &mut reasons);
         reasons.truncate(MAX_REASONS);
         let mut cautions = cautions(candidate, self.input.taste.is_usable());
         if candidate.owned.is_none()
@@ -1620,7 +1621,9 @@ fn reasons_from_taste(
 }
 
 /// Reasons drawn from the store page: reviews and the current offer.
-fn reasons_from_store(candidate: &Candidate, reasons: &mut Vec<String>) {
+/// `stale` is set for an older copy of the store page: its discount is not
+/// given as a reason, since it may be over.
+fn reasons_from_store(candidate: &Candidate, stale: bool, reasons: &mut Vec<String>) {
     let app = candidate.app;
     if let Some((ratio, reviews)) = review_share(app.reviews.as_ref())
         && ratio >= GOOD_REVIEW_RATIO
@@ -1637,7 +1640,7 @@ fn reasons_from_store(candidate: &Candidate, reasons: &mut Vec<String>) {
     }
     if app.is_free {
         reasons.push("Free to play.".to_owned());
-    } else if let Some(price) = candidate.payable().filter(|p| p.is_discounted()) {
+    } else if let Some(price) = candidate.payable().filter(|p| p.is_discounted() && !stale) {
         reasons.push(discount_sentence(price));
     }
 }

@@ -199,6 +199,14 @@ impl Memory {
     pub fn is_active(&self, now: UnixSeconds) -> bool {
         self.expires_at.is_none_or(|t| t > now)
     }
+
+    /// Orders live memories on one subject so that the one in force comes
+    /// last: a temporary memory shadows a lasting one for as long as it
+    /// lives, whichever was edited more recently; otherwise the most
+    /// recently updated counts.
+    pub fn precedence(&self) -> (bool, UnixSeconds, &MemoryId) {
+        (self.expires_at.is_some(), self.updated_at, &self.id)
+    }
 }
 
 /// Input for creating a memory.

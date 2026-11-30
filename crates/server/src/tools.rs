@@ -911,6 +911,7 @@ async fn get_taste_profile(context: ToolCallContext<'_, SteamMcpServer>) -> Call
 
     let cancelled = call.context.ct.clone();
     let progress = ProgressRelay::start(&call.context);
+    let began = tokio::time::Instant::now();
     let work = async {
         let _slot = admission.admit().await?;
         if as_task {
@@ -956,7 +957,14 @@ async fn get_taste_profile(context: ToolCallContext<'_, SteamMcpServer>) -> Call
         }
         let (advisor, sink) = (call.advisor.as_ref(), progress.sink());
         let outcome = if full {
-            let (inline, queue) = (budget.inline, budget.queue);
+            // Waiting for admission, and for the library before a task
+            // that was then refused, has used part of the deadline. The
+            // analysis gets what is left, so that it still ends in the
+            // quick profile and not in a timeout.
+            let left =
+                deadline.saturating_sub(AnalysisBudget::MARGIN + budget.fallback + began.elapsed());
+            let inline = budget.inline.min(left);
+            let queue = budget.queue.min(inline);
             full_analysis(
                 &limiter,
                 advisor,

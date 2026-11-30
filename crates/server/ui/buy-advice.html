@@ -493,16 +493,23 @@ function artwork(game) {
   return box;
 }
 
+// A game that cannot be bought here says so, and a price from an older copy of the store page
+// (stale_as_of) is never shown as if it were current. The same cases as the text the model gets.
 function priceTag(game) {
   const price = game.price;
+  const muted = (text) => h('p', { class: 'price muted', text });
   if (game.is_free) return h('p', { class: 'price' }, h('b', { text: 'Free' }));
-  if (!price) return h('p', { class: 'price muted', text: game.coming_soon ? 'Not priced yet' : 'No price listed' });
+  if (!game.coming_soon && game.availability === 'not_sold_in_country') return muted('Not sold in your country');
+  if (!game.coming_soon && game.availability === 'delisted') return muted('No longer sold on Steam');
+  const stale = !game.coming_soon && game.stale_as_of != null;
+  if (!price) return muted(game.coming_soon ? 'Not priced yet' : stale ? 'Price unknown' : 'No price listed');
   const now = money(price.final_cents, price.currency);
-  if (!(price.discount_percent > 0 && price.final_cents < price.initial_cents)) return h('p', { class: 'price' }, h('b', { text: now }));
+  const asOf = stale && h('span', { class: 'muted small' }, ' as of ', when(game.stale_as_of), ', may have changed');
+  if (!(price.discount_percent > 0 && price.final_cents < price.initial_cents)) return h('p', { class: 'price' }, h('b', { text: now }), asOf);
   return h('p', { class: 'price' },
     h('span', { class: 'off', text: `−${price.discount_percent}%` }),
     h('span', { class: 'sr', text: 'regular price' }), h('s', { text: money(price.initial_cents, price.currency) }),
-    h('span', { class: 'sr', text: 'now' }), h('b', { text: now }));
+    h('span', { class: 'sr', text: 'now' }), h('b', { text: now }), asOf);
 }
 
 function reviewText(game) {

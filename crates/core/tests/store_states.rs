@@ -369,6 +369,29 @@ async fn lists_do_not_offer_discounts_they_could_not_confirm() {
         "{:?}",
         old.cautions
     );
+    // The discount it could not confirm is not a reason to buy, while the
+    // confirmed one is.
+    assert!(
+        old.reasons.iter().all(|r| !r.contains("% off")),
+        "{:?}",
+        old.reasons
+    );
+    let current = set
+        .items
+        .iter()
+        .find(|i| i.game.app_id == AppId(11))
+        .unwrap();
+    assert!(
+        current.reasons.iter().any(|r| r.starts_with("50% off")),
+        "{:?}",
+        current.reasons
+    );
+    assert!(
+        current.score > old.score,
+        "{} / {}",
+        current.score,
+        old.score
+    );
     assert!(set.degraded);
     let on_sale = RecommendRequest {
         on_sale_only: true,

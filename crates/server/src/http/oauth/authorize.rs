@@ -506,6 +506,17 @@ impl OAuthServer {
         }
     }
 
+    /// The answer to a storage failure after the transaction's one
+    /// verification was spent: reloading the callback can no longer work,
+    /// so the transaction is dropped and the page says to start again.
+    async fn spent(&self, transaction_id: &str) -> Response {
+        self.discard(transaction_id).await;
+        start_again(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The server could not process the sign-in.",
+        )
+    }
+
     /// Removes a transaction that ended without a decision.
     async fn discard(&self, transaction_id: &str) {
         self.pending.release(transaction_id);
@@ -615,7 +626,10 @@ pub(crate) async fn callback(State(server): State<Arc<OAuthServer>>, request: Re
                 "This sign-in through Steam was already used.",
             );
         }
-        Err(error) => return server_error("cannot record a sign-in nonce", &error),
+        Err(error) => {
+            tracing::error!(%error, "cannot record a sign-in nonce");
+            return server.spent(&transaction.id).await;
+        }
     }
 
     if !server.policy.allows(login.steam_id) {
@@ -646,7 +660,10 @@ pub(crate) async fn callback(State(server): State<Arc<OAuthServer>>, request: Re
                 "This sign-in has expired or was already completed.",
             );
         }
-        Err(error) => return server_error("cannot record who signed in", &error),
+        Err(error) => {
+            tracing::error!(%error, "cannot record who signed in");
+            return server.spent(&transaction.id).await;
+        }
     }
     tracing::info!(steam_id = %login.steam_id, "signed in through Steam; asking for consent");
     // Away from the callback URL, so that the assertion does not stay in

@@ -94,6 +94,10 @@ const PRICE_HISTORY: &str = "itad.price_history.v2";
 
 /// Search results remembered at once, in process memory.
 const SEARCH_CAPACITY: usize = 512;
+/// How long featured lists with a failed half are served before the fetch
+/// is tried again.
+const PARTIAL_FEATURED_TTL: Duration = Duration::from_secs(60);
+const PARTIAL_FEATURED_CAPACITY: usize = 64;
 
 /// How long each kind of data is considered fresh, and how long it may
 /// stand in after that while the upstream is failing.
@@ -334,6 +338,10 @@ pub struct CachedCatalog {
     /// Search results by (country, language, term). In process memory only:
     /// a term is something a user typed.
     searches: TtlMap<(String, String, String), Vec<SearchHit>>,
+    /// Featured lists of which one source failed, by `{COUNTRY}:{language}`.
+    /// Held for [`PARTIAL_FEATURED_TTL`] so the failing source is retried
+    /// soon, but not on every call.
+    partial_featured: TtlMap<String, FeaturedLists>,
 }
 
 impl CachedCatalog {
@@ -372,6 +380,7 @@ impl CachedCatalog {
             documents: Documents { cache, clock },
             ttls: CacheTtls::default(),
             searches: TtlMap::new(SEARCH_CAPACITY),
+            partial_featured: TtlMap::new(PARTIAL_FEATURED_CAPACITY),
         }
     }
 
@@ -646,39 +655,44 @@ impl Catalog for CachedCatalog {
             Ok(None) => {}
             Err(error) => tracing::warn!(namespace = FEATURED, %error, "cache read failed"),
         }
+        // A half-failed fetch from the last minute: do not ask again yet.
+        if let Some(value) = self.partial_featured.get(&key, now) {
+            return Ok(value);
+        }
         match self.inner.featured(region).await {
             Ok(mut value) => {
-                // `SteamStore::featured` combines two hosts; if one host failed
-                // and returned empty lists, merge with any usable stale half so
-                // a transient hiccup does not wipe out the shared cache.
+                // `SteamStore::featured` combines two hosts, and one that
+                // failed leaves its lists empty. Such an answer is partial
+                // whether or not a stale copy can fill the gap.
                 let categories_empty = value.specials.is_empty()
                     && value.top_sellers.is_empty()
                     && value.new_releases.is_empty()
                     && value.coming_soon.is_empty();
-                let mut partial = false;
+                let partial = categories_empty || value.most_played.is_empty();
                 if let Some(prev) = stale {
-                    if categories_empty
-                        && (!prev.specials.is_empty()
-                            || !prev.top_sellers.is_empty()
-                            || !prev.new_releases.is_empty()
-                            || !prev.coming_soon.is_empty())
-                    {
+                    if categories_empty {
                         value.specials = prev.specials;
                         value.top_sellers = prev.top_sellers;
                         value.new_releases = prev.new_releases;
                         value.coming_soon = prev.coming_soon;
-                        partial = true;
                     }
-                    if value.most_played.is_empty() && !prev.most_played.is_empty() {
+                    if value.most_played.is_empty() {
                         value.most_played = prev.most_played;
-                        partial = true;
                     }
-                } else if categories_empty || value.most_played.is_empty() {
-                    partial = true;
                 }
-                // Only write full refreshes for the full TTL; partial results
-                // still return merged data without locking out a prompt retry.
-                if !partial {
+                if partial {
+                    // Not written to the shared cache: that would hide the
+                    // gap for the full TTL and restart the clock on the
+                    // stale half. Remembered briefly in this process, so
+                    // an outage of one host costs a retry a minute rather
+                    // than two requests per call.
+                    self.partial_featured.insert(
+                        key,
+                        value.clone(),
+                        self.documents.clock.now(),
+                        PARTIAL_FEATURED_TTL.min(self.ttls.featured),
+                    );
+                } else {
                     self.documents
                         .write(FEATURED, &key, &value, self.ttls.featured)
                         .await;

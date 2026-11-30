@@ -146,13 +146,11 @@ fn objection(fit: &FitScore, rules: &Evaluation) -> Option<(String, MemoryId)> {
         .map(|violation| (violation.reason.clone(), violation.memory_id.clone()))
 }
 
-/// True when the current price matches or beats the lowest recorded
-/// price in the same currency.
+/// True when the current price matches or beats the recorded low it is
+/// judged against: the one buy advice uses, [`PriceHistory::reference_low`].
 pub fn at_historic_low(price: &Price, history: &PriceHistory) -> bool {
-    [history.steam_low.as_ref(), history.all_time_low.as_ref()]
-        .into_iter()
-        .flatten()
-        .find(|low| low.currency.eq_ignore_ascii_case(&price.currency))
+    history
+        .reference_low(price)
         .is_some_and(|low| price.final_cents <= low.cents)
 }
 
@@ -843,6 +841,37 @@ mod tests {
             shop: "Steam".into(),
         });
         assert!(at_historic_low(&current, &history));
+    }
+
+    /// The same low as buy advice: Steam's own when it is a real price,
+    /// whatever another shop once charged.
+    #[test]
+    fn the_low_is_the_one_buy_advice_uses() {
+        let low = |cents, shop: &str| {
+            Some(PricePoint {
+                currency: "EUR".into(),
+                cents,
+                discount_percent: 50,
+                at: None,
+                shop: shop.into(),
+            })
+        };
+        let history = PriceHistory {
+            steam_low: low(999, "Steam"),
+            all_time_low: low(849, "Other"),
+            ..PriceHistory::default()
+        };
+        assert!(at_historic_low(&price("EUR", 1998, 50), &history));
+        assert!(!at_historic_low(&price("EUR", 2998, 50), &history));
+
+        // A giveaway is not a price: the next recorded low counts.
+        let giveaway = PriceHistory {
+            steam_low: low(0, "Steam"),
+            all_time_low: low(999, "Other"),
+            ..PriceHistory::default()
+        };
+        assert!(at_historic_low(&price("EUR", 1998, 50), &giveaway));
+        assert!(!at_historic_low(&price("EUR", 2998, 50), &giveaway));
     }
 
     #[test]

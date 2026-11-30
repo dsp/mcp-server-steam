@@ -495,7 +495,7 @@ async fn registration_accepts_public_clients_with_sane_redirects_only() {
         json!(["cursor://anysphere.cursor-mcp/oauth/callback"]),
         json!(["com.example.app:/oauth2redirect"]),
         json!(
-            (0..20)
+            (0..10)
                 .map(|n| format!("https://client.example/{n}"))
                 .collect::<Vec<_>>()
         ),

@@ -99,8 +99,10 @@ fn recommendation_samples_match_the_output_type() {
         "an empty result"
     );
     assert!(
-        samples.iter().any(|(_, set)| !set.coverage.complete),
-        "an incomplete analysis"
+        samples
+            .iter()
+            .any(|(_, set)| set.coverage.sampled.is_some()),
+        "an analysis of the most played games only"
     );
     assert!(
         samples

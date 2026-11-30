@@ -43,9 +43,9 @@ use steam_mcp_core::memory::{
 };
 use steam_mcp_core::model::UnixSeconds;
 use steam_mcp_core::output::{
-    DealRequest, DealSet, GameCard, GameReport, LibraryPage, LibraryQuery, ProfileOverview,
-    RecentActivity, RecommendRequest, RecommendationSet, RecommendationSource, TasteProfile,
-    WishlistView,
+    AdviceSet, DealRequest, DealSet, GameCard, GameReport, LibraryPage, LibraryQuery,
+    ProfileOverview, RecentActivity, RecommendRequest, RecommendationSet, RecommendationSource,
+    TasteProfile, WishlistView,
 };
 use steam_mcp_core::ports::Clock;
 use steam_mcp_core::{AppId, Error, SteamId};
@@ -54,13 +54,13 @@ use crate::capabilities::ClientExtensions;
 use crate::identity::AuthedUser;
 use crate::limits::{Busy, CallSlot, Limiter};
 use crate::params::{
-    BuyAdviceArgs, BuyAdviceList, CheckedRule, DELETE_ALL_CONFIRMATION, DealsArgs, Decimal,
-    DeleteAllMemoriesArgs, DeleteMemoryArgs, DeletedMemories, Depth, GameArgs, GameRef,
-    LibraryArgs, ListMemoriesArgs, MAX_EXPIRY_DAYS, MAX_GAMES, MAX_HOURS, MAX_ID_CHARS,
-    MAX_NAME_CHARS, MAX_OFFSET, MAX_TRAIT_CHARS, MAX_TRAITS, MemoryList, NoArgs, PartialAnalysis,
-    PartialReason, RecommendArgs, ResolvedGame, RuleInput, SaveMemoryArgs, SearchArgs,
-    SearchResults, TasteArgs, TasteReport, UpdateMemoryArgs, Whole, WishlistArgs, WithResolved,
-    at_most, bounded_text, minor_units, optional_text, whole,
+    BuyAdviceArgs, CheckedRule, DELETE_ALL_CONFIRMATION, DealsArgs, Decimal, DeleteAllMemoriesArgs,
+    DeleteMemoryArgs, DeletedMemories, Depth, GameArgs, GameRef, LibraryArgs, ListMemoriesArgs,
+    MAX_EXPIRY_DAYS, MAX_GAMES, MAX_HOURS, MAX_ID_CHARS, MAX_NAME_CHARS, MAX_OFFSET,
+    MAX_TRAIT_CHARS, MAX_TRAITS, MemoryList, NoArgs, PartialAnalysis, PartialReason, RecommendArgs,
+    ResolvedGame, RuleInput, SaveMemoryArgs, SearchArgs, SearchResults, TasteArgs, TasteReport,
+    UpdateMemoryArgs, Whole, WishlistArgs, WithResolved, at_most, bounded_text, minor_units,
+    optional_text, whole,
 };
 use crate::progress::ProgressRelay;
 use crate::server::SteamMcpServer;
@@ -1076,20 +1076,27 @@ async fn full_analysis(
     };
 
     let quick = advisor.taste_profile(user, AnalysisDepth::Quick, &NoProgress);
-    let profile = tokio::time::timeout(fallback, quick)
-        .await
-        .map_err(|_| Error::Upstream {
-            service: "Steam",
-            status: None,
-            message: format!(
-                "the taste analysis did not finish within {} seconds; what was fetched is \
+    let mut profile =
+        tokio::time::timeout(fallback, quick)
+            .await
+            .map_err(|_| Error::Upstream {
+                service: "Steam",
+                status: None,
+                message: format!(
+                    "the taste analysis did not finish within {} seconds; what was fetched is \
                  cached, so calling again continues from there",
-                started.elapsed().as_secs()
-            ),
-        })??;
+                    started.elapsed().as_secs()
+                ),
+            })??;
     // On a small library the quick analysis already covers everything, and
-    // then it is what was asked for.
-    let partial = (!profile.coverage.complete).then_some(partial);
+    // then it is what was asked for. Otherwise the full analysis that was
+    // asked for was cut short: that is an incomplete answer, unlike a quick
+    // analysis asked for as such.
+    let cut_short = profile.coverage.sampled.is_some() || !profile.coverage.complete;
+    if cut_short {
+        profile.coverage.complete = false;
+    }
+    let partial = cut_short.then_some(partial);
     Ok(taste_reply(profile, partial))
 }
 
@@ -1132,20 +1139,17 @@ async fn get_game(call: Call, args: GameArgs) -> ToolResult<WithResolved<GameRep
     })
 }
 
-async fn get_buy_advice(
-    call: Call,
-    args: BuyAdviceArgs,
-) -> ToolResult<WithResolved<BuyAdviceList>> {
+async fn get_buy_advice(call: Call, args: BuyAdviceArgs) -> ToolResult<WithResolved<AdviceSet>> {
     if args.games.is_empty() {
         return Err(invalid("`games` takes one to five games"));
     }
     let resolved = resolve_all(&call, &args.games, "games").await?;
     let apps: Vec<AppId> = resolved.iter().map(|r| r.app).collect();
-    let advice = call.advisor.buy_advice(call.user, &apps).await?;
+    let output = call.advisor.buy_advice(call.user, &apps).await?;
     Ok(Reply {
-        text: with_notes(&resolved, render::buy_advice(&advice)),
+        text: with_notes(&resolved, render::buy_advice(&output)),
         output: WithResolved {
-            output: BuyAdviceList { advice },
+            output,
             resolved: lookups(&resolved),
         },
     })

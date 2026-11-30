@@ -15,7 +15,7 @@ use crate::Result;
 use crate::ids::{AppId, SteamId};
 use crate::memory::{Memory, MemoryFilter, MemoryId, MemoryPatch, NewMemory, SavedMemory};
 use crate::output::{
-    BuyAdvice, DealRequest, DealSet, GameCard, GameReport, LibraryPage, LibraryQuery,
+    AdviceSet, DealRequest, DealSet, GameCard, GameReport, LibraryPage, LibraryQuery,
     ProfileOverview, RecentActivity, RecommendRequest, RecommendationSet, TasteProfile,
     WishlistView,
 };
@@ -72,12 +72,20 @@ pub trait Advisor: Send + Sync {
     async fn search_games(&self, user: SteamId, term: &str, limit: usize) -> Result<Vec<GameCard>>;
 
     /// Everything about one game in relation to the user.
-    /// [`crate::Error::NotFound`] when the app does not exist.
+    ///
+    /// [`crate::Error::NotFound`] only when the store was asked and has
+    /// no page for the app. When the store could not be asked, the error
+    /// is the transient one (never "not found"), naming the app.
     async fn game(&self, user: SteamId, app: AppId) -> Result<GameReport>;
 
-    /// Buy advice for one or more games, in the order given. Unknown app
-    /// ids fail the whole call with [`crate::Error::NotFound`].
-    async fn buy_advice(&self, user: SteamId, apps: &[AppId]) -> Result<Vec<BuyAdvice>>;
+    /// Buy advice for one or more games, in the order given.
+    ///
+    /// Every requested game is answered for: with advice, or under
+    /// [`AdviceSet::unanswered`] with the reason (no store page, or not
+    /// loaded right now). The call fails only when no requested game has
+    /// a page: with [`crate::Error::NotFound`] when the store has none
+    /// of them, with the transient error when it could not be asked.
+    async fn buy_advice(&self, user: SteamId, apps: &[AppId]) -> Result<AdviceSet>;
 
     /// The user's wishlist with current prices, best deals first.
     async fn wishlist(&self, user: SteamId, limit: usize) -> Result<WishlistView>;

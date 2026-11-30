@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::Value;
 use steam_mcp_core::AppId;
-use steam_mcp_core::model::{AppKind, Platforms, Price, Release, StoreApp};
+use steam_mcp_core::model::{AppKind, Availability, Platforms, Price, Release, StoreApp};
 
 use crate::de;
 use crate::text;
@@ -164,6 +164,9 @@ impl Entry {
                 .price_overview
                 .filter(|_| !data.is_free)
                 .and_then(PriceOverview::into_price),
+            // This endpoint answers `success: false` for an app that is
+            // not offered in the country; a page it does return is sold.
+            availability: Availability::Available,
             release: Release {
                 date: data
                     .release_date

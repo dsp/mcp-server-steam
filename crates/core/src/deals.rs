@@ -31,7 +31,16 @@
 //!
 //! The wishlist is the user's own list, so nothing is hidden from it.
 //! Entries a memory speaks against are flagged with the reason and the
-//! memory, and listed after all others.
+//! memory, and listed after all others. Entries without a store page are
+//! reported as what they are: no longer on the store, or not loaded right
+//! now.
+//!
+//! # Older copies of store pages
+//!
+//! While the store cannot be reached, pages may be older copies. A deal
+//! is a claim about the price now, so no deal is listed from such a page
+//! and a wishlist entry on one is not counted as on sale; its card says
+//! how old the data is.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +54,7 @@ use crate::model::{
 use crate::output::{
     Deal, DealRequest, DealSet, Exclusion, GameCard, Ownership, WishlistEntry, WishlistView,
 };
+use crate::ports::StalePages;
 use crate::quality::{popularity, quality};
 use crate::recommend::{
     MAX_EXCLUSIONS, applied_memories, deal_depth, discount_sentence, notes, review_share,
@@ -97,6 +107,10 @@ pub struct DealInput<'a> {
     pub price_history: &'a BTreeMap<AppId, PriceHistory>,
     pub request: &'a DealRequest,
     pub now: UnixSeconds,
+    /// Which of `apps` are older copies of their store page, served
+    /// because the store could not be reached. A deal is a claim about
+    /// the price right now, so none is made from such a page.
+    pub stale: &'a StalePages,
 }
 
 /// A discounted game that passed every filter.
@@ -187,6 +201,7 @@ pub fn deals(input: &DealInput<'_>) -> DealSet {
             .collect(),
         notes: notes(input.memories, input.now),
         degraded: false,
+        store_gaps: None,
         caveats,
     }
 }
@@ -215,6 +230,7 @@ fn offers<'a>(input: &'a DealInput<'a>) -> Screened<'a> {
     let mut caveats: Vec<String> = Vec::new();
     let mut excluded = Vec::new();
     let mut offers = Vec::new();
+    let mut unconfirmed = 0_usize;
     for app in unique.into_values() {
         let on_wishlist = wished.contains(&app.app_id);
         let featured = input.featured.list_of(app.app_id).is_some();
@@ -224,6 +240,12 @@ fn offers<'a>(input: &'a DealInput<'a>) -> Screened<'a> {
         else {
             continue;
         };
+        // The discount was there when the page was fetched; whether it
+        // still is cannot be said while the store is unreachable.
+        if input.stale.contains_key(&app.app_id) {
+            unconfirmed += 1;
+            continue;
+        }
         if !within_request(price, request) {
             continue;
         }
@@ -270,6 +292,14 @@ fn offers<'a>(input: &'a DealInput<'a>) -> Screened<'a> {
         });
     }
     offers.sort_by(offer_order);
+    if unconfirmed > 0 {
+        let games = if unconfirmed == 1 {
+            "game that was discounted when last seen is not listed: Steam could not be reached, so its current price is"
+        } else {
+            "games that were discounted when last seen are not listed: Steam could not be reached, so their current prices are"
+        };
+        caveats.push(format!("{unconfirmed} {games} unknown."));
+    }
     if !excluded.is_empty() {
         let games = if excluded.len() == 1 {
             "game was"
@@ -288,9 +318,12 @@ fn offers<'a>(input: &'a DealInput<'a>) -> Screened<'a> {
     }
 }
 
-/// The price of a released, discounted game.
+/// The price of a released, discounted game that is sold in the region.
 fn discount_of(app: &StoreApp) -> Option<&Price> {
-    let sellable = app.kind == AppKind::Game && !app.release.coming_soon && !app.is_free;
+    let sellable = app.kind == AppKind::Game
+        && !app.release.coming_soon
+        && !app.is_free
+        && app.availability.is_available();
     app.price
         .as_ref()
         .filter(|price| sellable && price.is_discounted())
@@ -412,6 +445,11 @@ pub struct WishlistInput<'a> {
     pub memories: &'a [Memory],
     pub now: UnixSeconds,
     pub limit: usize,
+    /// Which of `apps` are older copies of their store page.
+    pub stale: &'a StalePages,
+    /// Wishlist entries whose page could not be loaded right now. Every
+    /// other entry without a page in `apps` has none on the store.
+    pub unresolved: &'a [AppId],
 }
 
 /// One wishlist entry with everything computed about it.
@@ -431,8 +469,13 @@ struct WishRow<'a> {
 /// interested") stay on the list, flagged with the reason and the
 /// memory, after all others.
 ///
-/// Entries without store data (delisted, region-locked) cannot be shown
-/// and are counted in a caveat. `total` counts every wishlist entry.
+/// Entries without a store page cannot be shown. They are of two kinds,
+/// which are never mixed up: games that are **no longer on the store**
+/// (the store has no page for them), and games whose page **could not be
+/// loaded right now** and which are still on the wishlist. Each kind is
+/// listed by id and counted in its own caveat. An entry that is not sold
+/// in the user's country has a page and is shown, saying so. `total`
+/// counts every wishlist entry.
 pub fn wishlist_view(input: &WishlistInput<'_>) -> WishlistView {
     let (wishlist, taste) = (input.wishlist, input.taste);
     let metadata: BTreeMap<AppId, &StoreApp> = input.apps.iter().map(|a| (a.app_id, a)).collect();
@@ -451,8 +494,11 @@ pub fn wishlist_view(input: &WishlistInput<'_>) -> WishlistView {
                     caveats.push(caveat.clone());
                 }
             }
-            let deal =
-                discount_of(app).map(|price| deal_score(app, price, &fit, &rules, false, usable));
+            // A discount on an older copy of the page is not counted as
+            // being on sale now.
+            let deal = discount_of(app)
+                .filter(|_| !input.stale.contains_key(&app.app_id))
+                .map(|price| deal_score(app, price, &fit, &rules, false, usable));
             WishRow {
                 item,
                 app,
@@ -472,17 +518,41 @@ pub fn wishlist_view(input: &WishlistInput<'_>) -> WishlistView {
             .then_with(|| wish_order(a.item, b.item))
     });
 
-    let missing = wishlist.len() - rows.len();
-    if missing > 0 {
-        let entries = if missing == 1 {
-            "entry has"
+    let without_page = || {
+        wishlist
+            .iter()
+            .map(|item| item.app_id)
+            .filter(|id| !metadata.contains_key(id))
+    };
+    let not_loaded: Vec<AppId> = without_page()
+        .filter(|id| input.unresolved.contains(id))
+        .collect();
+    let not_on_store: Vec<AppId> = without_page()
+        .filter(|id| !input.unresolved.contains(id))
+        .collect();
+    if !not_loaded.is_empty() {
+        let entries = if not_loaded.len() == 1 {
+            "entry could not be loaded right now and is not shown; it is"
         } else {
-            "entries have"
+            "entries could not be loaded right now and are not shown; they are"
         };
         caveats.push(format!(
-            "{missing} wishlist {entries} no store data in your region (delisted or unavailable) and cannot be shown."
+            "{} wishlist {entries} still on your wishlist. Try again later.",
+            not_loaded.len()
         ));
     }
+    if !not_on_store.is_empty() {
+        let entries = if not_on_store.len() == 1 {
+            "entry is"
+        } else {
+            "entries are"
+        };
+        caveats.push(format!(
+            "{} wishlist {entries} no longer on the store (removed or delisted) and cannot be shown.",
+            not_on_store.len()
+        ));
+    }
+
     let flagged = rows.iter().filter(|row| row.objection.is_some()).count();
     if flagged > 0 {
         let entries = if flagged == 1 {
@@ -503,6 +573,7 @@ pub fn wishlist_view(input: &WishlistInput<'_>) -> WishlistView {
             .map(|row| {
                 let mut game = GameCard::from_store(row.app);
                 game.on_wishlist = true;
+                game.stale_as_of = input.stale.get(&row.app.app_id).copied();
                 game.owned = owned.get(&row.app.app_id).map(|g| Ownership::from(*g));
                 let mut memory_ids = applied_memories(&row.fit, &row.rules);
                 if let Some((_, id)) = &row.objection
@@ -527,7 +598,10 @@ pub fn wishlist_view(input: &WishlistInput<'_>) -> WishlistView {
                 }
             })
             .collect(),
+        not_on_store,
+        not_loaded,
         degraded: false,
+        store_gaps: None,
         caveats,
     }
 }
@@ -564,6 +638,10 @@ mod tests {
         apps: Vec<StoreApp>,
         memories: Vec<Memory>,
         history: BTreeMap<AppId, PriceHistory>,
+        /// Pages that are older copies: when each was fetched.
+        stale: StalePages,
+        /// Wishlist entries whose page could not be loaded.
+        unresolved: Vec<AppId>,
     }
 
     impl World {
@@ -640,6 +718,7 @@ mod tests {
                 price_history: &self.history,
                 request,
                 now: NOW,
+                stale: &self.stale,
             }
         }
 
@@ -653,6 +732,8 @@ mod tests {
                 memories: &self.memories,
                 now: NOW,
                 limit,
+                stale: &self.stale,
+                unresolved: &self.unresolved,
             })
         }
     }
@@ -907,9 +988,11 @@ mod tests {
         assert_eq!(
             view.caveats,
             [
-                "1 wishlist entry has no store data in your region (delisted or unavailable) and cannot be shown."
+                "1 wishlist entry is no longer on the store (removed or delisted) and cannot be shown."
             ]
         );
+        assert_eq!(view.not_on_store, [AppId(999)]);
+        assert!(view.not_loaded.is_empty());
         assert!(view.items.iter().all(|e| e.game.on_wishlist));
         assert!(view.items[0].taste_score.unwrap() > 80);
         assert!(
@@ -918,6 +1001,74 @@ mod tests {
         );
         assert_eq!(world.view(2).items.len(), 2);
         assert_eq!(world.view(2).total, 6);
+    }
+
+    #[test]
+    fn wishlist_entries_without_a_page_are_gone_or_not_loaded_never_mixed_up() {
+        let mut world = World::souls_fan().wish(on_sale(10, "Here", SOULS, 0));
+        for id in [900, 901, 902] {
+            world.wishlist.push(WishlistItem {
+                app_id: AppId(id),
+                priority: 0,
+                added_at: None,
+            });
+        }
+        // 900 has no store page; 901 and 902 could not be looked up.
+        world.unresolved = vec![AppId(901), AppId(902)];
+        let view = world.view(50);
+        assert_eq!(view.not_on_store, [AppId(900)]);
+        assert_eq!(view.not_loaded, [AppId(901), AppId(902)]);
+        assert_eq!(
+            view.caveats,
+            [
+                "2 wishlist entries could not be loaded right now and are not shown; they are still on your wishlist. Try again later.",
+                "1 wishlist entry is no longer on the store (removed or delisted) and cannot be shown.",
+            ]
+        );
+        assert_eq!(view.total, 4);
+    }
+
+    #[test]
+    fn a_region_locked_wishlist_entry_is_shown_and_is_no_deal() {
+        let locked = crate::testing::region_locked(on_sale(10, "Locked", SOULS, 60));
+        let world = World::souls_fan().wish(locked);
+        let view = world.view(50);
+        assert_eq!(view.items.len(), 1);
+        assert_eq!(
+            view.items[0].game.availability,
+            crate::model::Availability::NotSoldInCountry
+        );
+        assert_eq!(view.on_sale, 0);
+        assert!(view.not_on_store.is_empty() && view.not_loaded.is_empty());
+        let set = world.run(&DealRequest::default());
+        assert!(set.items.is_empty(), "{:#?}", set.items);
+    }
+
+    #[test]
+    fn an_older_copy_of_a_page_is_shown_with_its_age_and_is_no_deal() {
+        let mut world = World::souls_fan()
+            .wish(on_sale(10, "Was On Sale", SOULS, 60))
+            .wish(on_sale(11, "Is On Sale", SOULS, 50));
+        world.stale.insert(AppId(10), NOW - 3 * DAY);
+        let view = world.view(50);
+        assert_eq!(view.on_sale, 1, "only the price confirmed just now");
+        let old = view
+            .items
+            .iter()
+            .find(|e| e.game.app_id == AppId(10))
+            .unwrap();
+        assert_eq!(old.game.stale_as_of, Some(NOW - 3 * DAY));
+        assert_eq!(view.items[0].game.name, "Is On Sale");
+
+        let set = world.run(&DealRequest::default());
+        let names: Vec<&str> = set.items.iter().map(|d| d.game.name.as_str()).collect();
+        assert_eq!(names, ["Is On Sale"]);
+        assert_eq!(
+            set.caveats,
+            [
+                "1 game that was discounted when last seen is not listed: Steam could not be reached, so its current price is unknown."
+            ]
+        );
     }
 
     #[test]

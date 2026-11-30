@@ -18,12 +18,15 @@ use steam_mcp_core::memory::{
 };
 use steam_mcp_core::model::{
     AchievementProgress, FeaturedLists, OwnedGame, PlayerSummary, PriceHistory, Region,
-    ReviewSummary, SearchHit, StoreApp, UnixSeconds, WishlistItem,
+    ReviewSummary, SearchHit, UnixSeconds, WishlistItem,
 };
 use steam_mcp_core::output::{
-    Confidence, DealRequest, LibraryQuery, LibraryStatus, RecommendRequest, Verdict,
+    Confidence, DealRequest, LibraryQuery, LibraryStatus, RecommendRequest, UnansweredReason,
+    Verdict,
 };
-use steam_mcp_core::ports::{Catalog, MemoryStore, PlayerData, PriceHistoryProvider};
+use steam_mcp_core::ports::{
+    Catalog, CatalogAnswer, MemoryStore, PlayerData, PriceHistoryProvider,
+};
 use steam_mcp_core::service::{MAX_ADVICE_APPS, MAX_SEARCH_RESULTS};
 use steam_mcp_core::testing::{FakeSteam, other_user, owned, store_app};
 use steam_mcp_core::{AdvisorConfig, AppId, Error, Result, SteamId};
@@ -68,7 +71,7 @@ impl ScriptedCatalog {
 
 #[async_trait]
 impl Catalog for ScriptedCatalog {
-    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer> {
         self.regions.lock().unwrap().push(region.clone());
         if self.down || self.poison.is_some_and(|id| ids.contains(&id)) {
             return Err((self.failure)());
@@ -333,7 +336,7 @@ async fn metadata_loading_reports_progress_batch_by_batch() {
 }
 
 #[tokio::test]
-async fn a_quick_analysis_covers_the_most_played_games_and_says_it_is_partial() {
+async fn a_quick_analysis_covers_the_most_played_games_and_says_it_is_a_sample() {
     let config = AdvisorConfig {
         quick_analysis_games: 2,
         ..AdvisorConfig::default()
@@ -352,11 +355,17 @@ async fn a_quick_analysis_covers_the_most_played_games_and_says_it_is_partial() 
         .unwrap();
     assert_eq!(quick.coverage.played_games, 4);
     assert_eq!(quick.coverage.games_with_metadata, 2);
-    assert!(!quick.coverage.complete);
+    // Looking at the most played games only is what "quick" means. It
+    // is said as a fact about the analysis, and it is not incompleteness:
+    // asking again would give the same answer.
+    assert!(quick.coverage.complete);
+    let sampled = quick.coverage.sampled.expect("a quick analysis says so");
+    assert_eq!((sampled.analysed, sampled.total), (2, 4));
     assert!(
-        quick.coverage.hours_covered > 0.9,
+        sampled.playtime_share > 0.9 && quick.coverage.hours_covered > 0.9,
         "the top two hold most of the hours"
     );
+    assert!(quick.caveats.is_empty() && quick.store_gaps.is_none());
     assert!(quick.likes.iter().all(|l| l.name != "Farming Sim"));
 
     let full = world
@@ -603,13 +612,15 @@ async fn a_failed_metadata_batch_costs_those_games_only() {
 
     assert_eq!(names(&set), ["Reachable"]);
     assert!(
-        set.caveats
-            .iter()
-            .any(|c| c.starts_with("Store pages could not be loaded for some games")),
+        set.caveats.iter().any(
+            |c| c.starts_with("Store pages could not be loaded right now for 1 of the 6 games")
+        ),
         "{:?}",
         set.caveats
     );
     assert!(set.degraded, "a partial answer says that it is one");
+    let gaps = set.store_gaps.expect("the gap is counted");
+    assert_eq!((gaps.looked_up, gaps.not_loaded, gaps.stale), (6, 1, 0));
     assert!(
         set.caveats
             .iter()
@@ -636,10 +647,9 @@ async fn missing_taste_evidence_is_listed_with_the_advice() {
         "three favourites still make the case"
     );
     assert!(
-        advice
-            .missing
-            .iter()
-            .any(|m| m.starts_with("Store pages could not be loaded for some games")),
+        advice.missing.iter().any(
+            |m| m.starts_with("Store pages could not be loaded right now for 1 of the 4 games")
+        ),
         "{:?}",
         advice.missing
     );
@@ -907,7 +917,10 @@ async fn game_feedback_is_saved_under_the_stores_name() {
     // Feedback on something that is not on the store cannot be applied.
     let memory = new_memory("?", Some(feedback(999, "Ghost", GameVerdict::Liked)));
     let unknown = advisor.remember(player(), memory).await;
-    assert!(matches!(unknown, Err(Error::NotFound(what)) if what == "app 999"));
+    assert!(
+        matches!(&unknown, Err(Error::NotFound(what)) if what.starts_with("app 999 has no store page")),
+        "{unknown:?}"
+    );
     let all = advisor
         .memories(player(), &MemoryFilter::default())
         .await
@@ -1110,12 +1123,33 @@ async fn buy_advice_validates_what_it_is_asked_about() {
     assert!(invalid(advisor.buy_advice(player(), &too_many).await).contains("at most 5"));
     assert_eq!(MAX_ADVICE_APPS, 5, "the limit the tool schema promises");
 
-    let unknown = advisor.buy_advice(player(), &[AppId(50), AppId(999)]).await;
-    assert!(matches!(unknown, Err(Error::NotFound(what)) if what == "app 999"));
+    // An app without a store page costs the others nothing: it is named
+    // as such, next to the advice for the rest.
+    let mixed = advisor
+        .buy_advice(player(), &[AppId(50), AppId(999)])
+        .await
+        .unwrap();
+    assert_eq!(mixed.advice.len(), 1);
+    assert_eq!(mixed.advice[0].game.app_id, AppId(50));
+    assert_eq!(mixed.unanswered.len(), 1);
+    assert_eq!(mixed.unanswered[0].app_id, AppId(999));
+    assert_eq!(mixed.unanswered[0].reason, UnansweredReason::NoStorePage);
+    assert!(!mixed.degraded, "a wrong id is an answer, not an outage");
+    assert!(
+        mixed.caveats[0].starts_with("1 requested game has no store page"),
+        "{:?}",
+        mixed.caveats
+    );
+    // With nothing to advise on, the call fails and says why.
+    let unknown = advisor.buy_advice(player(), &[AppId(999)]).await;
+    assert!(
+        matches!(&unknown, Err(Error::NotFound(what)) if what.starts_with("app 999 has no store page")),
+        "{unknown:?}"
+    );
 
     // Order and duplicates are the caller's business.
     let asked = [AppId(51), AppId(50), AppId(51)];
-    let advice = advisor.buy_advice(player(), &asked).await.unwrap();
+    let advice = advisor.buy_advice(player(), &asked).await.unwrap().advice;
     let answered: Vec<AppId> = advice.iter().map(|a| a.game.app_id).collect();
     assert_eq!(answered, asked);
     assert_eq!(advice[0], advice[2]);
@@ -1135,7 +1169,8 @@ async fn expansions_are_judged_against_the_base_game() {
         .advisor
         .buy_advice(player(), &[AppId(60), AppId(61)])
         .await
-        .unwrap();
+        .unwrap()
+        .advice;
 
     let says = |index: usize, sentence: &str| {
         let factors = &advice[index].factors;
@@ -1158,7 +1193,8 @@ async fn expansions_are_judged_against_the_base_game() {
         .advisor
         .buy_advice(player(), &[AppId(60)])
         .await
-        .unwrap();
+        .unwrap()
+        .advice;
     let factors = &advice[0].factors;
     assert!(
         factors
@@ -1215,7 +1251,10 @@ async fn a_game_report_gathers_everything_known_about_one_game() {
     assert!(report.caveats.is_empty(), "{:?}", report.caveats);
 
     let unknown = world.advisor.game(player(), AppId(999)).await;
-    assert!(matches!(unknown, Err(Error::NotFound(what)) if what == "app 999"));
+    assert!(
+        matches!(&unknown, Err(Error::NotFound(what)) if what.starts_with("app 999 has no store page")),
+        "{unknown:?}"
+    );
 }
 
 #[tokio::test]

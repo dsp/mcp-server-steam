@@ -19,8 +19,8 @@ use steam_mcp_core::memory::{
     RecommendationLogEntry, RecommendationOutcome, Rule, Sentiment,
 };
 use steam_mcp_core::model::{
-    AppKind, DeckCompat, FeaturedLists, OwnedGame, Platforms, Price, PriceHistory, PricePoint,
-    Release, ReviewSummary, StoreApp, WishlistItem,
+    AppKind, Availability, DeckCompat, FeaturedLists, OwnedGame, Platforms, Price, PriceHistory,
+    PricePoint, Release, ReviewSummary, StoreApp, WishlistItem,
 };
 use steam_mcp_core::output::{
     BuyAdvice, DealRequest, DealSet, LibraryQuery, LibrarySort, LibraryStatus, RecommendRequest,
@@ -169,6 +169,16 @@ fn any_app(rng: &mut Rng, id: u32, universe: u32) -> StoreApp {
         short_description: rng.some(30, |_| "A game.".to_owned()),
         is_free: rng.chance(15),
         price: rng.some(80, any_price),
+        availability: *rng.pick(&[
+            Availability::Available,
+            Availability::Available,
+            Availability::Available,
+            Availability::Available,
+            Availability::Available,
+            Availability::Available,
+            Availability::NotSoldInCountry,
+            Availability::Delisted,
+        ]),
         release: Release {
             date: rng.some(70, |r| {
                 (*r.pick(&["2020-01-01", "soon", "", "2031-13-45"])).to_owned()
@@ -525,11 +535,13 @@ fn check_recommendations(
         set.items.len(),
         "{context}: a game appears twice"
     );
+    // The list is in pick order (each pick the best that is unlike the
+    // ones before it), so only the head is the maximum.
     assert!(
         set.items
-            .windows(2)
-            .all(|pair| pair[0].score >= pair[1].score),
-        "{context}: not best first"
+            .iter()
+            .all(|item| item.score <= set.items[0].score),
+        "{context}: the best is not first"
     );
     assert!(
         set.excluded.iter().all(|e| !ids.contains(&e.app_id)),
@@ -769,7 +781,7 @@ async fn exercise(seed: u64) -> Outcome {
 
     let known: Vec<AppId> = generated.apps.iter().map(|app| app.app_id).collect();
     for chunk in known.chunks(MAX_ADVICE_APPS).take(6) {
-        let advice = advisor.buy_advice(player(), chunk).await.unwrap();
+        let advice = advisor.buy_advice(player(), chunk).await.unwrap().advice;
         assert_eq!(advice.len(), chunk.len(), "seed {seed}");
         for item in &advice {
             check_advice(seed, &generated, item);
@@ -962,7 +974,8 @@ async fn games_without_tags_reviews_or_prices_are_unknown_not_bad() {
         .advisor
         .buy_advice(player(), &[AppId(10), AppId(11), AppId(12), AppId(13)])
         .await
-        .unwrap();
+        .unwrap()
+        .advice;
     for item in &advice[..3] {
         assert_eq!(item.verdict, Verdict::Consider, "{}", item.game.name);
         assert!(item.missing.iter().any(|m| m.starts_with("User reviews")));
@@ -1011,10 +1024,13 @@ async fn a_very_large_library_is_handled() {
 
     let set = world.recommend(&RecommendRequest::default()).await;
     assert_eq!(set.items.len(), 8);
-    assert!(
-        !set.coverage.complete,
-        "a quick analysis of 150 games is partial"
-    );
+    // A quick analysis looks at the 150 most played games by design:
+    // that is a sample, stated as one, and not an incomplete answer.
+    assert!(set.coverage.complete && !set.degraded);
+    let sampled = set.coverage.sampled.expect("a quick analysis says so");
+    assert_eq!(sampled.analysed, 150);
+    assert_eq!(sampled.total, set.coverage.played_games);
+    assert!(sampled.total > 1_000 && sampled.playtime_share > 0.15);
 }
 
 // ---------------------------------------------------------------------------

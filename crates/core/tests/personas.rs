@@ -19,6 +19,7 @@ mod common;
 
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use common::{DAY, QUIET, World, player};
 use steam_mcp_core::advisor::{Advisor, AnalysisDepth, NoProgress};
@@ -28,7 +29,7 @@ use steam_mcp_core::output::{
     TasteProfile, Verdict,
 };
 use steam_mcp_core::testing::{FakeSteam, owned, price, store_app};
-use steam_mcp_core::{AppId, SteamId};
+use steam_mcp_core::{AdvisorConfig, AppId, SteamId};
 
 struct G(
     u32,          // app id
@@ -531,6 +532,11 @@ fn is_filler(name: &str) -> bool {
     name.contains(" #")
 }
 
+/// How many backlog-only calls the hoarder makes: enough to examine
+/// 1,154 backlog games at 240 lookups a call, and to be shown the best
+/// of them eight at a time.
+const BACKLOG_CALLS: u32 = 6;
+
 fn backlog_only(limit: usize) -> RecommendRequest {
     RecommendRequest {
         sources: vec![RecommendationSource::Backlog],
@@ -762,45 +768,86 @@ async fn the_hoarder_is_shown_sequels_and_genre_matches_not_bundle_filler() {
     );
 
     // The backlog: twelve real unplayed games among 1,138 bundle keys,
-    // far more than one request may look up. The answer says how much
-    // it looked at, and asking on the following days walks through the
-    // rest. One pass takes about eleven days here (half of each day's
-    // lookups go to games whose names continue a series the user played,
-    // and the bundle filler looks like that); within it the unplayed
-    // souls-like and the two RPGs are found and shown, and nothing is
-    // shown twice.
+    // far more than one request may look up. The catalog keeps what it
+    // fetched, so every call spends its lookups on games that were never
+    // examined and ranks everything examined so far. The answer says how
+    // far it has come, and a handful of calls later (on the same day:
+    // nothing here waits for the calendar) the whole backlog has been
+    // examined and stays examined. By then the unplayed souls-like, the
+    // two RPGs and the exploration game have all been shown, and nothing
+    // was shown twice.
     assert!(
-        answers
-            .backlog
-            .caveats
-            .iter()
-            .any(|c| c.contains("backlog games this time")),
-        "the answer says how much of the backlog it looked at: {:?}",
+        answers.backlog.caveats.iter().any(|c| c.contains(
+            "backlog games have been examined so far; the rest will be examined over the next calls"
+        )),
+        "the answer says how much of the backlog it has examined: {:?}",
         answers.backlog.caveats
     );
     let world = world_for(&hoarder());
-    let mut week = String::new();
+    let per_call = AdvisorConfig::default().candidate_cap as u64;
+    let mut report = String::new();
     let mut shown: Vec<String> = Vec::new();
-    for day in 1..=12 {
+    let mut examined = 0;
+    let mut calls_to_complete = None;
+    for call in 1..=BACKLOG_CALLS {
+        let before = world.steam.upstream_lookups.load(Ordering::SeqCst);
         let set = world.recommend(&backlog_only(8)).await;
-        let today: Vec<String> = set.items.iter().map(|i| i.game.name.clone()).collect();
-        let _ = writeln!(week, "  day {day}: {today:?}");
-        assert!(
-            today.iter().all(|name| !shown.contains(name)),
-            "day {day} repeats an earlier day: {today:?}"
+        let lookups = world.steam.upstream_lookups.load(Ordering::SeqCst) - before;
+        let coverage = set.backlog.expect("a backlog request reports its coverage");
+        let now: Vec<String> = set.items.iter().map(|i| i.game.name.clone()).collect();
+        let _ = writeln!(
+            report,
+            "  call {call}: examined {} of {}, {lookups} lookups: {now:?}",
+            coverage.examined, coverage.total
         );
-        shown.extend(today);
-        world.clock.advance(DAY);
+        assert_eq!(coverage.total, 1_154, "the backlog of this library");
+        assert!(coverage.examined >= examined, "coverage never shrinks");
+        examined = coverage.examined;
+        // Upstream work per call stays bounded: the played games once,
+        // then at most the candidate cap.
+        let evidence = if call == 1 { 60 } else { 0 };
+        assert!(
+            lookups <= per_call + evidence,
+            "call {call} made {lookups} lookups"
+        );
+        let stated = set
+            .caveats
+            .iter()
+            .any(|c| c.contains("backlog games have been examined so far"));
+        assert_eq!(
+            stated,
+            coverage.examined < coverage.total,
+            "partial coverage is stated, complete coverage is not: {:?}",
+            set.caveats
+        );
+        if coverage.examined == coverage.total && calls_to_complete.is_none() {
+            calls_to_complete = Some(call);
+        }
+        assert!(
+            now.iter().all(|name| !shown.contains(name)),
+            "call {call} repeats an earlier one: {now:?}"
+        );
+        shown.extend(now);
     }
-    println!("backlog, day by day:\n{week}");
+    println!("backlog, call by call:\n{report}");
     if let Some(dir) = std::env::var_os("PERSONA_REPORT_DIR") {
-        let file = std::path::PathBuf::from(dir).join("hoarder_backlog_days.txt");
-        std::fs::write(file, &week).unwrap();
+        let file = std::path::PathBuf::from(dir).join("hoarder_backlog_calls.txt");
+        std::fs::write(file, &report).unwrap();
     }
-    for wanted in ["Lies of P", "Clair Obscur: Expedition 33", "Disco Elysium"] {
+    assert_eq!(
+        calls_to_complete,
+        Some(5),
+        "1,154 games at 240 lookups a call:\n{report}"
+    );
+    for wanted in [
+        "Lies of P",
+        "Disco Elysium",
+        "Outer Wilds",
+        "Clair Obscur: Expedition 33",
+    ] {
         assert!(
             shown.iter().any(|name| name == wanted),
-            "{wanted} was not found in twelve days:\n{week}"
+            "{wanted} was not shown in {BACKLOG_CALLS} calls:\n{report}"
         );
     }
 

@@ -383,7 +383,8 @@ async fn owned_free_and_unreleased_games_get_a_decisive_answer() {
         .advisor
         .buy_advice(player(), &[AppId(1), AppId(51), AppId(52)])
         .await
-        .unwrap();
+        .unwrap()
+        .advice;
 
     let verdicts: Vec<Verdict> = advice.iter().map(|a| a.verdict).collect();
     assert_eq!(

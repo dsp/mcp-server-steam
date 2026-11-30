@@ -16,7 +16,7 @@
 //!
 //! | Namespace | Key | Value |
 //! |---|---|---|
-//! | `steam.app.v2` | `{app id}:{COUNTRY}:{language}` | a store page with its availability, or "the store has no page" |
+//! | `steam.app.v3` | `{app id}:{COUNTRY}:{language}` | a store page with its availability, or "the store has no page" |
 //! | `steam.featured.v2` | `{COUNTRY}:{language}` | the featured lists (app ids) |
 //! | `itad.price_history.v2` | `{app id}:{COUNTRY}` | price history, or "not tracked" |
 //! | `steam.tags.v2` | `{language}` | the tag dictionary |
@@ -29,7 +29,10 @@
 //! # What is known about each app
 //!
 //! For every app and region the catalog keeps one of three states, and
-//! [`CachedCatalog::lookup`] reports them as such:
+//! reports them as such, through the [`Catalog`] port
+//! ([`steam_mcp_core::ports::CatalogAnswer`]) and through
+//! [`CachedCatalog::lookup`], which adds the store's raw availability
+//! flags:
 //!
 //! - **found**: a cache entry holding the page ([`AppPage`]: the store
 //!   page plus the store's availability flags), with the time it was
@@ -46,7 +49,17 @@
 //! but only up to [`CacheTtls::max_stale_app`] after it was fetched, and
 //! without its price once it is older than [`CacheTtls::max_stale_price`]:
 //! an old description is still a description, an old price is a wrong
-//! price. Expired "no page" entries are never used that way.
+//! price. Expired "no page" entries are never used that way. A page served
+//! like this is marked `stale` with the time it was fetched, so that
+//! nothing above presents it as current.
+//!
+//! # Answering from the cache alone
+//!
+//! [`Catalog::cached_apps`] reads what is stored and asks nobody. It
+//! returns pages of any age (marked `stale` once past their freshness,
+//! and without a price once that is too old to quote): tags and genres of
+//! a page from last month still say what kind of game it is, which is all
+//! a caller needs to decide which pages are worth fetching again.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -59,9 +72,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use steam_mcp_core::model::{
     AchievementProgress, FeaturedLists, OwnedGame, PlayerSummary, PriceHistory, Region, SearchHit,
-    StoreApp, UnixSeconds, WishlistItem,
+    UnixSeconds, WishlistItem,
 };
-use steam_mcp_core::ports::{Catalog, Clock, KeyValueCache, PlayerData, PriceHistoryProvider};
+use steam_mcp_core::ports::{
+    Catalog, CatalogAnswer, CatalogApp, Clock, KeyValueCache, PlayerData, PriceHistoryProvider,
+};
 use steam_mcp_core::{AppId, Error, Result, SteamId};
 
 use crate::region::Locale;
@@ -71,8 +86,9 @@ use crate::store::{AppLookup, AppPage, AppSource, Availability, DEFAULT_TAG_TTL,
 // incompatibly; entries that no longer parse are treated as missing, so a
 // forgotten bump costs a refetch, not an error. `v2`: pages are stored
 // with their availability, and every text in them has been cleaned and
-// bounded, which `v1` entries were not.
-const APPS: &str = "steam.app.v2";
+// bounded, which `v1` entries were not. `v3`: the page itself says whether
+// the app is sold in the country.
+const APPS: &str = "steam.app.v3";
 const FEATURED: &str = "steam.featured.v2";
 const PRICE_HISTORY: &str = "itad.price_history.v2";
 
@@ -253,33 +269,38 @@ pub struct CatalogLookup {
     pub failure: Option<Error>,
 }
 
-/// An [`AppSource`] over a plain [`Catalog`], whose contract is that an
-/// app left out of a successful answer has no page.
+impl From<CachedApp> for CatalogApp {
+    fn from(cached: CachedApp) -> Self {
+        CatalogApp {
+            app: cached.page.app,
+            fetched_at: cached.fetched_at,
+            stale: cached.stale,
+        }
+    }
+}
+
+/// An [`AppSource`] over a plain [`Catalog`]. The port already tells the
+/// three states apart; a call that fails as a whole leaves every app
+/// unresolved.
 struct PortSource(Arc<dyn Catalog>);
 
 #[async_trait]
 impl AppSource for PortSource {
     async fn lookup(&self, ids: &[AppId], region: &Region) -> Result<AppLookup> {
         Ok(match self.0.apps(ids, region).await {
-            Ok(apps) => {
-                let found: HashSet<AppId> = apps.iter().map(|app| app.app_id).collect();
-                AppLookup {
-                    missing: ids
-                        .iter()
-                        .copied()
-                        .filter(|id| !found.contains(id))
-                        .collect(),
-                    found: apps
-                        .into_iter()
-                        .map(|app| AppPage {
-                            app,
-                            availability: Availability::default(),
-                        })
-                        .collect(),
-                    unresolved: Vec::new(),
-                    failure: None,
-                }
-            }
+            Ok(answer) => AppLookup {
+                found: answer
+                    .found
+                    .into_iter()
+                    .map(|page| AppPage {
+                        availability: Availability::of(page.app.availability),
+                        app: page.app,
+                    })
+                    .collect(),
+                missing: answer.missing,
+                unresolved: answer.unresolved,
+                failure: answer.failure,
+            },
             Err(error) => AppLookup {
                 unresolved: ids.to_vec(),
                 failure: Some(error),
@@ -294,13 +315,11 @@ impl AppSource for PortSource {
 /// # Degraded mode
 ///
 /// When the store fails, [`Catalog::apps`] answers with whatever it has
-/// cached: fresh pages, and expired ones within the limits described in
-/// the module documentation. Apps it has nothing for are then missing from
-/// the result even though they may exist; the port cannot say so, but
-/// [`CachedCatalog::lookup`] can. It only returns the error when it has no
-/// page at all for the request, which is always the case for a single app
-/// that was never cached, so [`Catalog::app`] does not turn an outage into
-/// "no such app".
+/// cached: fresh pages, and expired ones (marked `stale`) within the
+/// limits described in the module documentation. Apps it has nothing for
+/// are reported as `unresolved`, with the failure next to them: they may
+/// well exist. The call itself only fails for a request that could never
+/// work and for cancellation.
 pub struct CachedCatalog {
     inner: Arc<dyn Catalog>,
     source: Arc<dyn AppSource>,
@@ -312,10 +331,10 @@ pub struct CachedCatalog {
 }
 
 impl CachedCatalog {
-    /// Caches a plain [`Catalog`]. An app that `inner` leaves out of a
-    /// successful answer is remembered as having no page, as the port's
-    /// contract says. For a source that can tell "no page" from "could
-    /// not look it up", use [`CachedCatalog::over`].
+    /// Caches a plain [`Catalog`]. What `inner` reports as having no page
+    /// is remembered as such; what it could not look up is not. For a
+    /// store that also reports raw availability flags, use
+    /// [`CachedCatalog::over`].
     pub fn new(
         inner: Arc<dyn Catalog>,
         cache: Arc<dyn KeyValueCache>,
@@ -374,10 +393,10 @@ impl CachedCatalog {
     /// What is known about each of `ids` in `region`, asking the store
     /// only for apps without a fresh cache entry.
     ///
-    /// This is [`Catalog::apps`] without the loss of information: it
-    /// keeps apps the store has no page for apart from apps that could
-    /// not be looked up, and says how old each page is and whether it is
-    /// served stale.
+    /// This is [`Catalog::apps`] with the store's raw availability flags
+    /// next to each page: it keeps apps the store has no page for apart
+    /// from apps that could not be looked up, and says how old each page
+    /// is and whether it is served stale.
     pub async fn lookup(&self, ids: &[AppId], region: &Region) -> Result<CatalogLookup> {
         let locale = Locale::new(region)?;
         let key_of = |id: AppId| format!("{id}:{}:{}", locale.country, locale.language);
@@ -390,7 +409,7 @@ impl CachedCatalog {
         let mut settled: HashSet<AppId> = HashSet::new();
         // Expired pages, for when the store cannot be asked.
         let mut stale: HashMap<AppId, CachedApp> = HashMap::new();
-        let wanted: Vec<String> = keys.keys().cloned().collect();
+        let wanted: Vec<String> = ids.iter().map(|id| key_of(*id)).collect();
         match self.documents.cache.get_many(APPS, &wanted).await {
             Ok(entries) => {
                 for (key, entry) in entries {
@@ -495,21 +514,80 @@ impl CachedCatalog {
         result.failure = fetched.failure;
         Ok(result)
     }
+
+    /// What the cache holds about each of `ids`, without asking the store.
+    async fn stored(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer> {
+        let locale = Locale::new(region)?;
+        let key_of = |id: AppId| format!("{id}:{}:{}", locale.country, locale.language);
+        let mut seen = HashSet::new();
+        let ids: Vec<AppId> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let keys: HashMap<String, AppId> = ids.iter().map(|id| (key_of(*id), *id)).collect();
+        let wanted: Vec<String> = ids.iter().map(|id| key_of(*id)).collect();
+        let now = self.documents.clock.now();
+
+        let mut answer = CatalogAnswer::default();
+        let mut known: HashSet<AppId> = HashSet::new();
+        match self.documents.cache.get_many(APPS, &wanted).await {
+            Ok(entries) => {
+                for (key, entry) in entries {
+                    let (Some(id), Ok(stored)) = (
+                        keys.get(&key),
+                        serde_json::from_str::<StoredApp>(&entry.value),
+                    ) else {
+                        continue;
+                    };
+                    let fresh = entry.is_fresh(now);
+                    match stored.page {
+                        Some(mut page) => {
+                            // A price too old to quote is not handed out,
+                            // whoever asks.
+                            if !fresh && !within(entry.stored_at, now, self.ttls.max_stale_price) {
+                                page.app.price = None;
+                            }
+                            known.insert(*id);
+                            answer.found.push(CatalogApp {
+                                app: page.app,
+                                fetched_at: entry.stored_at,
+                                stale: !fresh,
+                            });
+                        }
+                        // "No page" is believed for as long as a page
+                        // would be served; after that the store is asked
+                        // again.
+                        None if fresh || within(entry.stored_at, now, self.ttls.max_stale_app) => {
+                            known.insert(*id);
+                            answer.missing.push(*id);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(namespace = APPS, %error, "cache read failed"),
+        }
+        answer.unresolved = ids.into_iter().filter(|id| !known.contains(id)).collect();
+        Ok(answer)
+    }
 }
 
 #[async_trait]
 impl Catalog for CachedCatalog {
-    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer> {
         let lookup = self.lookup(ids, region).await?;
         match lookup.failure {
             // A request that was wrong is not papered over with what
             // happens to be cached.
             Some(error) if !may_serve_stale(&error) => Err(error),
-            // Nothing at all to show for a failed lookup: an error, so
-            // that an outage does not read as "none of these exist".
-            Some(error) if lookup.found.is_empty() && !lookup.unresolved.is_empty() => Err(error),
-            _ => Ok(lookup.found.into_iter().map(|app| app.page.app).collect()),
+            failure => Ok(CatalogAnswer {
+                found: lookup.found.into_iter().map(CatalogApp::from).collect(),
+                missing: lookup.missing,
+                unresolved: lookup.unresolved,
+                failure,
+            }),
         }
+    }
+
+    async fn cached_apps(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer> {
+        self.stored(ids, region).await
     }
 
     /// Search results are remembered in process memory only, never in the

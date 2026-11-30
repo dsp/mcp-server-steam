@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use steam_mcp_client::{AppSource, Availability, SteamStore};
-use steam_mcp_core::model::{AppKind, DeckCompat, Region, StoreApp};
-use steam_mcp_core::ports::Catalog;
+use steam_mcp_core::model::{AppKind, Availability as Sellable, DeckCompat, Region, StoreApp};
+use steam_mcp_core::ports::{AppAnswer, Catalog};
 use steam_mcp_core::testing::{FixedClock, InMemoryCache};
 use steam_mcp_core::{AppId, Error};
 use wiremock::matchers::{header, method, path, query_param};
@@ -153,7 +153,8 @@ async fn one_batched_call_yields_price_reviews_tags_and_deck_status() {
         .client()
         .apps(&[CYBERPUNK], &us())
         .await
-        .expect("apps");
+        .expect("apps")
+        .into_apps();
     assert_eq!(apps.len(), 1);
     let app = &apps[0];
 
@@ -248,7 +249,8 @@ async fn free_games_dlc_and_unknown_ids_are_told_apart() {
         .client()
         .apps(&[PORTAL_2, TF2, dlc, unknown], &us())
         .await
-        .expect("apps");
+        .expect("apps")
+        .into_apps();
     assert_eq!(apps.len(), 3, "the unknown id and the package are absent");
 
     let portal = by_id(&apps, PORTAL_2);
@@ -315,7 +317,12 @@ async fn large_requests_are_split_into_batches() {
 
     let mut ids: Vec<AppId> = (1..=120).map(AppId).collect();
     ids.extend([AppId(5), AppId(5), AppId(120)]);
-    let apps = hosts.client().apps(&ids, &us()).await.expect("apps");
+    let apps = hosts
+        .client()
+        .apps(&ids, &us())
+        .await
+        .expect("apps")
+        .into_apps();
 
     let returned: BTreeSet<u32> = apps.iter().map(|app| app.app_id.0).collect();
     assert_eq!(apps.len(), 120, "duplicates in the request are collapsed");
@@ -351,7 +358,8 @@ async fn store_pages_are_the_fallback_when_get_items_is_down() {
         .client()
         .apps(&[CYBERPUNK, TF2, AppId(999_999_999)], &us())
         .await
-        .expect("fallback");
+        .expect("fallback")
+        .into_apps();
     assert_eq!(apps.len(), 2);
 
     let cyberpunk = by_id(&apps, CYBERPUNK);
@@ -413,22 +421,29 @@ async fn the_fallback_is_refused_for_more_apps_than_its_limit() {
     let hosts = Hosts::start().await;
     hosts.api(GET_ITEMS, ResponseTemplate::new(503)).await;
 
-    let err = hosts
+    let answer = hosts
         .client()
         .with_fallback_limit(2)
         .apps(&[CYBERPUNK, TF2, PORTAL_2], &us())
         .await
-        .expect_err("too many for the per-app endpoint");
+        .expect("answered per app");
+    assert!(answer.found.is_empty() && answer.missing.is_empty());
+    assert_eq!(
+        answer.unresolved.len(),
+        3,
+        "too many for the per-app endpoint"
+    );
     assert!(
         matches!(
-            err,
-            Error::Upstream {
+            answer.failure,
+            Some(Error::Upstream {
                 service: "Steam Web API",
                 status: Some(503),
                 ..
-            }
+            })
         ),
-        "{err:?}"
+        "{:?}",
+        answer.failure
     );
     assert!(requests_to(&hosts.store, APPDETAILS).await.is_empty());
 }
@@ -439,20 +454,22 @@ async fn when_the_fallback_fails_too_the_primary_error_is_reported() {
     hosts.api(GET_ITEMS, ResponseTemplate::new(429)).await;
     hosts.store(APPDETAILS, ResponseTemplate::new(500)).await;
 
-    let err = hosts
+    let answer = hosts
         .client()
         .apps(&[CYBERPUNK], &us())
         .await
-        .expect_err("both sources down");
+        .expect("answered per app");
+    assert_eq!(answer.unresolved, [CYBERPUNK], "both sources down");
     assert!(
         matches!(
-            err,
-            Error::RateLimited {
+            answer.failure,
+            Some(Error::RateLimited {
                 service: "Steam Web API",
                 ..
-            }
+            })
         ),
-        "{err:?}"
+        "{:?}",
+        answer.failure
     );
 }
 
@@ -485,7 +502,11 @@ async fn an_app_a_successful_batch_leaves_out_has_no_page_and_costs_nothing_more
     assert!(hosts.store_page_requests().await.is_empty());
 
     // Through the port the same answer is simply one page.
-    let apps = client.apps(&[CYBERPUNK, TF2], &us()).await.expect("apps");
+    let apps = client
+        .apps(&[CYBERPUNK, TF2], &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(apps.len(), 1);
 }
 
@@ -562,9 +583,11 @@ async fn apps_that_could_not_be_looked_up_are_not_reported_as_missing() {
     );
     assert!(requests_to(&hosts.store, APPDETAILS).await.is_empty());
 
-    // Through the port, where leaving an app out means "no page", this
-    // is an error.
-    assert!(client.apps(&asked, &us()).await.is_err());
+    // The port says the same: not one of them is called missing.
+    let answer = client.apps(&asked, &us()).await.expect("answered per app");
+    assert!(answer.found.is_empty() && answer.missing.is_empty());
+    assert_eq!(answer.unresolved.len(), asked.len());
+    assert!(answer.failure.is_some_and(|error| error.is_transient()));
 }
 
 /// One failed batch among several: its apps are unresolved, everything
@@ -657,6 +680,31 @@ async fn availability_flags_are_kept_with_the_page() {
         .find(|page| page.app.app_id == AppId(20))
         .expect("page");
     assert_eq!(locked.app.price, None);
+    // And the page itself says what the flags mean for a buyer.
+    let meaning = |id: u32| {
+        lookup
+            .found
+            .iter()
+            .find(|page| page.app.app_id == AppId(id))
+            .unwrap_or_else(|| panic!("app {id}"))
+            .app
+            .availability
+    };
+    assert_eq!(meaning(10), Sellable::Available);
+    assert_eq!(meaning(20), Sellable::NotSoldInCountry);
+    assert_eq!(meaning(30), Sellable::Available, "silence is not a no");
+    let hidden = Availability {
+        visible: Some(false),
+        restricted_in_country: false,
+    };
+    assert_eq!(hidden.meaning(), Sellable::Delisted);
+    for meaning in [
+        Sellable::Available,
+        Sellable::NotSoldInCountry,
+        Sellable::Delisted,
+    ] {
+        assert_eq!(Availability::of(meaning).meaning(), meaning);
+    }
     assert!(lookup.missing.is_empty());
 }
 
@@ -689,7 +737,7 @@ async fn concurrent_requests_share_one_currency_probe() {
         client.apps(&[CYBERPUNK], &region),
     );
     for apps in [a, b, c, d] {
-        let apps = apps.expect("apps");
+        let apps = apps.expect("apps").into_apps();
         assert_eq!(
             by_id(&apps, CYBERPUNK)
                 .price
@@ -719,7 +767,11 @@ async fn tag_names_fall_back_to_the_store_and_are_fetched_once() {
 
     let client = hosts.client();
     for _ in 0..2 {
-        let apps = client.apps(&[CYBERPUNK], &us()).await.expect("apps");
+        let apps = client
+            .apps(&[CYBERPUNK], &us())
+            .await
+            .expect("apps")
+            .into_apps();
         // Only the tags the smaller list knows are named.
         assert_eq!(apps[0].tags, ["RPG", "First-Person"]);
     }
@@ -735,12 +787,14 @@ async fn without_any_tag_list_apps_are_not_returned_tagless() {
     hosts.api(TAG_LIST, ResponseTemplate::new(500)).await;
     hosts.store(POPULAR_TAGS, ResponseTemplate::new(500)).await;
 
-    let err = hosts
+    let answer = hosts
         .client()
         .apps(&[CYBERPUNK], &us())
         .await
-        .expect_err("no tag names");
-    assert!(err.is_transient(), "{err:?}");
+        .expect("answered per app");
+    assert!(answer.found.is_empty(), "no tag names: no page");
+    assert_eq!(answer.unresolved, [CYBERPUNK]);
+    assert!(answer.failure.is_some_and(|error| error.is_transient()));
 }
 
 #[tokio::test]
@@ -769,17 +823,29 @@ async fn the_tag_list_survives_restarts_and_outages_through_the_cache() {
             .with_tag_cache(cache.clone(), clock.clone(), week)
     };
 
-    let first = new_client().apps(&[CYBERPUNK], &us()).await.expect("apps");
+    let first = new_client()
+        .apps(&[CYBERPUNK], &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(first[0].tags.len(), 5);
 
     // A new process finds the list in the shared cache.
-    let second = new_client().apps(&[CYBERPUNK], &us()).await.expect("apps");
+    let second = new_client()
+        .apps(&[CYBERPUNK], &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(second[0].tags.len(), 5);
     assert_eq!(requests_to(&hosts.api, TAG_LIST).await.len(), 1);
 
     // Past its lifetime, with Steam failing, the old list is still used.
     clock.advance(8 * 24 * 3600);
-    let third = new_client().apps(&[CYBERPUNK], &us()).await.expect("apps");
+    let third = new_client()
+        .apps(&[CYBERPUNK], &us())
+        .await
+        .expect("apps")
+        .into_apps();
     assert_eq!(third[0].tags.len(), 5);
     assert!(requests_to(&hosts.api, TAG_LIST).await.len() > 1);
 }
@@ -811,7 +877,11 @@ async fn the_currency_comes_from_the_store_and_is_asked_once_per_country() {
     let client = hosts.client();
     let uk = region("gb", "english");
     for _ in 0..2 {
-        let apps = client.apps(&[CYBERPUNK], &uk).await.expect("apps");
+        let apps = client
+            .apps(&[CYBERPUNK], &uk)
+            .await
+            .expect("apps")
+            .into_apps();
         assert_eq!(apps[0].price.as_ref().expect("price").currency, "EUR");
     }
     let sent = requests_to(&hosts.api, GET_ITEMS).await;
@@ -836,7 +906,8 @@ async fn an_unconfirmed_currency_falls_back_to_the_table() {
         let apps = client
             .apps(&[CYBERPUNK], &region(country, "english"))
             .await
-            .expect("apps");
+            .expect("apps")
+            .into_apps();
         assert_eq!(
             apps[0].price.as_ref().expect("price").currency,
             currency,
@@ -862,7 +933,8 @@ async fn works_without_a_key_and_sends_none() {
         .client_with_key(None)
         .apps(&[PORTAL_2], &us())
         .await
-        .expect("public data needs no key");
+        .expect("public data needs no key")
+        .into_apps();
     assert_eq!(apps.len(), 1);
     for request in hosts.api.received_requests().await.expect("recorded") {
         assert!(request.headers.get("x-webapi-key").is_none());
@@ -879,18 +951,25 @@ async fn single_app_lookup_distinguishes_unknown_from_unavailable() {
         .api(TAG_LIST, ok("synthetic/tag_list_store.json"))
         .await;
     let client = hosts.client();
-    assert_eq!(
-        client
-            .app(AppId(999_999_999), &us())
-            .await
-            .expect("answered"),
-        None
+    let unknown = client
+        .app(AppId(999_999_999), &us())
+        .await
+        .expect("answered");
+    assert!(matches!(unknown, AppAnswer::Missing), "{unknown:?}");
+    let known = client.app(PORTAL_2, &us()).await.expect("answered");
+    assert!(
+        matches!(&known, AppAnswer::Found(page) if page.app.app_id == PORTAL_2 && !page.stale),
+        "{known:?}"
     );
 
     let down = Hosts::start().await;
     down.api(GET_ITEMS, ResponseTemplate::new(500)).await;
     down.store(APPDETAILS, ResponseTemplate::new(500)).await;
-    assert!(down.client().app(PORTAL_2, &us()).await.is_err());
+    let unavailable = down.client().app(PORTAL_2, &us()).await.expect("answered");
+    assert!(
+        matches!(&unavailable, AppAnswer::Unresolved(error) if error.is_transient()),
+        "{unavailable:?}"
+    );
 }
 
 #[tokio::test]
@@ -1169,7 +1248,8 @@ async fn store_text_is_bounded_and_made_plain_before_it_is_passed_on() {
         .client()
         .apps(&[AppId(10)], &us())
         .await
-        .expect("apps");
+        .expect("apps")
+        .into_apps();
     let app = &apps[0];
     assert!(
         app.name.starts_with("Nice Game SYSTEM: AAAA"),
@@ -1244,7 +1324,8 @@ async fn store_page_text_is_bounded_and_made_plain_too() {
         .client()
         .apps(&[AppId(10)], &us())
         .await
-        .expect("apps");
+        .expect("apps")
+        .into_apps();
     let app = &apps[0];
     assert!(app.name.starts_with("Page BBBB"), "{}", app.name);
     assert!(plain(&app.name, 120));

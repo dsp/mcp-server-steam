@@ -770,6 +770,7 @@ impl Harness {
             openid_endpoint: Some(world.steam.openid_endpoint()),
             metadata_fetcher: Some(world.documents.clone()),
             oauth_limits: setup.limits,
+            ..Overrides::default()
         };
         let backend = bootstrap::build_services_with(&config, overrides)
             .await

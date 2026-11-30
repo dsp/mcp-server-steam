@@ -13,8 +13,14 @@
 //! 5. a memory hard-blocks it (an avoided trait, "not interested"), or a
 //!    platform or minimum-review rule is demonstrably broken → `Skip`,
 //!    with the memory as a weight-3 factor;
-//! 6. it is released, not free and has no price in the user's region →
-//!    `NoAdvice`: it appears not to be sold there, or is delisted.
+//! 6. the store says it is not sold in the user's country, or that it
+//!    has been delisted → `NoAdvice`, in those words;
+//! 7. it is released, not free and the store, asked just now, lists no
+//!    price for the user's region → `NoAdvice`: there is nothing to buy.
+//!
+//! A price that is missing because the store could not be reached is none
+//! of these. It is *unknown*: the game is weighed without its price, the
+//! advice says so, and it never says `BuyNow` or `WaitForSale`.
 //!
 //! **Otherwise** three judgements are formed from the factors:
 //!
@@ -58,7 +64,15 @@
 //! `High`, three `Medium`, fewer `Low`. Without knowing the user's taste
 //! the advice is therefore never better than `Low`. Confidence is then
 //! lowered one step when ownership could not be checked (private or
-//! unavailable library) and when a saved rule could not be checked.
+//! unavailable library), when a saved rule could not be checked, and when
+//! the store page is an older copy.
+//!
+//! # Older copies of the store page
+//!
+//! When the store cannot be reached, the page may be a copy from earlier
+//! ([`AdviceInput::stale_as_of`]). Its price is then the price at that
+//! time: the advice names the age, never says `BuyNow` on it, and lists
+//! it under `missing`.
 //!
 //! # Missing data is unknown
 //!
@@ -70,7 +84,9 @@
 
 use crate::constraints::{ConstraintKind, Constraints, Evaluation, Unverified, Violation};
 use crate::memory::{GameVerdict, Memory, Sentiment};
-use crate::model::{AppKind, OwnedGame, Price, PriceHistory, PricePoint, StoreApp, UnixSeconds};
+use crate::model::{
+    AppKind, Availability, OwnedGame, Price, PriceHistory, PricePoint, StoreApp, UnixSeconds,
+};
 use crate::output::{
     BuyAdvice, Confidence, Direction, Factor, GameCard, Ownership, Signal, TasteMatch, Verdict,
     hours,
@@ -171,6 +187,9 @@ pub struct AdviceInput<'a> {
     pub library: LibraryAccess,
     pub memories: &'a [Memory],
     pub price_history: PriceHistoryStatus<'a>,
+    /// Set when the store could not be reached and `app` is an older
+    /// copy of the page: when that copy was fetched.
+    pub stale_as_of: Option<UnixSeconds>,
     pub now: UnixSeconds,
 }
 
@@ -219,26 +238,36 @@ enum SpendingMiss {
 }
 
 /// Whether, and how, an app can be bought. Every "is there a price"
-/// decision of the advice goes through [`availability`], so a future
-/// explicit availability field on the store data plugs in there.
-enum Availability<'a> {
+/// decision of the advice goes through [`offer`].
+enum Offer<'a> {
     Priced(&'a Price),
     Free,
     Unreleased,
-    /// Released and not free, yet no price is listed for the region.
-    NotSold,
+    /// The store says it does not sell the app in the user's country.
+    NotSoldInCountry,
+    /// The store says the page is hidden or the app was delisted.
+    Delisted,
+    /// Released, not free, and the store, asked just now, lists no price
+    /// for the region.
+    NoPriceListed,
+    /// The price is not known: the store could not be reached and the
+    /// copy of the page at hand is too old to quote a price from.
+    PriceUnknown,
 }
 
-fn availability(app: &StoreApp) -> Availability<'_> {
+fn offer(app: &StoreApp, stale: bool) -> Offer<'_> {
     if app.release.coming_soon {
-        Availability::Unreleased
-    } else if app.is_free {
-        Availability::Free
-    } else {
-        match &app.price {
-            Some(price) => Availability::Priced(price),
-            None => Availability::NotSold,
-        }
+        return Offer::Unreleased;
+    }
+    if app.is_free {
+        return Offer::Free;
+    }
+    match (app.availability, &app.price) {
+        (Availability::NotSoldInCountry, _) => Offer::NotSoldInCountry,
+        (Availability::Delisted, _) => Offer::Delisted,
+        (Availability::Available, Some(price)) => Offer::Priced(price),
+        (Availability::Available, None) if stale => Offer::PriceUnknown,
+        (Availability::Available, None) => Offer::NoPriceListed,
     }
 }
 
@@ -272,6 +301,7 @@ pub fn advise(input: &AdviceInput<'_>) -> BuyAdvice {
     if judged && input.library != LibraryAccess::Available {
         confidence = lower(confidence);
     }
+    let (verdict, confidence) = weighing.older_copy(verdict, confidence);
     weighing.finish(verdict, confidence)
 }
 
@@ -306,6 +336,41 @@ impl<'a> Weighing<'a> {
         self.missing.push(format!(
             "Ownership could not be checked: {why}, so you may already own this game."
         ));
+    }
+
+    fn is_stale(&self) -> bool {
+        self.input.stale_as_of.is_some()
+    }
+
+    /// What an older copy of the store page does to a verdict: it is
+    /// named with its age, it never carries a "buy now", and the advice
+    /// is less sure for it. A verdict that does not rest on the price
+    /// (owned, free, not released, no advice, skip) stands.
+    fn older_copy(&mut self, verdict: Verdict, confidence: Confidence) -> (Verdict, Confidence) {
+        let Some(as_of) = self.input.stale_as_of else {
+            return (verdict, confidence);
+        };
+        let age = text::age(self.input.now.saturating_sub(as_of));
+        self.missing.push(format!(
+            "Current store data: Steam could not be reached, so this rests on store data from {age} ago; the price and discount may have changed."
+        ));
+        let priced = matches!(
+            verdict,
+            Verdict::BuyNow | Verdict::WaitForSale | Verdict::Consider | Verdict::Skip
+        );
+        if !priced {
+            return (verdict, confidence);
+        }
+        let verdict = if verdict == Verdict::BuyNow {
+            let detail = format!(
+                "The price is from {age} ago and could not be confirmed; check the store page before buying."
+            );
+            self.add(Signal::Price, Direction::Neutral, 2, detail);
+            Verdict::Consider
+        } else {
+            verdict
+        };
+        (verdict, lower(confidence))
     }
 
     fn add(&mut self, signal: Signal, direction: Direction, weight: u8, detail: String) {
@@ -372,14 +437,26 @@ impl<'a> Weighing<'a> {
         if self.blocking_memories() {
             return Some(Verdict::Skip);
         }
-        if matches!(availability(app), Availability::NotSold) {
-            let detail = "No price is listed for your store region: the game appears not to be sold there, or it has been delisted. There is nothing to advise on buying.".to_owned();
-            self.add(Signal::Price, Direction::Against, 3, detail);
-            self.missing
-                .push("Current price: the store lists none for your region.".to_owned());
-            return Some(Verdict::NoAdvice);
-        }
-        None
+        let (detail, missing) = match offer(app, self.is_stale()) {
+            Offer::NotSoldInCountry => (
+                "Not sold in your country: Steam lists this game but does not offer it in your store region. There is nothing to advise on buying.",
+                "Current price: the game is not sold in your country.",
+            ),
+            Offer::Delisted => (
+                "No longer sold on Steam: the store page is hidden or the game has been delisted. There is nothing to advise on buying.",
+                "Current price: the game is no longer sold on Steam.",
+            ),
+            Offer::NoPriceListed => (
+                "No price is listed for your store region: the game appears not to be sold there, or it has been delisted. There is nothing to advise on buying.",
+                "Current price: the store lists none for your region.",
+            ),
+            Offer::Priced(_) | Offer::Free | Offer::Unreleased | Offer::PriceUnknown => {
+                return None;
+            }
+        };
+        self.add(Signal::Price, Direction::Against, 3, detail.to_owned());
+        self.missing.push(missing.to_owned());
+        Some(Verdict::NoAdvice)
     }
 
     /// Adds a weight-3 factor for each memory that rules the game out.
@@ -412,13 +489,26 @@ impl<'a> Weighing<'a> {
         let reception = self.reception();
         let fit = self.taste_fit();
         self.remembered_preferences();
-        if let Availability::Priced(price) = availability(self.input.app) {
-            let price = price.clone();
-            self.current_offer(&price);
-            self.price_history(&price);
-            self.sale_timing(&price);
-            self.spending_rules();
-        }
+        let price_unknown = match offer(self.input.app, self.is_stale()) {
+            Offer::Priced(price) => {
+                let price = price.clone();
+                self.current_offer(&price);
+                self.price_history(&price);
+                self.sale_timing(&price);
+                self.spending_rules();
+                false
+            }
+            Offer::PriceUnknown => {
+                let detail = "The current price is unknown: Steam could not be reached and the last price on record is too old to quote.".to_owned();
+                self.add(Signal::Price, Direction::Neutral, 2, detail);
+                self.missing.push(
+                    "Current price: unknown, because Steam could not be reached. Ask again later for advice that includes the price."
+                        .to_owned(),
+                );
+                true
+            }
+            _ => false,
+        };
         self.backlog();
         self.circumstances();
         let confidence = match self.evidence {
@@ -427,6 +517,11 @@ impl<'a> Weighing<'a> {
             _ => Confidence::Low,
         };
         let mut verdict = self.verdict(fit, reception, confidence);
+        // Without the price there is no saying "buy now" or "wait for a
+        // sale": both are statements about the price.
+        if price_unknown && matches!(verdict, Verdict::BuyNow | Verdict::WaitForSale) {
+            verdict = Verdict::Consider;
+        }
         // DLC is worth nothing without its base game.
         let needs_base = self.input.app.kind == AppKind::Dlc
             && self.input.owns_base_game == Some(false)
@@ -1014,6 +1109,8 @@ mod tests {
         history: Option<PriceHistory>,
         library: LibraryAccess,
         now: UnixSeconds,
+        /// Set when the page under advice is an older copy.
+        stale_as_of: Option<UnixSeconds>,
     }
 
     impl Case {
@@ -1041,7 +1138,14 @@ mod tests {
                 history: None,
                 library: LibraryAccess::Private,
                 now: QUIET,
+                stale_as_of: None,
             }
+        }
+
+        /// The store cannot be reached; the page is a copy this old.
+        fn stale(mut self, age: i64) -> Self {
+            self.stale_as_of = Some(self.now - age);
+            self
         }
 
         fn remember(mut self, id: &str, rule: Rule) -> Self {
@@ -1085,6 +1189,7 @@ mod tests {
                     PriceHistoryStatus::NotConfigured,
                     PriceHistoryStatus::Available,
                 ),
+                stale_as_of: self.stale_as_of,
                 now: self.now,
             })
         }
@@ -1670,6 +1775,7 @@ mod tests {
                 library: LibraryAccess::Available,
                 memories: &case.memories,
                 price_history: PriceHistoryStatus::Available(case.history.as_ref().unwrap()),
+                stale_as_of: None,
                 now: case.now,
             })
         };
@@ -1836,6 +1942,7 @@ mod tests {
             library: LibraryAccess::Unavailable,
             memories: &[],
             price_history: PriceHistoryStatus::Unavailable,
+            stale_as_of: None,
             now: QUIET,
         };
         let down = advise(&input);
@@ -1955,6 +2062,103 @@ mod tests {
                 "You told us you loved this game.",
             ]
         );
+    }
+
+    #[test]
+    fn a_game_not_sold_in_the_country_gets_no_purchase_verdict() {
+        // A great fit at a record low: still nothing to buy here.
+        let app = crate::testing::region_locked(souls(60));
+        let advice = Case::souls_fan().low(1599).advise(&app);
+        assert_eq!(advice.verdict, Verdict::NoAdvice);
+        let price = factor(&advice, Signal::Price);
+        assert!(
+            price.detail.starts_with("Not sold in your country:"),
+            "{}",
+            price.detail
+        );
+        assert_eq!(
+            advice.missing,
+            ["Current price: the game is not sold in your country."]
+        );
+        assert_eq!(advice.game.availability, Availability::NotSoldInCountry);
+
+        let gone = crate::testing::delisted(souls(60));
+        let advice = Case::souls_fan().low(1599).advise(&gone);
+        assert_eq!(advice.verdict, Verdict::NoAdvice);
+        let price = factor(&advice, Signal::Price);
+        assert!(
+            price.detail.starts_with("No longer sold on Steam:"),
+            "{}",
+            price.detail
+        );
+        // Owning it is still the first thing said.
+        let mut owner = Case::souls_fan();
+        owner.owned.push(owned(50, "Ember", 30));
+        assert_eq!(owner.advise(&gone).verdict, Verdict::AlreadyOwned);
+    }
+
+    #[test]
+    fn an_older_copy_of_the_page_never_says_buy_now() {
+        let fresh = Case::souls_fan().low(1999).advise(&souls(50));
+        assert_eq!(fresh.verdict, Verdict::BuyNow);
+
+        let advice = Case::souls_fan()
+            .low(1999)
+            .stale(3 * DAY)
+            .advise(&souls(50));
+        assert_eq!(advice.verdict, Verdict::Consider, "{advice:#?}");
+        assert!(advice.confidence < fresh.confidence);
+        assert!(
+            advice.missing.contains(
+                &"Current store data: Steam could not be reached, so this rests on store data from 3 days ago; the price and discount may have changed."
+                    .to_owned()
+            ),
+            "{:?}",
+            advice.missing
+        );
+        assert!(
+            advice.factors.iter().any(|f| f.signal == Signal::Price
+                && f.detail
+                    == "The price is from 3 days ago and could not be confirmed; check the store page before buying."),
+            "{:#?}",
+            advice.factors
+        );
+    }
+
+    #[test]
+    fn a_price_that_is_too_old_to_quote_is_unknown_not_missing_from_the_store() {
+        // The same page, fresh, means "the store lists no price": no
+        // advice. As an older copy it means "we do not know the price".
+        let mut app = souls(0);
+        app.price = None;
+        let fresh = Case::souls_fan().low(1999).advise(&app);
+        assert_eq!(fresh.verdict, Verdict::NoAdvice);
+
+        let advice = Case::souls_fan().low(1999).stale(2 * DAY).advise(&app);
+        assert_eq!(advice.verdict, Verdict::Consider, "{advice:#?}");
+        assert_ne!(advice.verdict, Verdict::Free);
+        let price = factor(&advice, Signal::Price);
+        assert!(
+            price.detail.starts_with("The current price is unknown:"),
+            "{}",
+            price.detail
+        );
+        assert!(
+            advice.missing.iter().any(
+                |m| m.starts_with("Current price: unknown, because Steam could not be reached")
+            ),
+            "{:?}",
+            advice.missing
+        );
+        // A free game stays free, and a region lock stays a region lock,
+        // however old the copy.
+        let mut free = souls(0);
+        (free.is_free, free.price) = (true, None);
+        let advice = Case::souls_fan().stale(2 * DAY).advise(&free);
+        assert_eq!(advice.verdict, Verdict::Free);
+        let locked = crate::testing::region_locked(app);
+        let advice = Case::souls_fan().stale(2 * DAY).advise(&locked);
+        assert_eq!(advice.verdict, Verdict::NoAdvice);
     }
 
     #[test]

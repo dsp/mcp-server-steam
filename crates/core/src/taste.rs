@@ -911,6 +911,7 @@ impl TasteModel {
             games_with_metadata: self.played_with_metadata,
             hours_covered: (hours_covered * 1000.0).round() / 1000.0,
             complete,
+            sampled: None,
         }
     }
 
@@ -957,6 +958,9 @@ impl TasteModel {
             defining_games: self.defining_games(),
             stats,
             memories_applied: self.memories_applied(),
+            degraded: false,
+            store_gaps: None,
+            caveats: Vec::new(),
         }
     }
 

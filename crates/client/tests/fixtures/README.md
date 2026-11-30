@@ -1,7 +1,8 @@
 # Test fixtures
 
 Responses the integration tests in `tests/it` replay through a local mock
-server. They come in two kinds, and the difference matters when a test
+server. The end-to-end tests of the server crate
+(`crates/server/tests/e2e.rs`) serve some of them too. They come in two kinds, and the difference matters when a test
 fails against reality.
 
 ## Captured from the live service (this directory)

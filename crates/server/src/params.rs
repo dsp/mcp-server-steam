@@ -22,7 +22,7 @@ use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 use steam_mcp_core::memory::{GameVerdict, Memory, MemoryKind, PlatformRequirement, Sentiment};
 use steam_mcp_core::output::{
-    BuyAdvice, GameCard, LibrarySort, LibraryStatus, RecommendationSource, TasteProfile,
+    GameCard, LibrarySort, LibraryStatus, RecommendationSource, TasteProfile,
 };
 use steam_mcp_core::{AppId, Error};
 
@@ -951,12 +951,6 @@ pub struct WithResolved<T> {
 pub struct SearchResults {
     /// Best match first.
     pub results: Vec<GameCard>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct BuyAdviceList {
-    /// One entry per requested game, in request order.
-    pub advice: Vec<BuyAdvice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

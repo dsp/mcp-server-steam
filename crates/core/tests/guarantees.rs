@@ -26,12 +26,12 @@ use steam_mcp_core::memory::{
 };
 use steam_mcp_core::model::{
     AchievementProgress, AppKind, DeckCompat, FeaturedLists, OwnedGame, PlayerSummary, Region,
-    ReviewSummary, SearchHit, StoreApp, UnixSeconds, WishlistItem,
+    ReviewSummary, SearchHit, UnixSeconds, WishlistItem,
 };
 use steam_mcp_core::output::{
     Confidence, DealRequest, Direction, RecommendRequest, RecommendationSource, Signal, Verdict,
 };
-use steam_mcp_core::ports::{Catalog, MemoryStore, PlayerData};
+use steam_mcp_core::ports::{Catalog, CatalogAnswer, MemoryStore, PlayerData};
 use steam_mcp_core::sales::{SaleWindow, Season, outlook};
 use steam_mcp_core::taste::TasteModel;
 use steam_mcp_core::testing::{FakeSteam, FixedClock, InMemoryMemoryStore, owned, store_app};
@@ -168,7 +168,7 @@ struct WatchedCatalog {
 
 #[async_trait]
 impl Catalog for WatchedCatalog {
-    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<Vec<StoreApp>> {
+    async fn apps(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer> {
         self.regions.lock().unwrap().push(region.clone());
         self.inner.apps(ids, region).await
     }
@@ -983,7 +983,7 @@ async fn at_most_five_games_are_advised_on_at_once() {
 
     assert_eq!(steam_mcp_core::service::MAX_ADVICE_APPS, 5);
     let five = world.advisor.buy_advice(player(), &ids[..5]).await.unwrap();
-    assert_eq!(five.len(), 5);
+    assert_eq!(five.advice.len(), 5);
     let six = world.advisor.buy_advice(player(), &ids).await;
     assert!(matches!(six, Err(Error::InvalidInput(m)) if m.contains("at most 5")));
 }
@@ -1145,7 +1145,11 @@ async fn a_library_that_failed_to_load_is_not_an_empty_library() {
     assert_plain_words(&view.caveats);
 
     // Buy advice answers, and leads with what it could not check.
-    let owned_game = &advisor.buy_advice(player(), &[AppId(1)]).await.unwrap()[0];
+    let owned_game = &advisor
+        .buy_advice(player(), &[AppId(1)])
+        .await
+        .unwrap()
+        .advice[0];
     assert_ne!(owned_game.verdict, Verdict::BuyNow);
     assert!(
         owned_game.missing[0].starts_with("Ownership could not be checked"),
@@ -1155,6 +1159,51 @@ async fn a_library_that_failed_to_load_is_not_an_empty_library() {
     assert!(owned_game.confidence < Confidence::High);
     assert!(owned_game.taste.is_none());
     assert_plain_words(&owned_game.missing);
+}
+
+/// A server without a Web API key never has a library to load. That is a
+/// way to run the server, not an outage: the store-based answers are
+/// given, and say that ownership is unknown.
+#[tokio::test]
+async fn a_server_without_a_key_still_answers_from_the_store() {
+    fn no_key() -> Error {
+        Error::NotConfigured("no Steam Web API key is configured".to_owned())
+    }
+    let mut script = Script::souls_fan()
+        .store(priced(store_app(10, "Store Souls", SOULS), 3999, 50))
+        .exists(priced(store_app(50, "Ember", SOULS), 3999, 50));
+    script.featured.specials.push(AppId(50));
+    let outage = Outage {
+        library: Some(no_key),
+        wishlist: Some(no_key),
+        ..Outage::default()
+    };
+    let (world, _) = world_with(script, outage);
+    let advisor = &world.advisor;
+
+    let request = RecommendRequest {
+        sources: vec![RecommendationSource::Store],
+        ..RecommendRequest::default()
+    };
+    let set = advisor
+        .recommend(player(), &request, &NoProgress)
+        .await
+        .expect("recommendations from the store");
+    assert!(!set.items.is_empty(), "{:?}", set.caveats);
+    let deals = advisor
+        .deals(player(), &DealRequest::default())
+        .await
+        .expect("deals from the store");
+    assert!(!deals.items.is_empty(), "{:?}", deals.caveats);
+    for caveats in [&set.caveats, &deals.caveats] {
+        assert!(
+            caveats
+                .iter()
+                .any(|c| c.contains("which games you own") && c.contains("not configured")),
+            "{caveats:?}"
+        );
+        assert_plain_words(caveats);
+    }
 }
 
 #[tokio::test]

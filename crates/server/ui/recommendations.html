@@ -585,19 +585,28 @@ function fold(title, items) {
   return items.length && h('details', {}, h('summary', { text: `${title} (${count(items.length)})` }), h('ul', {}, items));
 }
 
-// A large library is judged by its most played games, by design: that is said plainly, and nothing is
-// called incomplete unless the result says that data could not be loaded (`degraded`).
+// A large library is judged by its most played games, by design: the engine says so in
+// `coverage.sampled`, and that is said plainly. Nothing is called incomplete unless the engine says
+// that data could not be loaded: `coverage.complete` is false and the result is `degraded`.
 function coverageLine(data) {
   const coverage = data.coverage;
   if (!coverage || !coverage.played_games) return 'No play history was available, so results are not personalised.';
-  const share = Math.round((Number(coverage.hours_covered) || 0) * 100);
+  const percent = (value) => Math.round((Number(value) || 0) * 100);
+  const share = percent(coverage.hours_covered);
   const covered = Number(coverage.games_with_metadata) || 0;
   const played = plural(coverage.played_games, 'played game', 'played games');
-  const sampled = !coverage.complete && covered < Number(coverage.played_games);
-  if (sampled && data.degraded === true) {
+  const sample = coverage.sampled && typeof coverage.sampled === 'object' ? coverage.sampled : null;
+  const missing = coverage.complete === false && data.degraded === true;
+  if (sample && missing) {
+    return `Based on ${count(covered)} of your ${count(sample.analysed)} most-played games (${share}% of the playtime of all ${plural(sample.total, 'played game', 'played games')}). Data for the rest of those could not be loaded.`;
+  }
+  if (sample) {
+    return `Based on your ${count(sample.analysed)} most-played of ${plural(sample.total, 'played game', 'played games')} (${percent(sample.playtime_share)}% of your playtime).`;
+  }
+  if (missing) {
     return `Based on ${count(covered)} of ${played} (${share}% of your playtime). Data for the rest could not be loaded.`;
   }
-  return `Based on ${sampled ? `your ${count(covered)} most-played` : count(covered)} of ${played} (${share}% of your playtime).`;
+  return `Based on ${count(covered)} of ${played} (${share}% of your playtime).`;
 }
 
 function render(data) {

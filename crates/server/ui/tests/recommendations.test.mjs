@@ -340,14 +340,26 @@ test('the coverage line calls a sampled library sampled, and incomplete only whe
     await v.close();
     return text;
   };
-  const sampled = { played_games: 198, games_with_metadata: 150, hours_covered: 0.92, complete: false };
+  // The engine says which case it is: `sampled` for a sample taken by design, `complete: false` on a
+  // degraded result for pages that could not be loaded. The view does not guess from the counts.
+  const sample = { analysed: 150, total: 198, playtime_share: 0.92 };
+  const sampled = { played_games: 198, games_with_metadata: 150, hours_covered: 0.92, complete: true, sampled: sample };
   assert.equal(await line(sampled, false), 'Based on your 150 most-played of 198 played games (92% of your playtime).');
-  assert.equal(await line(sampled, true), 'Based on 150 of 198 played games (92% of your playtime). Data for the rest could not be loaded.');
+  assert.equal(await line(sampled, true), 'Based on your 150 most-played of 198 played games (92% of your playtime).',
+    'a gap elsewhere in the result is in the caveats, not here');
+  const incomplete = { played_games: 198, games_with_metadata: 150, hours_covered: 0.92, complete: false };
+  assert.equal(await line(incomplete, true), 'Based on 150 of 198 played games (92% of your playtime). Data for the rest could not be loaded.');
+  assert.equal(await line({ ...incomplete, games_with_metadata: 140, hours_covered: 0.88, sampled: sample }, true),
+    'Based on 140 of your 150 most-played games (88% of the playtime of all 198 played games). Data for the rest of those could not be loaded.');
+  // Fewer games than played without the engine calling it a sample or a gap is neither.
+  assert.equal(await line({ ...incomplete, complete: true }, false), 'Based on 150 of 198 played games (92% of your playtime).');
   assert.equal(await line({ played_games: 40, games_with_metadata: 40, hours_covered: 1, complete: true }, false),
     'Based on 40 of 40 played games (100% of your playtime).');
   assert.equal(await line({ played_games: 40, games_with_metadata: 40, hours_covered: 1, complete: true }, true),
     'Based on 40 of 40 played games (100% of your playtime).', 'a gap elsewhere in the result is in the caveats, not here');
-  for (const text of [await line(sampled, false), await line(sampled, true)]) assert.doesNotMatch(text, /again|cut short/i);
+  // A `sampled` that is not what the engine sends is ignored, not rendered.
+  assert.equal(await line({ ...incomplete, complete: true, sampled: 'all' }, false), 'Based on 150 of 198 played games (92% of your playtime).');
+  for (const text of [await line(sampled, false), await line(incomplete, true)]) assert.doesNotMatch(text, /again|cut short/i);
 });
 
 test('a new tool result replaces the old one and forgets dismissals', async () => {

@@ -12,6 +12,13 @@
 //!   metadata) degrade the same way.
 //! - **What the use case is about** does fail it: `library` needs the
 //!   library, `game` needs the game.
+//! - **Store pages** come back from the catalog in one of four states,
+//!   and each is passed on as what it is: a page; a page that is an older
+//!   copy because the store could not be reached (its age is stated and
+//!   its price is never presented as current); no page on the store
+//!   (removed, or a wrong id); and not loaded right now (unknown, never
+//!   "not found": the answer is marked partial, counts what is missing
+//!   and suggests asking again).
 //! - **Cancellation** always propagates.
 //! - **Storage** failures always propagate: memories are the user's own
 //!   words, and silently ignoring them would make advice contradict what
@@ -34,21 +41,25 @@ use crate::memory::{
     RecommendationOutcome, Rule, SavedMemory, sanitize_name, validate_rule, validate_text,
 };
 use crate::model::{
-    AppKind, FeaturedLists, OwnedGame, Platforms, PriceHistory, Region, SearchHit, StoreApp,
-    UnixSeconds, WishlistItem,
+    AppKind, Availability, FeaturedLists, OwnedGame, Platforms, PriceHistory, Region, SearchHit,
+    StoreApp, UnixSeconds, WishlistItem,
 };
 use crate::output::{
-    BuyAdvice, DealRequest, DealSet, GameCard, GameReport, LibraryPage, LibraryQuery, Ownership,
-    ProfileOverview, RecentActivity, RecommendRequest, RecommendationSet, TasteProfile,
-    WishlistView,
+    AdviceSet, BacklogCoverage, DealRequest, DealSet, GameCard, GameReport, LibraryPage,
+    LibraryQuery, Ownership, ProfileOverview, RecentActivity, RecommendRequest, RecommendationSet,
+    Sampled, StoreGaps, TasteProfile, Unanswered, UnansweredReason, WishlistView,
 };
-use crate::ports::{Catalog, Clock, MemoryStore, PlayerData, PriceHistoryProvider};
+use crate::ports::{
+    AppAnswer, Catalog, CatalogAnswer, CatalogApp, Clock, MemoryStore, PlayerData,
+    PriceHistoryProvider, StalePages,
+};
 use crate::recommend::{
-    DISMISSED_WINDOW_SECONDS, PlanInput, RecommendInput, backlog_sample, plan_candidates,
-    recommend, review_share, wants_store, wants_wishlist,
+    BacklogPlanInput, DISMISSED_WINDOW_SECONDS, PlanInput, RecommendInput, backlog_caveat,
+    backlog_ids, plan_backlog, plan_candidates, prerank_backlog, recommend, review_share,
+    wants_backlog, wants_store, wants_wishlist,
 };
 use crate::taste::TasteModel;
-use crate::text::percent;
+use crate::text::{self, percent};
 use crate::{Error, Result};
 
 /// Most games one `buy_advice` call may ask about. Each costs a price
@@ -91,8 +102,10 @@ pub struct AdvisorConfig {
     pub quick_analysis_games: usize,
     /// Most recommendation, deal or wishlist candidates looked up per call.
     pub candidate_cap: usize,
-    /// How many backlog games are looked up to find "similar games you
-    /// already own" for buy advice and game reports.
+    /// How many backlog games that were never looked up before are looked
+    /// up per buy advice or game report, to find "similar games you
+    /// already own". Backlog games the catalog already has a page for
+    /// are used without a lookup.
     pub backlog_scan: usize,
     /// Apps requested from the catalog in one call.
     pub metadata_batch_size: usize,
@@ -153,39 +166,153 @@ impl Personal {
     }
 
     /// A card with this user's ownership and wishlist state filled in.
-    fn card(&self, app: &StoreApp) -> GameCard {
+    fn card(&self, page: &CatalogApp) -> GameCard {
+        let app = &page.app;
         let mut card = GameCard::from_store(app);
         card.owned = self.owned_game(app.app_id).map(Ownership::from);
         card.on_wishlist = self.wishes(app.app_id);
+        card.stale_as_of = page.stale.then_some(page.fetched_at);
         card
+    }
+
+    fn owned_ids(&self) -> BTreeSet<AppId> {
+        self.owned.iter().map(|game| game.app_id).collect()
     }
 }
 
-/// Store metadata that was looked up, and what went wrong on the way.
+/// Store metadata that was looked up, with every app that was asked for
+/// in exactly one state: a page (possibly an older copy), no page on the
+/// store, or not loaded.
 #[derive(Default)]
 struct Fetched {
+    /// The pages, fresh and stale alike.
     apps: Vec<StoreApp>,
-    /// The first failure of a batch; the other batches are still used.
+    /// Pages among `apps` that are older copies, served because the
+    /// store could not be reached: when each was fetched.
+    stale: StalePages,
+    /// Apps the store has no page for.
+    missing: BTreeSet<AppId>,
+    /// Apps that could not be looked up right now. They may exist.
+    unresolved: BTreeSet<AppId>,
+    /// How many apps were asked for.
+    asked: usize,
+    /// The first failure; what could be answered is still used.
     failure: Option<Error>,
 }
 
 impl Fetched {
-    fn caveat(&self) -> Option<String> {
-        self.failure.as_ref().map(|error| {
-            format!(
-                "Store pages could not be loaded for some games ({}); the answer is based on the rest.",
-                outage(error)
-            )
-        })
+    fn absorb(&mut self, answer: CatalogAnswer) {
+        for page in answer.found {
+            if page.stale {
+                self.stale.insert(page.app.app_id, page.fetched_at);
+            }
+            self.apps.push(page.app);
+        }
+        self.missing.extend(answer.missing);
+        self.unresolved.extend(answer.unresolved);
+        if let Some(error) = answer.failure {
+            self.failure.get_or_insert(error);
+        }
+    }
+
+    /// Adds pages from the cache for apps that have none yet. They are
+    /// background knowledge (tags of games the user owns), so their age
+    /// is not tracked.
+    fn fill_from_cache(&mut self, pages: &[CatalogApp]) {
+        let have: BTreeSet<AppId> = self.apps.iter().map(|app| app.app_id).collect();
+        for page in pages {
+            if !have.contains(&page.app.app_id) {
+                self.apps.push(page.app.clone());
+            }
+        }
+    }
+
+    /// The older copies whose price a reader may take for current: those
+    /// of games the user does not own. Pages of owned games only
+    /// contribute tags, which do not go out of date in a week.
+    fn stale_offers(&self, owned: &BTreeSet<AppId>) -> Vec<UnixSeconds> {
+        self.stale
+            .iter()
+            .filter(|(id, _)| !owned.contains(id))
+            .map(|(_, fetched_at)| *fetched_at)
+            .collect()
+    }
+
+    /// True when the answer built on this is partial or rests on older
+    /// data: pages could not be loaded, or prices come from older copies.
+    fn degraded(&self, owned: &BTreeSet<AppId>) -> bool {
+        !self.unresolved.is_empty() || !self.stale_offers(owned).is_empty()
+    }
+
+    /// The counts behind [`Fetched::caveats`].
+    fn counts(&self, owned: &BTreeSet<AppId>) -> StoreGaps {
+        let stale = self.stale_offers(owned);
+        StoreGaps {
+            looked_up: self.asked as u32,
+            not_loaded: self.unresolved.len() as u32,
+            stale: stale.len() as u32,
+            oldest_stale_as_of: stale.iter().copied().min(),
+        }
+    }
+
+    /// The counts, when there is anything to report.
+    fn gaps(&self, owned: &BTreeSet<AppId>) -> Option<StoreGaps> {
+        self.counts(owned).reportable()
+    }
+
+    /// One sentence about pages that could not be loaded, with counts,
+    /// and one about prices from older copies, with their age.
+    fn caveats(&self, owned: &BTreeSet<AppId>, now: UnixSeconds) -> Vec<String> {
+        let mut caveats = Vec::new();
+        if !self.unresolved.is_empty() {
+            let reason = self
+                .failure
+                .as_ref()
+                .map_or("the service did not answer properly", outage);
+            caveats.push(format!(
+                "Store pages could not be loaded right now for {} of the {} games this answer looked at ({reason}); those are unknown here and the answer is based on the rest. Try again later.",
+                self.unresolved.len(),
+                self.asked
+            ));
+        }
+        let stale = self.stale_offers(owned);
+        if let Some(oldest) = stale.iter().copied().min() {
+            caveats.push(stale_caveat(stale.len(), now.saturating_sub(oldest)));
+        }
+        caveats
     }
 
     /// The failure, when it left nothing at all to work with.
     fn total_failure(&mut self) -> Option<Error> {
-        if self.apps.is_empty() {
-            self.failure.take()
+        if self.apps.is_empty() && !self.unresolved.is_empty() {
+            Some(self.failure.take().unwrap_or_else(unreachable_store))
         } else {
             None
         }
+    }
+}
+
+/// "Steam could not be reached: 3 games are shown with store data from
+/// up to 3 days ago; prices may have changed."
+fn stale_caveat(pages: usize, oldest_age: i64) -> String {
+    let age = text::age(oldest_age);
+    if pages == 1 {
+        format!(
+            "Steam could not be reached: 1 game is shown with store data from {age} ago; prices may have changed."
+        )
+    } else {
+        format!(
+            "Steam could not be reached: {pages} games are shown with store data from up to {age} ago; prices may have changed."
+        )
+    }
+}
+
+/// The failure reported when a catalog names none.
+fn unreachable_store() -> Error {
+    Error::Upstream {
+        service: "Steam store",
+        status: None,
+        message: "the store could not be reached".to_owned(),
     }
 }
 
@@ -204,12 +331,113 @@ fn outage(error: &Error) -> &'static str {
     }
 }
 
-/// What to do when a store lookup comes back without an app. Today that
-/// means the app does not exist; every such decision goes through here so
-/// that a catalog that can tell "does not exist" from "could not be
-/// looked up" changes one place.
-fn absent_app(app: AppId) -> Error {
-    Error::NotFound(format!("app {app}"))
+/// The store was asked and has no page for the app: the one case that is
+/// "not found".
+fn no_store_page(app: AppId) -> Error {
+    Error::NotFound(format!(
+        "app {app} has no store page (it was removed from the store, or the id is wrong)"
+    ))
+}
+
+/// The store could not be asked about the app. That is never "not
+/// found": the failure is passed on as what it is, naming the app, so
+/// the caller is told to try again (or that a key was rejected).
+fn not_loaded(app: AppId, failure: Error) -> Error {
+    match failure {
+        Error::Upstream {
+            service,
+            status,
+            message,
+        } => Error::Upstream {
+            service,
+            status,
+            message: format!(
+                "the store page of app {app} could not be loaded right now, so nothing can be said about it yet ({message})"
+            ),
+        },
+        other => other,
+    }
+}
+
+/// What to tell the user about a requested game without advice.
+fn unanswered(app: AppId, failure: Option<&Error>) -> Unanswered {
+    match failure {
+        None => Unanswered {
+            app_id: app,
+            reason: UnansweredReason::NoStorePage,
+            detail: format!(
+                "App {app} has no store page: it was removed from the store, or the id is wrong."
+            ),
+        },
+        Some(error) => Unanswered {
+            app_id: app,
+            reason: UnansweredReason::NotLoaded,
+            detail: format!(
+                "The store page of app {app} could not be loaded right now ({}). The game may well exist; try again later.",
+                outage(error)
+            ),
+        },
+    }
+}
+
+/// What the store says about selling a game here, when it is not simply
+/// on sale.
+fn availability_caveat(app: &StoreApp) -> Option<String> {
+    match app.availability {
+        Availability::Available => None,
+        Availability::NotSoldInCountry => Some(
+            "Not sold in your country: Steam lists this game but does not offer it in your store region."
+                .to_owned(),
+        ),
+        Availability::Delisted => Some(
+            "No longer sold on Steam: the store page is hidden or the game has been delisted."
+                .to_owned(),
+        ),
+    }
+}
+
+/// What to say about a single page that is an older copy.
+fn stale_page_caveat(page: &CatalogApp, now: UnixSeconds) -> Option<String> {
+    if !page.stale {
+        return None;
+    }
+    let age = text::age(now.saturating_sub(page.fetched_at));
+    let priceless = page.app.price.is_none() && !page.app.is_free && !page.app.release.coming_soon;
+    Some(if priceless && page.app.availability.is_available() {
+        format!(
+            "Steam could not be reached: this is store data from {age} ago, and the current price is unknown."
+        )
+    } else {
+        format!(
+            "Steam could not be reached: this is store data from {age} ago; prices may have changed."
+        )
+    })
+}
+
+/// How a quick analysis was limited, when it was: the `take` most played
+/// of the played games.
+fn sampled(owned: &[OwnedGame], take: usize) -> Option<Sampled> {
+    let mut minutes: Vec<u64> = owned
+        .iter()
+        .filter(|game| game.is_played())
+        .map(|game| u64::from(game.playtime_minutes))
+        .collect();
+    if minutes.len() <= take {
+        return None;
+    }
+    minutes.sort_unstable_by(|a, b| b.cmp(a));
+    let total: u64 = minutes.iter().sum();
+    let analysed: u64 = minutes.iter().take(take).sum();
+    let share = if total == 0 {
+        0.0
+    } else {
+        analysed as f64 / total as f64
+    };
+    Some(Sampled {
+        analysed: take as u32,
+        total: minutes.len() as u32,
+        playtime_share: (share * 1000.0).round() / 1000.0,
+    })
 }
 
 /// Separates "the data is missing" from "stop": cancellation propagates,
@@ -275,6 +503,8 @@ fn card_from_hit(hit: &SearchHit) -> GameCard {
         short_description: None,
         is_free: false,
         price: hit.price.clone(),
+        availability: Availability::Available,
+        stale_as_of: None,
         review_percent: None,
         review_count: None,
         review_label: None,
@@ -391,7 +621,11 @@ impl SteamAdvisor {
             owned,
             library,
             wishlist,
-            library_failure: library_failure.filter(|e| !matches!(e, Error::PrivateProfile)),
+            // A private library and a server without a Web API key are
+            // standing conditions with their own caveat, not outages: the
+            // store-based answers are still worth giving.
+            library_failure: library_failure
+                .filter(|e| !matches!(e, Error::PrivateProfile | Error::NotConfigured(_))),
             wishlist_failure,
             memories: memories?,
             caveats,
@@ -399,7 +633,8 @@ impl SteamAdvisor {
     }
 
     /// Looks up store metadata in batches, a few at a time, reporting
-    /// progress after each batch. A failed batch is recorded and skipped.
+    /// progress after each batch. Apps of a failed batch are recorded as
+    /// not loaded; the other batches are still used.
     async fn fetch_apps(
         &self,
         ids: Vec<AppId>,
@@ -408,7 +643,10 @@ impl SteamAdvisor {
     ) -> Result<Fetched> {
         let ids = unique(ids);
         let total = ids.len() as u64;
-        let mut fetched = Fetched::default();
+        let mut fetched = Fetched {
+            asked: ids.len(),
+            ..Fetched::default()
+        };
         if total == 0 {
             return Ok(fetched);
         }
@@ -421,28 +659,81 @@ impl SteamAdvisor {
             .collect();
         let mut batches = stream::iter(lookups).buffered(self.config.metadata_concurrency.max(1));
         let mut done = 0;
-        while let Some((count, result)) = batches.next().await {
-            done += count;
+        while let Some((batch, result)) = batches.next().await {
+            done += batch.len() as u64;
             match result {
-                Ok(apps) => fetched.apps.extend(apps),
+                Ok(answer) => fetched.absorb(answer),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     tracing::warn!(%error, "a store metadata batch failed");
-                    fetched.failure.get_or_insert(error);
+                    fetched.absorb(CatalogAnswer::unresolved(&batch, error));
                 }
             }
             progress.report(done, total, LOADING_MESSAGE);
         }
+        if let Some(error) = &fetched.failure {
+            tracing::warn!(
+                %error,
+                not_loaded = fetched.unresolved.len(),
+                stale = fetched.stale.len(),
+                "store pages could not all be loaded"
+            );
+        }
         Ok(fetched)
     }
 
-    /// One catalog call, with the number of apps it asked for.
+    /// One catalog call, with the apps it asked for.
     async fn fetch_batch(
         &self,
         batch: Vec<AppId>,
         region: &Region,
-    ) -> (u64, Result<Vec<StoreApp>>) {
-        (batch.len() as u64, self.catalog.apps(&batch, region).await)
+    ) -> (Vec<AppId>, Result<CatalogAnswer>) {
+        let result = self.catalog.apps(&batch, region).await;
+        (batch, result)
+    }
+
+    /// What the catalog already knows about these apps, without asking
+    /// the store. A catalog that cannot say is the same as one that
+    /// knows nothing.
+    async fn known(&self, ids: &[AppId], region: &Region) -> Result<CatalogAnswer> {
+        match self.catalog.cached_apps(ids, region).await {
+            Ok(answer) => Ok(answer),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(error) => {
+                tracing::warn!(%error, "the store cache could not be read");
+                Ok(CatalogAnswer {
+                    unresolved: ids.to_vec(),
+                    ..CatalogAnswer::default()
+                })
+            }
+        }
+    }
+
+    /// The store pages a game is judged against: the user's most played
+    /// games, and their backlog as far as it is known.
+    ///
+    /// The backlog costs no lookups for games the catalog already has a
+    /// page for, however old; up to [`AdvisorConfig::backlog_scan`]
+    /// games that were never looked up are looked up as well, so that
+    /// the picture fills in over a few calls.
+    async fn taste_context(&self, personal: &Personal) -> Result<Fetched> {
+        let (mut ids, _) =
+            self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
+        let backlog = backlog_ids(&personal.owned);
+        let known = self.known(&backlog, &personal.region).await?;
+        let plan = plan_backlog(&BacklogPlanInput {
+            pool: &backlog,
+            owned: &personal.owned,
+            cached: &known.found,
+            missing: &known.missing,
+            ranked: &[],
+            budget: self.config.backlog_scan,
+            now: self.clock.now(),
+        });
+        ids.extend(plan.ids);
+        let mut fetched = self.fetch_apps(ids, &personal.region, &NoProgress).await?;
+        fetched.fill_from_cache(&known.found);
+        Ok(fetched)
     }
 
     /// The apps a taste analysis needs: the most played games (all of
@@ -474,15 +765,6 @@ impl SteamAdvisor {
         (ids.collect(), played.len() <= take)
     }
 
-    /// Backlog games to look up for "you already own something similar":
-    /// recent tries and games from series the user has played first, then
-    /// a selection of the rest that changes daily (see
-    /// [`backlog_sample`]). A large backlog is therefore sampled, not
-    /// scanned, and the sample is not simply the newest store entries.
-    fn backlog_ids(&self, owned: &[OwnedGame]) -> Vec<AppId> {
-        backlog_sample(owned, self.clock.now(), self.config.backlog_scan)
-    }
-
     /// Price history for one app, with the reason when there is none.
     async fn history_status(&self, app: AppId, region: &Region) -> Result<HistoryLookup> {
         let Some(provider) = &self.price_history else {
@@ -511,14 +793,14 @@ impl SteamAdvisor {
             return Ok(rule);
         };
         let (region, _) = self.region(user).await?;
-        let app = self
-            .catalog
-            .app(app_id, &region)
-            .await?
-            .ok_or_else(|| absent_app(app_id))?;
+        let page = match self.catalog.app(app_id, &region).await? {
+            AppAnswer::Found(page) => page,
+            AppAnswer::Missing => return Err(no_store_page(app_id)),
+            AppAnswer::Unresolved(error) => return Err(not_loaded(app_id, error)),
+        };
         Ok(Rule::GameFeedback {
             app_id,
-            name: sanitize_name(&app.name),
+            name: sanitize_name(&page.app.name),
             verdict,
         })
     }
@@ -632,15 +914,25 @@ impl Advisor for SteamAdvisor {
         );
         let ((region, _), owned, memories) = (region?, owned?, memories?);
         let (ids, covers_all) = self.evidence_ids(&owned, &memories, depth);
-        let fetched = self.fetch_apps(ids, &region, progress).await?;
-        let complete = covers_all && fetched.failure.is_none();
-        if fetched.apps.is_empty()
-            && let Some(error) = fetched.failure
-        {
+        let mut fetched = self.fetch_apps(ids, &region, progress).await?;
+        if let Some(error) = fetched.total_failure() {
             return Err(error);
         }
-        let model = TasteModel::build(&owned, &fetched.apps, &memories, self.clock.now());
-        Ok(model.profile(library::stats(&owned), complete, PROFILE_LIKES))
+        let now = self.clock.now();
+        let owned_ids: BTreeSet<AppId> = owned.iter().map(|game| game.app_id).collect();
+        let model = TasteModel::build(&owned, &fetched.apps, &memories, now);
+        // Complete means: everything this depth set out to look at was
+        // looked at. A quick analysis is limited on purpose, which
+        // `sampled` says; that is not incompleteness.
+        let complete = fetched.unresolved.is_empty();
+        let mut profile = model.profile(library::stats(&owned), complete, PROFILE_LIKES);
+        if !covers_all {
+            profile.coverage.sampled = sampled(&owned, self.config.quick_analysis_games);
+        }
+        profile.degraded = !complete;
+        profile.store_gaps = fetched.gaps(&owned_ids);
+        profile.caveats = fetched.caveats(&owned_ids, now);
+        Ok(profile)
     }
 
     async fn search_games(&self, user: SteamId, term: &str, limit: usize) -> Result<Vec<GameCard>> {
@@ -668,13 +960,18 @@ impl Advisor for SteamAdvisor {
         let ids: Vec<AppId> = hits.iter().map(|hit| hit.app_id).collect();
         // Results are still useful as bare names and prices when the
         // store pages cannot be loaded.
-        let (apps, _) = tolerate(self.catalog.apps(&ids, &region).await)?;
+        let (pages, _) = tolerate(self.catalog.apps(&ids, &region).await)?;
         Ok(hits
             .iter()
             .take(limit)
             .map(|hit| {
-                let mut card = match apps.iter().find(|app| app.app_id == hit.app_id) {
-                    Some(app) => GameCard::from_store(app),
+                let page = pages.found.iter().find(|p| p.app.app_id == hit.app_id);
+                let mut card = match page {
+                    Some(page) => {
+                        let mut card = GameCard::from_store(&page.app);
+                        card.stale_as_of = page.stale.then_some(page.fetched_at);
+                        card
+                    }
                     None => card_from_hit(hit),
                 };
                 let copy = owned.iter().find(|game| game.app_id == hit.app_id);
@@ -687,14 +984,11 @@ impl Advisor for SteamAdvisor {
 
     async fn game(&self, user: SteamId, app: AppId) -> Result<GameReport> {
         let personal = self.personal(user).await?;
-        let store = self
-            .catalog
-            .app(app, &personal.region)
-            .await?
-            .ok_or_else(|| absent_app(app))?;
-        let (mut ids, _) =
-            self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
-        ids.extend(self.backlog_ids(&personal.owned));
+        let page = match self.catalog.app(app, &personal.region).await? {
+            AppAnswer::Found(page) => *page,
+            AppAnswer::Missing => return Err(no_store_page(app)),
+            AppAnswer::Unresolved(error) => return Err(not_loaded(app, error)),
+        };
         let owns = personal.owned_game(app).is_some();
         let (history, achievements, fetched) = futures_util::join!(
             self.history_status(app, &personal.region),
@@ -705,15 +999,21 @@ impl Advisor for SteamAdvisor {
                     Ok(None)
                 }
             },
-            self.fetch_apps(ids, &personal.region, &NoProgress),
+            self.taste_context(&personal),
         );
         let (history, fetched) = (history?, fetched?);
         let (achievements, _) = tolerate(achievements)?;
         let now = self.clock.now();
         let taste = TasteModel::build(&personal.owned, &fetched.apps, &personal.memories, now);
+        let owned_ids = personal.owned_ids();
 
-        let mut caveats = personal.caveats.clone();
-        caveats.extend(fetched.caveat());
+        // What limits the report most comes first: whether the game can
+        // be bought here at all, then how old the data is.
+        let mut caveats: Vec<String> = Vec::new();
+        caveats.extend(availability_caveat(&page.app));
+        caveats.extend(stale_page_caveat(&page, now));
+        caveats.extend(personal.caveats.iter().cloned());
+        caveats.extend(fetched.caveats(&owned_ids, now));
         caveats.extend(history.caveat());
         if personal.library == LibraryAccess::Available && !taste.is_usable() {
             caveats
@@ -722,8 +1022,15 @@ impl Advisor for SteamAdvisor {
         let feedback = personal.memories.iter().find(|memory| {
             matches!(&memory.rule, Some(Rule::GameFeedback { app_id, .. }) if *app_id == app)
         });
+        let mut gaps = fetched.counts(&owned_ids);
+        gaps.looked_up += 1;
+        if page.stale {
+            gaps.add_stale(page.fetched_at);
+        }
+        let game = personal.card(&page);
+        let store = page.app;
         Ok(GameReport {
-            game: personal.card(&store),
+            game,
             recent_review_percent: review_share(store.recent_reviews.as_ref())
                 .map(|(ratio, _)| percent(ratio)),
             achievements,
@@ -733,6 +1040,7 @@ impl Advisor for SteamAdvisor {
                 _ => None,
             },
             taste: taste.is_usable().then(|| taste.taste_match(&store)),
+            store_gaps: gaps.reportable(),
             caveats,
             metacritic: store.metacritic,
             genres: store.genres,
@@ -742,7 +1050,7 @@ impl Advisor for SteamAdvisor {
         })
     }
 
-    async fn buy_advice(&self, user: SteamId, apps: &[AppId]) -> Result<Vec<BuyAdvice>> {
+    async fn buy_advice(&self, user: SteamId, apps: &[AppId]) -> Result<AdviceSet> {
         if apps.is_empty() {
             return Err(Error::InvalidInput("no app ids were given".into()));
         }
@@ -753,34 +1061,83 @@ impl Advisor for SteamAdvisor {
         }
         let personal = self.personal(user).await?;
         let region = &personal.region;
-        let stores = self
-            .catalog
-            .apps(&unique(apps.iter().copied()), region)
-            .await?;
-        let find = |id: &AppId| stores.iter().find(|store| store.app_id == *id);
-        if let Some(unknown) = apps.iter().find(|id| find(id).is_none()) {
-            return Err(absent_app(*unknown));
+        let asked = unique(apps.iter().copied());
+        let mut pages = match self.catalog.apps(&asked, region).await {
+            Ok(answer) => answer,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(error @ Error::InvalidInput(_)) => return Err(error),
+            Err(error) => CatalogAnswer::unresolved(&asked, error),
+        };
+        // Nothing at all to advise on: say why, as an error. An outage
+        // is reported as an outage, never as "no such game".
+        if pages.found.is_empty() {
+            return Err(match pages.unresolved.first() {
+                Some(app) => {
+                    not_loaded(*app, pages.failure.take().unwrap_or_else(unreachable_store))
+                }
+                None => no_store_page(asked[0]),
+            });
         }
+        let find = |id: &AppId| pages.found.iter().find(|page| page.app.app_id == *id);
 
-        let (mut ids, _) =
-            self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
-        ids.extend(self.backlog_ids(&personal.owned));
         let (fetched, histories) = futures_util::join!(
-            self.fetch_apps(ids, region, &NoProgress),
-            join_all(apps.iter().map(|id| self.history_status(*id, region))),
+            self.taste_context(&personal),
+            join_all(apps.iter().map(|id| async move {
+                match find(id) {
+                    Some(_) => self.history_status(*id, region).await.map(Some),
+                    None => Ok(None),
+                }
+            })),
         );
         let fetched = fetched?;
         let now = self.clock.now();
+        let owned_ids = personal.owned_ids();
         let taste = TasteModel::build(&personal.owned, &fetched.apps, &personal.memories, now);
+        let context_caveats = fetched.caveats(&owned_ids, now);
 
-        let mut advice = Vec::with_capacity(apps.len());
+        let mut set = AdviceSet {
+            advice: Vec::with_capacity(apps.len()),
+            unanswered: Vec::new(),
+            degraded: false,
+            store_gaps: None,
+            caveats: Vec::new(),
+        };
+        let mut gaps = fetched.counts(&owned_ids);
+        gaps.looked_up += asked.len() as u32;
+        let mut stale_targets: Vec<UnixSeconds> = Vec::new();
         for (id, history) in apps.iter().zip(histories) {
-            let history = history?;
-            let Some(store) = find(id) else { continue };
+            let (Some(page), Some(history)) = (find(id), history?) else {
+                if set.unanswered.iter().all(|gap| gap.app_id != *id) {
+                    let failure = pages.unresolved.contains(id).then(|| {
+                        pages
+                            .failure
+                            .as_ref()
+                            .map_or_else(unreachable_store, |error| {
+                                // Only the kind of failure matters for the words.
+                                match error {
+                                    Error::RateLimited { service, .. } => Error::RateLimited {
+                                        service,
+                                        retry_after: None,
+                                    },
+                                    Error::Unauthorized(what) => Error::Unauthorized(what.clone()),
+                                    Error::NotConfigured(what) => {
+                                        Error::NotConfigured(what.clone())
+                                    }
+                                    _ => unreachable_store(),
+                                }
+                            })
+                    });
+                    set.unanswered.push(unanswered(*id, failure.as_ref()));
+                }
+                continue;
+            };
+            let store = &page.app;
             let owns_base_game = store
                 .parent_app
                 .filter(|_| personal.library == LibraryAccess::Available)
                 .map(|parent| personal.owned_game(parent).is_some());
+            let stale_as_of = page.stale.then_some(page.fetched_at);
+            stale_targets.extend(stale_as_of);
             let mut item = advise(&AdviceInput {
                 app: store,
                 owned: personal.owned_game(*id),
@@ -790,12 +1147,50 @@ impl Advisor for SteamAdvisor {
                 library: personal.library,
                 memories: &personal.memories,
                 price_history: history.status(),
+                stale_as_of,
                 now,
             });
-            item.missing.extend(fetched.caveat());
-            advice.push(item);
+            item.game.stale_as_of = stale_as_of;
+            item.missing.extend(context_caveats.iter().cloned());
+            set.advice.push(item);
         }
-        Ok(advice)
+
+        let not_loaded = set
+            .unanswered
+            .iter()
+            .filter(|gap| gap.reason == UnansweredReason::NotLoaded)
+            .count();
+        let no_page = set.unanswered.len() - not_loaded;
+        if not_loaded > 0 {
+            set.caveats.push(format!(
+                "{not_loaded} of the {} requested games could not be loaded from the store right now and got no advice; that does not mean they do not exist. Try again later.",
+                asked.len()
+            ));
+        }
+        if no_page > 0 {
+            let games = if no_page == 1 {
+                "game has"
+            } else {
+                "games have"
+            };
+            set.caveats.push(format!(
+                "{no_page} requested {games} no store page (removed from the store, or a wrong id) and got no advice."
+            ));
+        }
+        if let Some(oldest) = stale_targets.iter().copied().min() {
+            set.caveats.push(stale_caveat(
+                stale_targets.len(),
+                now.saturating_sub(oldest),
+            ));
+        }
+        gaps.not_loaded += not_loaded as u32;
+        for as_of in stale_targets {
+            gaps.add_stale(as_of);
+        }
+        set.caveats.extend(context_caveats);
+        set.store_gaps = gaps.reportable();
+        set.degraded = set.store_gaps.is_some();
+        Ok(set)
     }
 
     async fn wishlist(&self, user: SteamId, limit: usize) -> Result<WishlistView> {
@@ -807,7 +1202,10 @@ impl Advisor for SteamAdvisor {
                     items: Vec::new(),
                     total: 0,
                     on_sale: 0,
+                    not_on_store: Vec::new(),
+                    not_loaded: Vec::new(),
                     degraded: false,
+                    store_gaps: None,
                     caveats: vec![
                         "Your Steam wishlist is private; make game details public in Steam's privacy settings to see it here."
                             .to_owned(),
@@ -829,8 +1227,10 @@ impl Advisor for SteamAdvisor {
             return Err(error);
         }
         let now = self.clock.now();
+        let owned_ids = personal.owned_ids();
         let taste = TasteModel::build(&personal.owned, &fetched.apps, &personal.memories, now);
         let considered = &personal.wishlist[..personal.wishlist.len().min(cap)];
+        let unresolved: Vec<AppId> = fetched.unresolved.iter().copied().collect();
         let mut view = wishlist_view(&WishlistInput {
             wishlist: considered,
             owned: &personal.owned,
@@ -839,10 +1239,13 @@ impl Advisor for SteamAdvisor {
             memories: &personal.memories,
             now,
             limit,
+            stale: &fetched.stale,
+            unresolved: &unresolved,
         });
         // The list and its prices are worth showing without the library;
         // the personal parts (ownership, taste fit) are then unknown.
-        view.degraded = personal.library_failure.is_some() || fetched.failure.is_some();
+        view.degraded = personal.library_failure.is_some() || fetched.degraded(&owned_ids);
+        view.store_gaps = fetched.gaps(&owned_ids);
         view.total = personal.wishlist.len() as u32;
         if considered.len() < personal.wishlist.len() {
             view.caveats.push(format!(
@@ -850,8 +1253,10 @@ impl Advisor for SteamAdvisor {
                 personal.wishlist.len()
             ));
         }
-        view.caveats.extend(fetched.caveat());
-        view.caveats.extend(personal.caveats);
+        let mut caveats = fetched.caveats(&owned_ids, now);
+        caveats.append(&mut view.caveats);
+        caveats.extend(personal.caveats);
+        view.caveats = caveats;
         Ok(view)
     }
 
@@ -898,9 +1303,10 @@ impl Advisor for SteamAdvisor {
         if any_candidates && let Some(error) = fetched.total_failure() {
             return Err(error);
         }
-        degraded |= fetched.failure.is_some();
-        caveats.extend(fetched.caveat());
         let now = self.clock.now();
+        let owned_ids = personal.owned_ids();
+        degraded |= fetched.degraded(&owned_ids);
+        caveats.extend(fetched.caveats(&owned_ids, now));
         let taste = TasteModel::build(&personal.owned, &fetched.apps, &personal.memories, now);
 
         let no_history = BTreeMap::new();
@@ -914,6 +1320,7 @@ impl Advisor for SteamAdvisor {
             price_history: &no_history,
             request,
             now,
+            stale: &fetched.stale,
         };
         let worth_checking = history_candidates(&input, self.config.price_history_lookups);
         let histories = self
@@ -924,6 +1331,7 @@ impl Advisor for SteamAdvisor {
         caveats.append(&mut set.caveats);
         set.caveats = caveats;
         set.degraded = degraded;
+        set.store_gaps = fetched.gaps(&owned_ids);
         Ok(set)
     }
 
@@ -980,23 +1388,103 @@ impl Advisor for SteamAdvisor {
         // Nothing to choose from because sources failed (not because the
         // user has nothing): an error, not an empty list.
         if plan.ids.is_empty()
+            && plan.backlog.is_empty()
             && let Some(error) = wishlist_failure.or(featured_failure)
         {
             return Err(error);
         }
         let (mut ids, covers_all) =
             self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
-        let any_candidates = !plan.ids.is_empty();
+        let any_candidates = !plan.ids.is_empty() || !plan.backlog.is_empty();
+
+        // The backlog is ranked whole from what the catalog already has;
+        // upstream lookups go to what it cannot answer. Candidates of
+        // the other sources that are fresh in the cache cost nothing, and
+        // what they do not spend of the cap the backlog may.
+        let of_interest = unique(ids.iter().chain(&plan.ids).chain(&plan.backlog).copied());
+        let known = self.known(&of_interest, &personal.region).await?;
+        let free = {
+            let fresh: BTreeSet<AppId> = known
+                .found
+                .iter()
+                .filter(|page| !page.stale)
+                .map(|page| page.app.app_id)
+                .chain(known.missing.iter().copied())
+                .collect();
+            plan.ids.iter().filter(|id| fresh.contains(id)).count()
+        };
+        let no_stale = StalePages::new();
+        let ranked = if plan.backlog.is_empty() {
+            Vec::new()
+        } else {
+            let known_apps: Vec<StoreApp> =
+                known.found.iter().map(|page| page.app.clone()).collect();
+            let early = TasteModel::build(&personal.owned, &known_apps, &personal.memories, now);
+            prerank_backlog(&RecommendInput {
+                owned: &personal.owned,
+                wishlist: &personal.wishlist,
+                featured: &featured,
+                apps: &known_apps,
+                taste: &early,
+                memories: &personal.memories,
+                log: &log,
+                request,
+                now,
+                coverage: early.coverage(true),
+                stale: &no_stale,
+            })
+        };
+        let backlog_plan = plan_backlog(&BacklogPlanInput {
+            pool: &plan.backlog,
+            owned: &personal.owned,
+            cached: &known.found,
+            missing: &known.missing,
+            ranked: &ranked,
+            budget: plan.backlog_budget + free,
+            now,
+        });
         ids.extend(plan.ids);
+        ids.extend(backlog_plan.ids);
         let mut fetched = self.fetch_apps(ids, &personal.region, progress).await?;
         if any_candidates && let Some(error) = fetched.total_failure() {
             return Err(error);
         }
-        degraded |= fetched.failure.is_some();
-        caveats.extend(fetched.caveat());
+        let owned_ids = personal.owned_ids();
+        degraded |= fetched.degraded(&owned_ids);
+        caveats.extend(fetched.caveats(&owned_ids, now));
         caveats.extend(plan.caveats);
+        // How much of the backlog has been examined, in this call or an
+        // earlier one: a page, or the knowledge that there is none.
+        let backlog = wants_backlog(request).then(|| {
+            let examined: BTreeSet<AppId> = known
+                .found
+                .iter()
+                .map(|page| page.app.app_id)
+                .chain(known.missing.iter().copied())
+                .chain(fetched.apps.iter().map(|app| app.app_id))
+                .chain(fetched.missing.iter().copied())
+                .collect();
+            let shown = plan.backlog_shown;
+            let looked_at = plan
+                .backlog
+                .iter()
+                .filter(|id| examined.contains(id))
+                .count();
+            BacklogCoverage {
+                examined: (looked_at + shown) as u32,
+                total: (plan.backlog.len() + shown) as u32,
+            }
+        });
+        caveats.extend(backlog.and_then(backlog_caveat));
 
         let taste = TasteModel::build(&personal.owned, &fetched.apps, &personal.memories, now);
+        // Incomplete means pages this answer needed could not be loaded.
+        // Looking at the most played games only is the design of the
+        // quick analysis, and is reported as `sampled`.
+        let mut coverage = taste.coverage(fetched.unresolved.is_empty());
+        if !covers_all {
+            coverage.sampled = sampled(&personal.owned, self.config.quick_analysis_games);
+        }
         let mut set = recommend(&RecommendInput {
             owned: &personal.owned,
             wishlist: &personal.wishlist,
@@ -1007,8 +1495,11 @@ impl Advisor for SteamAdvisor {
             log: &log,
             request,
             now,
-            coverage: taste.coverage(covers_all && fetched.failure.is_none()),
+            coverage,
+            stale: &fetched.stale,
         });
+        set.backlog = backlog;
+        set.store_gaps = fetched.gaps(&owned_ids);
         let shown: Vec<RecommendationLogEntry> = set
             .items
             .iter()

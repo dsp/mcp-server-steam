@@ -9,9 +9,10 @@
 //!
 //! - `format` values outside the JSON Schema standard set are dropped
 //!   (`uint32`, `double`: generator artefacts that validators warn about);
-//! - nullable becomes optional: `type: [T, "null"]` is `type: T`, and
-//!   `anyOf: [T, null]` is `T`. Inputs still accept `null`; outputs omit
-//!   absent fields instead of sending `null` (see [`drop_nulls`]);
+//! - nullable becomes optional: `type: [T, "null"]` is `type: T`,
+//!   `anyOf: [T, null]` is `T`, and an `enum` loses its `null` member.
+//!   Inputs still accept `null`; outputs omit absent fields instead of
+//!   sending `null` (see [`drop_nulls`]);
 //! - a `oneOf` of string constants becomes a plain `enum`, with the notes
 //!   of the variants folded into the description;
 //! - descriptions are one line each.
@@ -129,6 +130,7 @@ fn tidy(schema: &mut Value, audience: Audience) {
     }
     drop_foreign_format(node);
     drop_null_type(node);
+    drop_null_member(node);
     unwrap_nullable(node);
     collapse_constants(node);
     match audience {
@@ -161,6 +163,19 @@ fn drop_null_type(node: &mut Map<String, Value>) {
     if let [only] = types.as_slice() {
         let only = only.clone();
         node.insert("type".to_owned(), only);
+    }
+}
+
+/// `enum: [.., null]` loses the `null`. The generator writes an optional
+/// enum that way, next to `type: [T, "null"]`; with the type reduced to
+/// `T`, a `null` member contradicts it, and strict consumers reject the
+/// schema. The field stays optional.
+fn drop_null_member(node: &mut Map<String, Value>) {
+    let Some(Value::Array(members)) = node.get_mut("enum") else {
+        return;
+    };
+    if members.iter().any(|member| !member.is_null()) {
+        members.retain(|member| !member.is_null());
     }
 }
 
@@ -311,6 +326,44 @@ mod tests {
         // A union of two real alternatives is left alone.
         let union = json!({ "anyOf": [{ "type": "string" }, { "type": "integer" }] });
         assert_eq!(tidied(union.clone(), Audience::Model), union);
+    }
+
+    /// An optional enum: the generator writes `null` into both the type
+    /// and the members. Neither may stay.
+    #[test]
+    fn an_optional_enum_has_no_null_member() {
+        for audience in [Audience::Model, Audience::Validator] {
+            assert_eq!(
+                tidied(
+                    json!({ "type": ["string", "null"], "enum": ["playtime", "name", null] }),
+                    audience
+                ),
+                json!({ "type": "string", "enum": ["playtime", "name"] })
+            );
+            // Also when the type was already plain.
+            assert_eq!(
+                tidied(json!({ "type": "string", "enum": ["a", null] }), audience),
+                json!({ "type": "string", "enum": ["a"] })
+            );
+        }
+        #[derive(JsonSchema)]
+        #[allow(dead_code)]
+        enum Sort {
+            Playtime,
+            Name,
+        }
+        #[derive(JsonSchema)]
+        #[allow(dead_code)]
+        struct Args {
+            /// How to sort.
+            sort: Option<Sort>,
+        }
+        let schema = input::<Args>();
+        assert_eq!(
+            schema["properties"]["sort"],
+            json!({ "description": "How to sort.", "type": "string", "enum": ["Playtime", "Name"] })
+        );
+        assert!(schema.get("required").is_none(), "the field stays optional");
     }
 
     #[test]

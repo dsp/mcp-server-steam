@@ -1587,17 +1587,23 @@ mod tests {
         for (keyword, child) in node {
             let below = format!("{path}/{keyword}");
             match (keyword.as_str(), child) {
-                ("properties" | "$defs", serde_json::Value::Object(members)) => {
+                (
+                    "properties" | "$defs" | "patternProperties",
+                    serde_json::Value::Object(members),
+                ) => {
                     for (name, member) in members {
                         walk(member, &format!("{below}/{name}"), visit);
                     }
                 }
-                ("oneOf" | "anyOf" | "allOf", serde_json::Value::Array(branches)) => {
+                (
+                    "oneOf" | "anyOf" | "allOf" | "prefixItems",
+                    serde_json::Value::Array(branches),
+                ) => {
                     for branch in branches {
                         walk(branch, &below, visit);
                     }
                 }
-                ("items" | "additionalProperties", child) => walk(child, &below, visit),
+                ("items" | "additionalProperties" | "not", child) => walk(child, &below, visit),
                 _ => {}
             }
         }
@@ -1634,6 +1640,25 @@ mod tests {
                     assert!(
                         node.get("type").is_none_or(|name| name != "null"),
                         "{at}{path}: null alternative"
+                    );
+                    // An optional enum is an optional field, never an enum
+                    // with `null` in it: the type next to it is not
+                    // nullable, and strict consumers reject the pair.
+                    let members = node.get("enum").and_then(|members| members.as_array());
+                    if let Some(members) = members {
+                        assert!(
+                            !members.is_empty() && members.iter().all(|member| !member.is_null()),
+                            "{at}{path}: enum {members:?}"
+                        );
+                        assert_eq!(node.get("type"), Some(&"string".into()), "{at}{path}");
+                        assert!(
+                            members.iter().all(serde_json::Value::is_string),
+                            "{at}{path}: enum {members:?}"
+                        );
+                    }
+                    assert!(
+                        node.get("const").is_none_or(|value| !value.is_null()),
+                        "{at}{path}: null constant"
                     );
                     if let Some(description) = node.get("description").and_then(|d| d.as_str()) {
                         for rustdoc in ["[`", "`]", "::", "\n"] {

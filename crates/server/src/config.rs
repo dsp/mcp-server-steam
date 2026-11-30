@@ -52,9 +52,9 @@ Secrets (environment only, never on the command line):
 Examples:
   STEAM_ID=76561197960287930 STEAM_API_KEY=... mcp-server-steam
   docker run -i -e STEAM_ID -e STEAM_API_KEY mcp-server-steam
-  MCP_AUTH_TOKENS=... mcp-server-steam http --listen 0.0.0.0:8080 --auth token \\
-      --public-url https://steam.example.com
-  STEAM_ID=7656... STEAM_API_KEY=... mcp-server-steam http --auth oauth \\
+  STEAM_ID=76561197960287930 MCP_AUTH_TOKENS=... mcp-server-steam http \\
+      --listen 0.0.0.0:8080 --auth token --public-url https://steam.example.com
+  STEAM_ID=76561197960287930 STEAM_API_KEY=... mcp-server-steam http --auth oauth \\
       --public-url https://steam.example.com";
 
 const HTTP_HELP: &str = "\
@@ -82,7 +82,9 @@ STEAM_ID is optional in this mode. Further endpoints: /authorize, /token,
 /register, /revoke, /auth/steam/callback and the /.well-known/ documents.
 
 Requests are checked before they reach a tool: the Host header must be
-localhost, the listen address or the --public-url host; an Origin header, when
+localhost, the listen address or the --public-url host (so with --listen
+0.0.0.0:8080, set --public-url http://<address>:8080 for other machines, or
+they get 403); an Origin header, when
 present, must be the --public-url or an --allowed-origin (those origins also
 get CORS answers, so browser-based clients can use the server); bodies are
 limited to 1 MiB.
@@ -147,11 +149,12 @@ pub enum Command {
 #[derive(Debug, Args)]
 #[command(next_help_heading = "Global options")]
 pub struct GlobalArgs {
-    /// Steam account to act as: a 17-digit steamid64, a custom URL name
-    /// (vanity) or a profile URL. The number is the safer choice: a name
-    /// can pass to another account. Required, except with `http --auth
-    /// oauth`, where it adds that account to the allowed ones and has to
-    /// be the number.
+    /// Steam account to act as: a 17-digit steamid64 (STEAM_0:0:11101 and
+    /// [U:1:22202] are converted), a custom URL name (vanity, needs
+    /// STEAM_API_KEY) or a profile URL. The number is the safer choice: a
+    /// name can pass to another account. Required, except with `http
+    /// --auth oauth`, where it adds that account to the allowed ones and
+    /// has to be the number.
     #[arg(
         long,
         env = "STEAM_ID",
@@ -194,21 +197,20 @@ pub struct GlobalArgs {
     )]
     pub data_dir: Option<PathBuf>,
 
-    /// How much to log, to stderr. The MCP library's own messages are
-    /// kept one step quieter (warnings at `info`, `info` at `debug`):
-    /// its `debug` output contains tool arguments and results (memories,
-    /// libraries). Only `trace` shows everything.
+    /// How much to log, to stderr: error, warn, info, debug or trace. An
+    /// unknown value logs at `info` and says so. The MCP library's own
+    /// messages are kept one step quieter (warnings at `info`, `info` at
+    /// `debug`): its `debug` output contains tool arguments and results
+    /// (memories, libraries). Only `trace` shows everything.
     #[arg(
         long,
         env = "LOG_LEVEL",
         hide_env_values = true,
         global = true,
-        value_enum,
-        ignore_case = true,
         value_name = "LEVEL",
         default_value = "info"
     )]
-    pub log_level: LogLevel,
+    pub log_level: String,
 
     /// Accept only MCP revision 2026-07-28. Without this option the older
     /// revisions (clients that start with `initialize`) are accepted too;
@@ -241,13 +243,15 @@ pub struct GlobalArgs {
 #[allow(rustdoc::bare_urls)]
 #[derive(Debug, Args)]
 pub struct HttpArgs {
-    /// Address and port to listen on.
+    /// Address and port to listen on. A host name is looked up once, at
+    /// start: `localhost:8080` is `127.0.0.1:8080`.
     #[arg(
         long,
         env = "MCP_LISTEN",
         hide_env_values = true,
         value_name = "ADDR",
-        default_value = "127.0.0.1:8080"
+        default_value = "127.0.0.1:8080",
+        value_parser = listen_address
     )]
     pub listen: SocketAddr,
 
@@ -294,14 +298,16 @@ pub struct HttpArgs {
     /// With `--auth oauth`: a Steam account that may sign in, as a
     /// 17-digit steamid64. Repeat the option or separate ids with commas.
     /// STEAM_ID, when set, is allowed as well.
+    // `None` is an empty entry, as in `id, id,`: nothing to allow.
     #[arg(
         long = "allowed-steam-id",
         env = "STEAM_ALLOWED_IDS",
         hide_env_values = true,
         value_name = "STEAMID64",
-        value_delimiter = ','
+        value_delimiter = ',',
+        value_parser = allowed_steam_id
     )]
-    pub allowed_steam_ids: Vec<SteamId>,
+    pub allowed_steam_ids: Vec<Option<SteamId>>,
 
     /// With `--auth oauth`: let anyone with a Steam account sign in, each
     /// to their own data. Cannot be combined with an allow-list.
@@ -375,14 +381,68 @@ pub enum AuthKind {
     Oauth,
 }
 
+/// `--listen`: an address and a port. A host name is looked up here, once,
+/// so that `localhost:8080` works like it does everywhere else.
+fn listen_address(raw: &str) -> Result<SocketAddr, String> {
+    const HINT: &str = "use an IP address and a port, such as 127.0.0.1:8080";
+    let raw = raw.trim();
+    if let Ok(address) = raw.parse::<SocketAddr>() {
+        return Ok(address);
+    }
+    let named = raw
+        .rsplit_once(':')
+        .filter(|(host, _)| !host.is_empty())
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)));
+    let Some((host, port)) = named else {
+        return Err(format!("it is not an address with a port; {HINT}"));
+    };
+    let found: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
+        .map_err(|error| format!("cannot look up the host name `{host}` ({error}); {HINT}"))?
+        .collect();
+    // A name such as localhost has an IPv4 and an IPv6 address. IPv4 is
+    // what the default listens on and what most clients try.
+    found
+        .iter()
+        .find(|address| address.is_ipv4())
+        .or(found.first())
+        .copied()
+        .ok_or_else(|| format!("the host name `{host}` has no address; {HINT}"))
+}
+
+/// One entry of `STEAM_ALLOWED_IDS`. Spaces around it do not count, and an
+/// empty entry (`id, id,`) is nothing rather than a mistake.
+fn allowed_steam_id(raw: &str) -> Result<Option<SteamId>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<SteamId>()
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
 /// Log verbosity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
     Error,
     Warn,
     Info,
     Debug,
     Trace,
+}
+
+impl LogLevel {
+    /// The level a name stands for, in any case. `warning` is `warn`.
+    fn named(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "error" => Some(LogLevel::Error),
+            "warn" | "warning" => Some(LogLevel::Warn),
+            "info" => Some(LogLevel::Info),
+            "debug" => Some(LogLevel::Debug),
+            "trace" => Some(LogLevel::Trace),
+            _ => None,
+        }
+    }
 }
 
 impl From<LogLevel> for tracing::Level {
@@ -417,18 +477,32 @@ impl FromStr for UserRef {
             reason: reason.to_owned(),
         };
         let text = raw.trim().trim_end_matches('/');
-        // Profile URLs are what people have at hand; take the last segment.
-        let text = ["https://", "http://"]
+        // The older spellings of an account id, as other tools print them.
+        if let Some(converted) = older_steam_id(text) {
+            return converted.map(UserRef::Id).ok_or_else(|| {
+                invalid(
+                    "an id in this form is STEAM_0:0:11101 or [U:1:22202], for an individual \
+                     account",
+                )
+            });
+        }
+        // Profile URLs are what people have at hand, with or without the
+        // scheme; take what follows /profiles/ or /id/.
+        let scheme = ["https://", "http://"]
             .iter()
-            .find_map(|scheme| text.strip_prefix(scheme))
-            .map(|rest| rest.strip_prefix("www.").unwrap_or(rest))
-            .map_or(Ok(text), |rest| {
-                rest.strip_prefix("steamcommunity.com/profiles/")
-                    .or_else(|| rest.strip_prefix("steamcommunity.com/id/"))
-                    .ok_or_else(|| {
-                        invalid("the URL is not a steamcommunity.com/profiles/ or /id/ profile URL")
-                    })
-            })?;
+            .find_map(|scheme| text.strip_prefix(scheme));
+        let location = scheme.unwrap_or(text);
+        let location = location.strip_prefix("www.").unwrap_or(location);
+        let text = if scheme.is_some() || location.starts_with("steamcommunity.com") {
+            location
+                .strip_prefix("steamcommunity.com/profiles/")
+                .or_else(|| location.strip_prefix("steamcommunity.com/id/"))
+                .ok_or_else(|| {
+                    invalid("the URL is not a steamcommunity.com/profiles/ or /id/ profile URL")
+                })?
+        } else {
+            text
+        };
         if text.is_empty() {
             return Err(invalid("it is empty"));
         }
@@ -443,11 +517,48 @@ impl FromStr for UserRef {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
         if !vanity_like {
             return Err(invalid(
-                "a vanity name is 2 to 32 letters, digits, `_` or `-`",
+                "use a 17-digit steamid64 such as 76561197960287930, an id such as \
+                 STEAM_0:0:11101 or [U:1:22202], a steamcommunity.com profile URL, or a vanity \
+                 name (2 to 32 letters, digits, `_` or `-`)",
             ));
         }
         Ok(UserRef::Vanity(text.to_owned()))
     }
+}
+
+/// The steamid64 of the first individual account; an account number is
+/// added to it.
+const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728;
+
+/// Converts `STEAM_X:Y:Z` (account number `Z * 2 + Y`) and `[U:1:N]`
+/// (account number `N`) to a steamid64.
+///
+/// `None` when `text` is in neither form, `Some(None)` when it is but
+/// names no individual account.
+fn older_steam_id(text: &str) -> Option<Option<SteamId>> {
+    let account = if let Some(inner) = text.strip_prefix('[') {
+        let mut parts = inner.strip_suffix(']').unwrap_or(inner).split(':');
+        let individual = parts.next().is_some_and(|kind| kind == "U" || kind == "u");
+        let public = parts.next() == Some("1");
+        let number = parts.next().and_then(|n| n.parse::<u32>().ok());
+        number.filter(|_| individual && public && parts.next().is_none())
+    } else {
+        // A vanity name may start with `steam_` too; the colons decide.
+        let (_, rest) = text
+            .split_at_checked(6)
+            .filter(|(start, rest)| start.eq_ignore_ascii_case("STEAM_") && rest.contains(':'))?;
+        let mut parts = rest.split(':');
+        let universe = parts.next().and_then(|x| x.parse::<u8>().ok());
+        let low = parts.next().and_then(|y| y.parse::<u32>().ok());
+        let high = parts.next().and_then(|z| z.parse::<u32>().ok());
+        match (universe, low, high, parts.next()) {
+            (Some(_), Some(low @ (0 | 1)), Some(high), None) => {
+                high.checked_mul(2).and_then(|n| n.checked_add(low))
+            }
+            _ => None,
+        }
+    };
+    Some(account.and_then(|account| SteamId::new(STEAM_ID64_BASE + u64::from(account))))
 }
 
 /// Which transport to serve, with its settings.
@@ -578,6 +689,10 @@ pub struct Config {
     /// What every tool name starts with; empty by default.
     pub tool_prefix: ToolPrefix,
     pub transport: Transport,
+    /// What the operator should be told once logging is up: settings that
+    /// were ignored or replaced. None of them stops the start. Names only,
+    /// never the value of a secret.
+    pub warnings: Vec<String>,
 }
 
 /// A configuration problem, worded for the operator who has to fix it.
@@ -590,12 +705,33 @@ pub enum ConfigError {
     MissingSteamId,
     #[error("STEAM_ID `{value}` is not usable: {reason}")]
     InvalidSteamId { value: String, reason: String },
+    #[error(
+        "STEAM_ID `{name}` is a vanity name, and looking it up needs the Steam Web API. Set \
+         STEAM_API_KEY (https://steamcommunity.com/dev/apikey), or set STEAM_ID to the 17-digit \
+         steamid64, which needs no lookup"
+    )]
+    VanityNeedsApiKey { name: String },
     #[error("STEAM_COUNTRY `{0}` is not a two-letter ISO 3166-1 country code such as US, DE or JP")]
     InvalidCountry(String),
+    #[error(
+        "STEAM_COUNTRY `{value}` is not an ISO 3166-1 country code; did you mean {suggestion}?"
+    )]
+    CountryAlias {
+        value: String,
+        suggestion: &'static str,
+    },
     #[error(
         "STEAM_LANGUAGE `{0}` is not a Steam language name such as english, german or schinese"
     )]
     InvalidLanguage(String),
+    #[error(
+        "STEAM_LANGUAGE `{value}` is a language code, and Steam names its languages in full; did \
+         you mean {suggestion}?"
+    )]
+    LanguageCode {
+        value: String,
+        suggestion: &'static str,
+    },
     #[error(
         "cannot determine a data directory on this platform; set STEAM_MCP_DATA_DIR (or pass \
          --data-dir) to a writable directory"
@@ -688,19 +824,104 @@ fn secret(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<Secret> {
 /// The store region when neither `--country` nor `STEAM_COUNTRY` is given.
 pub const DEFAULT_COUNTRY: &str = "US";
 
+/// Two-letter language codes people try, with what Steam calls the
+/// language. Steam would answer such a code with English texts and no
+/// error, so the mistake is caught here.
+const LANGUAGE_CODES: [(&str, &str); 12] = [
+    ("en", "english"),
+    ("de", "german"),
+    ("fr", "french"),
+    ("es", "spanish or latam"),
+    ("it", "italian"),
+    ("ja", "japanese"),
+    ("ko", "koreana"),
+    ("pt", "portuguese or brazilian"),
+    ("ru", "russian"),
+    ("zh", "schinese or tchinese"),
+    ("pl", "polish"),
+    ("tr", "turkish"),
+];
+
 fn region(country: &str, language: &str) -> Result<Region, ConfigError> {
     let country = country.trim();
     if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Err(ConfigError::InvalidCountry(country.to_owned()));
     }
+    // The United Kingdom is GB. The store answers UK like a country it
+    // does not know, with prices of another region.
+    if country.eq_ignore_ascii_case("UK") {
+        return Err(ConfigError::CountryAlias {
+            value: country.to_owned(),
+            suggestion: "GB",
+        });
+    }
     let language = language.trim();
     if !(2..=20).contains(&language.len()) || !language.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Err(ConfigError::InvalidLanguage(language.to_owned()));
+    }
+    let code = LANGUAGE_CODES
+        .iter()
+        .find(|(code, _)| language.eq_ignore_ascii_case(code));
+    if let Some((_, suggestion)) = code {
+        return Err(ConfigError::LanguageCode {
+            value: language.to_owned(),
+            suggestion,
+        });
     }
     Ok(Region {
         country: country.to_ascii_uppercase(),
         language: language.to_ascii_lowercase(),
     })
+}
+
+/// Variables that only the `http` transport reads.
+const HTTP_ONLY_VARS: [&str; 11] = [
+    "MCP_LISTEN",
+    "MCP_PUBLIC_URL",
+    "MCP_AUTH",
+    AUTH_TOKENS_VAR,
+    "MCP_ALLOWED_ORIGINS",
+    "STEAM_ALLOWED_IDS",
+    "MCP_OAUTH_PUBLIC",
+    "MCP_CLIENT_IP_HEADER",
+    "MCP_CLIENT_IP_HOPS",
+    "MCP_MAX_CONNECTIONS",
+    "MCP_REQUEST_TIMEOUT",
+];
+
+/// What to say when the stdio transport was started with settings of the
+/// HTTP one: most likely a container that was meant to serve HTTP and
+/// lacks the `http` argument.
+fn ignored_http_settings(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let set: Vec<&str> = HTTP_ONLY_VARS
+        .into_iter()
+        .filter(|name| env(name).is_some_and(|value| !value.trim().is_empty()))
+        .collect();
+    if set.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "set but ignored: {}. These variables only apply to `mcp-server-steam http`, and this \
+         process serves a single client on stdin and stdout. To serve HTTP, add the `http` \
+         argument (with docker: after the image name)",
+        set.join(", ")
+    ))
+}
+
+/// The log level for `name`, and what to tell the operator when the name
+/// is not one. A typo in LOG_LEVEL is not worth a server that stays down.
+fn parse_log_level(name: &str) -> (LogLevel, Option<String>) {
+    match LogLevel::named(name) {
+        Some(level) => (level, None),
+        None => (
+            LogLevel::Info,
+            Some(format!(
+                "LOG_LEVEL `{}` is not a log level, logging at `info`. The levels are error, \
+                 warn, info, debug and trace",
+                crate::render::sanitize(name.trim(), 48)
+            )),
+        ),
+    }
 }
 
 impl Config {
@@ -719,6 +940,11 @@ impl Config {
             .filter(|value| !value.is_empty())
             .map(str::parse::<UserRef>)
             .transpose()?;
+        // Before the missing STEAM_ID: who set an allow-list meant the
+        // oauth mode, where STEAM_ID is optional, and forgot to ask for it.
+        if let Command::Http(args) = &command {
+            oauth_options_have_an_effect(args)?;
+        }
         if user.is_none() && !has_own_users {
             return Err(ConfigError::MissingSteamId);
         }
@@ -749,8 +975,18 @@ impl Config {
                     reason,
                 })?;
         let steam_api_key = secret(env, STEAM_API_KEY_VAR);
+        // A name is looked up through the Steam Web API. Without a key
+        // that cannot work, and it is known here, before anything starts.
+        if let (Some(UserRef::Vanity(name)), None) = (&user, &steam_api_key) {
+            return Err(ConfigError::VanityNeedsApiKey { name: name.clone() });
+        }
+        let (log_level, unknown_level) = parse_log_level(&global.log_level);
+        let mut warnings: Vec<String> = unknown_level.into_iter().collect();
         let transport = match command {
-            Command::Stdio => Transport::Stdio,
+            Command::Stdio => {
+                warnings.extend(ignored_http_settings(env));
+                Transport::Stdio
+            }
             Command::Http(args) => Transport::Http(http_settings(
                 args,
                 env,
@@ -765,12 +1001,32 @@ impl Config {
             region,
             region_explicit,
             data_dir,
-            log_level: global.log_level,
+            log_level,
             legacy_protocol: !global.strict_protocol,
             tool_prefix,
             transport,
+            warnings,
         })
     }
+}
+
+/// Options that would silently do nothing are refused: an operator who set
+/// an allow-list believes it is being enforced.
+fn oauth_options_have_an_effect(args: &HttpArgs) -> Result<(), ConfigError> {
+    if args.auth == AuthKind::Oauth {
+        return Ok(());
+    }
+    let option = if args.allowed_steam_ids.iter().any(Option::is_some) {
+        "STEAM_ALLOWED_IDS (--allowed-steam-id)"
+    } else if args.oauth_public {
+        "--oauth-public (MCP_OAUTH_PUBLIC)"
+    } else {
+        return Ok(());
+    };
+    Err(ConfigError::OAuthOptionWithoutOAuth {
+        option,
+        auth: auth_name(args.auth),
+    })
 }
 
 fn auth_name(kind: AuthKind) -> &'static str {
@@ -788,23 +1044,7 @@ fn http_settings(
     has_steam_api_key: bool,
 ) -> Result<HttpSettings, ConfigError> {
     let tokens = secret(env, AUTH_TOKENS_VAR);
-    if args.auth != AuthKind::Oauth {
-        // Options that would silently do nothing are refused: an operator
-        // who set an allow-list believes it is being enforced.
-        let unused = if !args.allowed_steam_ids.is_empty() {
-            Some("STEAM_ALLOWED_IDS (--allowed-steam-id)")
-        } else if args.oauth_public {
-            Some("--oauth-public (MCP_OAUTH_PUBLIC)")
-        } else {
-            None
-        };
-        if let Some(option) = unused {
-            return Err(ConfigError::OAuthOptionWithoutOAuth {
-                option,
-                auth: auth_name(args.auth),
-            });
-        }
-    }
+    oauth_options_have_an_effect(&args)?;
     let auth = match (args.auth, tokens) {
         (AuthKind::None, None) => AuthSetting::None,
         (AuthKind::Token, Some(tokens)) => AuthSetting::Token(TokenSet::parse(&tokens)?),
@@ -825,7 +1065,7 @@ fn http_settings(
             }
             AuthSetting::OAuth(login_setting(
                 args.oauth_public,
-                args.allowed_steam_ids.clone(),
+                args.allowed_steam_ids.iter().copied().flatten().collect(),
                 has_user,
             )?)
         }
@@ -1289,8 +1529,15 @@ mod tests {
         // where they only say whose data a single-user server reads.
         let profile = format!("https://steamcommunity.com/profiles/{USER}");
         assert!(oauth(&["--public-url", PUBLIC_URL, "--steam-id", &profile]).is_ok());
-        assert!(resolve(&["--steam-id", "gabelogannewell"]).is_ok());
-        assert!(resolve(&["http", "--steam-id", "gabelogannewell"]).is_ok());
+        for args in [
+            ["--steam-id", "gabelogannewell"].as_slice(),
+            &["http", "--steam-id", "gabelogannewell"],
+        ] {
+            assert!(
+                Config::resolve(cli(args), &with_api_key).is_ok(),
+                "{args:?}"
+            );
+        }
         // The list itself only ever took numbers.
         let parsed = Cli::try_parse_from([
             "mcp-server-steam",
@@ -1542,11 +1789,439 @@ mod tests {
         assert!(parse(&["http", "--public-url", "steam.example.com"]).is_err());
         assert!(parse(&["http", "--allowed-origin", "https://claude.ai/chat"]).is_err());
         assert!(parse(&["http", "--request-timeout", "0"]).is_err());
-        assert!(parse(&["--log-level", "loud"]).is_err());
-        assert!(parse(&["--log-level", "DEBUG"]).is_ok());
         // Secrets are not options, so they cannot end up in `ps` output.
         assert!(parse(&["--steam-api-key", "x"]).is_err());
         assert!(parse(&["http", "--auth-tokens", "x"]).is_err());
+    }
+
+    // -- what people type ----------------------------------------------------
+
+    #[test]
+    fn log_levels_have_an_alias_and_a_fallback() {
+        let level = |name: &str| resolve(&["--steam-id", USER, "--log-level", name]);
+        for (name, expected) in [
+            ("error", LogLevel::Error),
+            ("warn", LogLevel::Warn),
+            ("warning", LogLevel::Warn),
+            ("WARNING", LogLevel::Warn),
+            ("Info", LogLevel::Info),
+            ("DEBUG", LogLevel::Debug),
+            (" trace ", LogLevel::Trace),
+        ] {
+            let config = level(name).expect("config");
+            assert_eq!(config.log_level, expected, "{name}");
+            assert!(config.warnings.is_empty(), "{name}: {:?}", config.warnings);
+        }
+        // A typo is not worth a server that stays down.
+        let config = level("verbose").expect("the server still starts");
+        assert_eq!(config.log_level, LogLevel::Info);
+        assert_eq!(
+            config.warnings,
+            [
+                "LOG_LEVEL `verbose` is not a log level, logging at `info`. The levels are error, \
+                 warn, info, debug and trace"
+            ]
+        );
+    }
+
+    #[test]
+    fn older_id_forms_and_urls_without_a_scheme_are_understood() {
+        // One account in every spelling: 76561197960265728 + 22202, and
+        // 22202 is 11101 * 2 + 0.
+        let gabe = UserRef::Id(id(USER));
+        for spelling in [
+            "STEAM_0:0:11101",
+            "STEAM_1:0:11101",
+            "steam_0:0:11101",
+            "[U:1:22202]",
+            " [U:1:22202] ",
+            "steamcommunity.com/profiles/76561197960287930",
+            "www.steamcommunity.com/profiles/76561197960287930/",
+        ] {
+            assert_eq!(spelling.parse::<UserRef>(), Ok(gabe.clone()), "{spelling}");
+        }
+        // The odd half of the pair, and the first account there is.
+        assert_eq!(
+            "STEAM_0:1:11101".parse::<UserRef>(),
+            Ok(UserRef::Id(id("76561197960287931")))
+        );
+        assert_eq!(
+            "[U:1:1]".parse::<UserRef>(),
+            Ok(UserRef::Id(id("76561197960265729")))
+        );
+        assert_eq!(
+            "STEAM_0:1:0".parse::<UserRef>(),
+            Ok(UserRef::Id(id("76561197960265729")))
+        );
+        assert_eq!(
+            "steamcommunity.com/id/gabelogannewell".parse::<UserRef>(),
+            Ok(UserRef::Vanity("gabelogannewell".to_owned()))
+        );
+        // A name may start like an id; only the colons make it one.
+        assert_eq!(
+            "steam_fan".parse::<UserRef>(),
+            Ok(UserRef::Vanity("steam_fan".to_owned()))
+        );
+
+        // Not an individual account, or not a number that exists.
+        for bad in [
+            "STEAM_0:2:11101",
+            "STEAM_0:0:4294967295",
+            "STEAM_0:0",
+            "STEAM_0:0:1:1",
+            "STEAM_x:0:1",
+            "[g:1:4]",
+            "[U:0:22202]",
+            "[U:1:22202:1]",
+            "[U:1:99999999999]",
+            "[U:1:]",
+        ] {
+            let error = bad.parse::<UserRef>().expect_err(bad).to_string();
+            assert!(
+                error.contains("STEAM_0:0:11101 or [U:1:22202]"),
+                "{bad}: {error}"
+            );
+        }
+        assert!(
+            "steamcommunity.com/groups/valve"
+                .parse::<UserRef>()
+                .is_err()
+        );
+        // Whatever else it is, the message names what is accepted.
+        let error = "gabe newell".parse::<UserRef>().expect_err("a space");
+        let message = error.to_string();
+        for needle in [
+            "STEAM_ID `gabe newell` is not usable",
+            "17-digit steamid64",
+            "STEAM_0:0:11101",
+            "[U:1:22202]",
+            "profile URL",
+            "vanity name",
+        ] {
+            assert!(message.contains(needle), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_vanity_name_needs_the_api_key_to_be_looked_up() {
+        for args in [
+            ["--steam-id", "gabelogannewell"].as_slice(),
+            &[
+                "http",
+                "--steam-id",
+                "steamcommunity.com/id/gabelogannewell",
+            ],
+        ] {
+            let error = resolve(args).expect_err("no key");
+            assert_eq!(
+                error,
+                ConfigError::VanityNeedsApiKey {
+                    name: "gabelogannewell".to_owned()
+                }
+            );
+            let message = error.to_string();
+            for needle in [
+                "STEAM_ID `gabelogannewell` is a vanity name",
+                "Set STEAM_API_KEY",
+                "or set STEAM_ID to the 17-digit steamid64",
+            ] {
+                assert!(message.contains(needle), "{message}");
+            }
+            assert!(
+                Config::resolve(cli(args), &with_api_key).is_ok(),
+                "{args:?}"
+            );
+        }
+        // The number needs no key.
+        assert!(resolve(&["--steam-id", USER]).is_ok());
+    }
+
+    #[test]
+    fn region_mistakes_get_a_suggestion() {
+        for country in ["UK", "uk"] {
+            let error =
+                resolve(&["--steam-id", USER, "--country", country]).expect_err("not a code");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "STEAM_COUNTRY `{country}` is not an ISO 3166-1 country code; did you mean \
+                     GB?"
+                )
+            );
+        }
+        assert!(resolve(&["--steam-id", USER, "--country", "GB"]).is_ok());
+
+        for (code, name) in LANGUAGE_CODES {
+            let error =
+                resolve(&["--steam-id", USER, "--language", code]).expect_err("a language code");
+            assert_eq!(
+                error,
+                ConfigError::LanguageCode {
+                    value: code.to_owned(),
+                    suggestion: name
+                }
+            );
+            assert!(
+                error
+                    .to_string()
+                    .ends_with(&format!("did you mean {name}?")),
+                "{error}"
+            );
+        }
+        let error = resolve(&["--steam-id", USER, "--language", "EN"]).expect_err("a code");
+        assert!(
+            error.to_string().contains("did you mean english?"),
+            "{error}"
+        );
+        let codes: Vec<&str> = LANGUAGE_CODES.iter().map(|(code, _)| *code).collect();
+        assert_eq!(
+            codes,
+            [
+                "en", "de", "fr", "es", "it", "ja", "ko", "pt", "ru", "zh", "pl", "tr"
+            ]
+        );
+        // Steam has more languages than this server knows; other values
+        // pass as they are, two letters or more.
+        for language in ["english", "koreana", "latam", "schinese", "xx"] {
+            let config = resolve(&["--steam-id", USER, "--language", language]).expect(language);
+            assert_eq!(config.region.language, language);
+        }
+    }
+
+    #[test]
+    fn an_allow_list_takes_spaces_and_empty_entries() {
+        let spaced = format!("{USER}, {OTHER}");
+        let trailing = format!(" {USER} ,, {OTHER}, ");
+        for list in [spaced.as_str(), trailing.as_str()] {
+            let config =
+                oauth(&["--public-url", PUBLIC_URL, "--allowed-steam-id", list]).expect(list);
+            assert_eq!(
+                login(config),
+                LoginSetting::AllowList(vec![id(USER), id(OTHER)]),
+                "{list:?}"
+            );
+        }
+        // A list of nothing allows nobody, like no list.
+        for empty in ["", " ", ", ,"] {
+            assert_eq!(
+                oauth(&["--public-url", PUBLIC_URL, "--allowed-steam-id", empty]).err(),
+                Some(ConfigError::OAuthNeedsLoginPolicy),
+                "{empty:?}"
+            );
+            assert!(
+                resolve(&["http", "--steam-id", USER, "--allowed-steam-id", empty]).is_ok(),
+                "{empty:?}: nothing was asked for"
+            );
+        }
+        // What is not empty is still a 17-digit steamid64, or refused.
+        let parsed = Cli::try_parse_from([
+            "mcp-server-steam",
+            "http",
+            "--allowed-steam-id",
+            &format!("{USER}, gabe"),
+        ]);
+        let error = parsed.expect_err("a name").to_string();
+        assert!(error.contains("not a valid 17-digit steamid64"), "{error}");
+    }
+
+    #[test]
+    fn an_allow_list_without_oauth_is_named_before_a_missing_steam_id() {
+        // Who sets an allow-list means the oauth mode, where STEAM_ID is
+        // optional. Asking for STEAM_ID would send them the wrong way.
+        for (args, option, auth) in [
+            (
+                [
+                    "http",
+                    "--public-url",
+                    PUBLIC_URL,
+                    "--allowed-steam-id",
+                    USER,
+                ]
+                .as_slice(),
+                "STEAM_ALLOWED_IDS (--allowed-steam-id)",
+                "none",
+            ),
+            (
+                &["http", "--oauth-public"],
+                "--oauth-public (MCP_OAUTH_PUBLIC)",
+                "none",
+            ),
+            (
+                &["http", "--auth", "token", "--allowed-steam-id", USER],
+                "STEAM_ALLOWED_IDS (--allowed-steam-id)",
+                "token",
+            ),
+        ] {
+            let error = Config::resolve(cli(args), &with_api_key).expect_err("refused");
+            assert_eq!(
+                error,
+                ConfigError::OAuthOptionWithoutOAuth { option, auth },
+                "{args:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains("only has an effect with --auth oauth"),
+                "{message}"
+            );
+            assert!(
+                message.contains("Pass --auth oauth (or MCP_AUTH=oauth)"),
+                "{message}"
+            );
+        }
+        // Without such an option, the missing account is still the news.
+        assert_eq!(resolve(&["http"]).err(), Some(ConfigError::MissingSteamId));
+    }
+
+    #[test]
+    fn listen_takes_an_address_or_a_host_name_with_a_port() {
+        let listen =
+            |value: &str| Cli::try_parse_from(["mcp-server-steam", "http", "--listen", value]);
+        let address = |value: &str| match listen(value).expect(value).command {
+            Some(Command::Http(args)) => args.listen,
+            other => panic!("expected http, got {other:?}"),
+        };
+        assert_eq!(address("0.0.0.0:9000"), "0.0.0.0:9000".parse().expect("ok"));
+        assert_eq!(address("[::1]:9000"), "[::1]:9000".parse().expect("ok"));
+        // The name every machine has, as IPv4 like the default.
+        assert_eq!(
+            address("localhost:8080"),
+            "127.0.0.1:8080".parse().expect("ok")
+        );
+        // What is no address says what one looks like.
+        for bad in ["localhost", "8080", ":8080", "localhost:http", "0.0.0.0"] {
+            let error = listen(bad).expect_err(bad).to_string();
+            assert!(
+                error.contains("use an IP address and a port, such as 127.0.0.1:8080"),
+                "{bad}: {error}"
+            );
+        }
+        let error = listen("no-such-host.invalid:8080")
+            .expect_err("a name nobody has")
+            .to_string();
+        assert!(
+            error.contains("cannot look up the host name `no-such-host.invalid`"),
+            "{error}"
+        );
+        assert!(error.contains("such as 127.0.0.1:8080"), "{error}");
+    }
+
+    #[test]
+    fn stdio_says_which_http_settings_it_ignores() {
+        let env = |name: &str| match name {
+            "MCP_AUTH" => Some("token".to_owned()),
+            "MCP_LISTEN" => Some("0.0.0.0:8080".to_owned()),
+            "MCP_PUBLIC_URL" => Some("  ".to_owned()),
+            AUTH_TOKENS_VAR => Some(TOKEN.to_owned()),
+            _ => None,
+        };
+        for args in [
+            ["--steam-id", USER].as_slice(),
+            &["stdio", "--steam-id", USER],
+        ] {
+            let config = Config::resolve(cli(args), &env).expect("stdio starts");
+            assert!(matches!(config.transport, Transport::Stdio));
+            let [warning] = config.warnings.as_slice() else {
+                panic!("one warning, got {:?}", config.warnings);
+            };
+            assert_eq!(
+                warning,
+                "set but ignored: MCP_LISTEN, MCP_AUTH, MCP_AUTH_TOKENS. These variables only \
+                 apply to `mcp-server-steam http`, and this process serves a single client on \
+                 stdin and stdout. To serve HTTP, add the `http` argument (with docker: after \
+                 the image name)"
+            );
+            assert!(!warning.contains(TOKEN), "names only");
+        }
+        // Each of the variables the report names is noticed by itself.
+        for variable in [
+            "MCP_AUTH",
+            "MCP_LISTEN",
+            "MCP_PUBLIC_URL",
+            "STEAM_ALLOWED_IDS",
+            "MCP_AUTH_TOKENS",
+        ] {
+            let env = |name: &str| (name == variable).then(|| "x".to_owned());
+            let config = Config::resolve(cli(&["--steam-id", USER]), &env).expect("stdio starts");
+            assert_eq!(config.warnings.len(), 1, "{variable}");
+            assert!(config.warnings[0].contains(variable), "{variable}");
+        }
+        // Nothing to say without them, or where they apply.
+        assert!(
+            resolve(&["--steam-id", USER])
+                .expect("ok")
+                .warnings
+                .is_empty()
+        );
+        let token_mode = ["http", "--steam-id", USER, "--auth", "token"];
+        let http = Config::resolve(cli(&token_mode), &env).expect("http starts");
+        assert!(http.warnings.is_empty(), "{:?}", http.warnings);
+    }
+
+    #[test]
+    fn the_examples_in_the_help_are_configurations_that_start() {
+        use clap::CommandFactory;
+        let command = Cli::command();
+        // The option a variable stands for: STEAM_ID is --steam-id.
+        let option_for = |variable: &str| {
+            let http = command.find_subcommand("http").expect("the http command");
+            command
+                .get_arguments()
+                .chain(http.get_arguments())
+                .find(|arg| arg.get_env().is_some_and(|name| name == variable))
+                .and_then(|arg| arg.get_long())
+                .map(|long| format!("--{long}"))
+        };
+        let examples = SECRETS_HELP
+            .split_once("Examples:\n")
+            .expect("the examples")
+            .1
+            .replace("\\\n", " ");
+        let mut started = 0;
+        for example in examples.lines() {
+            let words: Vec<&str> = example.split_whitespace().collect();
+            let Some(binary) = words.iter().position(|word| *word == "mcp-server-steam") else {
+                panic!("an example that does not run the server: {example}");
+            };
+            if words[0] == "docker" {
+                continue;
+            }
+            // `...` stands for a secret of the reader's own.
+            let mut secrets = Vec::new();
+            let mut args: Vec<String> = words[binary..]
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect();
+            for assignment in &words[..binary] {
+                let (name, value) = assignment.split_once('=').expect("NAME=value");
+                match name {
+                    STEAM_API_KEY_VAR | ITAD_API_KEY_VAR => {
+                        secrets.push((name, "STEAMKEY0123456789".to_owned()));
+                    }
+                    AUTH_TOKENS_VAR => secrets.push((name, TOKEN.to_owned())),
+                    _ => {
+                        args.push(option_for(name).unwrap_or_else(|| panic!("{name}?")));
+                        args.push(value.to_owned());
+                    }
+                }
+            }
+            let env = |name: &str| {
+                secrets
+                    .iter()
+                    .find(|(secret, _)| *secret == name)
+                    .map(|(_, value)| value.clone())
+            };
+            let cli =
+                Cli::try_parse_from(&args).unwrap_or_else(|error| panic!("{example}: {error}"));
+            let config =
+                Config::resolve(cli, &env).unwrap_or_else(|error| panic!("{example}: {error}"));
+            assert!(
+                config.warnings.is_empty(),
+                "{example}: {:?}",
+                config.warnings
+            );
+            started += 1;
+        }
+        assert_eq!(started, 3, "every example was tried:\n{examples}");
     }
 
     #[test]

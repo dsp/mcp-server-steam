@@ -58,7 +58,14 @@ where
         () = shutdown.cancelled() => return Ok(()),
     };
     let Some(first) = first else {
-        tracing::debug!("the client disconnected before its first request");
+        // Not an error, but worth a line: a container started without
+        // `-i`, or one that was meant to serve HTTP, ends here at once and
+        // would otherwise say nothing about why.
+        tracing::info!(
+            "stdin was closed before a request arrived, so there is nothing to serve and the \
+             server stops. The stdio transport needs a client on stdin (docker: `run -i`). To \
+             serve HTTP instead, start `mcp-server-steam http`"
+        );
         return Ok(());
     };
 

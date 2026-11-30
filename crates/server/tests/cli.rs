@@ -138,7 +138,63 @@ fn help_is_the_documentation() {
 
 #[test]
 fn configuration_errors_are_precise() {
-    let cases: [(Args, Env, &str); 21] = [
+    let cases: [(Args, Env, &str); 30] = [
+        // An allow-list means the oauth mode. Saying so comes before
+        // asking for STEAM_ID, which that mode does not need.
+        (
+            &["http", "--public-url", PUBLIC_URL],
+            &[("STEAM_API_KEY", STEAM_KEY), ("STEAM_ALLOWED_IDS", USER)],
+            "STEAM_ALLOWED_IDS (--allowed-steam-id) only has an effect with --auth oauth, but \
+             --auth is `none`. Pass --auth oauth (or MCP_AUTH=oauth)",
+        ),
+        (
+            &["http"],
+            &[("MCP_OAUTH_PUBLIC", "1")],
+            "--oauth-public (MCP_OAUTH_PUBLIC) only has an effect with --auth oauth",
+        ),
+        // A name cannot be looked up without the key, and the way out is
+        // named.
+        (
+            &[],
+            &[("STEAM_ID", "gabelogannewell")],
+            "STEAM_ID `gabelogannewell` is a vanity name, and looking it up needs the Steam Web \
+             API. Set STEAM_API_KEY",
+        ),
+        (
+            &[],
+            &[("STEAM_ID", "steamcommunity.com/id/gabelogannewell")],
+            "or set STEAM_ID to the 17-digit steamid64",
+        ),
+        (
+            &[],
+            &[("STEAM_ID", "STEAM_0:7:11101")],
+            "STEAM_ID `STEAM_0:7:11101` is not usable: an id in this form is STEAM_0:0:11101 or \
+             [U:1:22202]",
+        ),
+        (
+            &[],
+            &[("STEAM_ID", USER), ("STEAM_COUNTRY", "UK")],
+            "STEAM_COUNTRY `UK` is not an ISO 3166-1 country code; did you mean GB?",
+        ),
+        (
+            &[],
+            &[("STEAM_ID", USER), ("STEAM_LANGUAGE", "en")],
+            "did you mean english?",
+        ),
+        (
+            &["http", "--listen", "localhost"],
+            &[("STEAM_ID", USER)],
+            "use an IP address and a port, such as 127.0.0.1:8080",
+        ),
+        (
+            &["http", "--auth", "oauth", "--public-url", PUBLIC_URL],
+            &[
+                ("STEAM_API_KEY", STEAM_KEY),
+                ("STEAM_ALLOWED_IDS", "76561197960287930, gabe"),
+            ],
+            "invalid value ' gabe' for '--allowed-steam-id <STEAMID64>': not a valid 17-digit \
+             steamid64",
+        ),
         // The allow-list is never a name that can pass to another account.
         (
             &["http", "--auth", "oauth", "--public-url", PUBLIC_URL],
@@ -467,4 +523,319 @@ fn a_tool_prefix_is_checked_at_start_and_applied() {
         answer["result"]["structuredContent"]["memory"]["text"], "no horror",
         "{answer}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// What people type
+// ---------------------------------------------------------------------------
+
+/// What the server says when its client is gone before it asked anything.
+const NOTHING_TO_SERVE: &str = "stdin was closed before a request arrived";
+
+#[test]
+fn every_spelling_of_an_account_starts_the_server() {
+    for steam_id in [
+        USER,
+        "STEAM_0:0:11101",
+        "[U:1:22202]",
+        "steamcommunity.com/profiles/76561197960287930",
+        "https://steamcommunity.com/profiles/76561197960287930/",
+    ] {
+        // No key: every one of these is a number, which needs no lookup.
+        let output = run(&[], &[("STEAM_ID", steam_id)]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{steam_id}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{steam_id}");
+    }
+}
+
+#[test]
+fn log_levels_are_forgiving() {
+    let base = [("STEAM_ID", USER), ("STEAM_API_KEY", STEAM_KEY)];
+    let with_level = |level: &'static str| {
+        let mut env = base.to_vec();
+        env.push(("LOG_LEVEL", level));
+        run(&[], &env)
+    };
+    // `warning` is `warn`: the server starts, and says nothing at `info`.
+    for level in ["warning", "WARNING", "warn"] {
+        let output = with_level(level);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{level}: {}",
+            stderr(&output)
+        );
+        let log = stderr(&output);
+        assert!(
+            !log.contains("INFO") && !log.contains("LOG_LEVEL"),
+            "{level}: warnings only, and none about the level:\n{log}"
+        );
+    }
+    // A level that is none: the server starts at `info` and says so, once.
+    for output in [
+        with_level("verbose"),
+        run(&["--log-level", "verbose"], &base),
+    ] {
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let log = stderr(&output);
+        let said: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("LOG_LEVEL `verbose` is not a log level"))
+            .collect();
+        assert_eq!(said.len(), 1, "{log}");
+        assert!(said[0].contains("WARN"), "{}", said[0]);
+        assert!(said[0].contains("logging at `info`"), "{}", said[0]);
+        assert!(
+            log.contains("INFO") && log.contains(NOTHING_TO_SERVE),
+            "the level is info:\n{log}"
+        );
+        assert!(stdout(&output).is_empty(), "stdout belongs to the protocol");
+    }
+}
+
+#[test]
+fn stdio_says_that_it_ignores_the_settings_of_http() {
+    // A container that was meant to serve HTTP and lacks the `http`
+    // argument: no client on stdin, so the process ends at once, with exit
+    // status 0. The log has to say what happened.
+    let cases: [(Env, &str); 3] = [
+        (
+            &[("MCP_AUTH", "none"), ("MCP_LISTEN", "0.0.0.0:8080")],
+            "set but ignored: MCP_LISTEN, MCP_AUTH. ",
+        ),
+        (
+            &[("MCP_AUTH", "token"), ("MCP_AUTH_TOKENS", TOKEN)],
+            "set but ignored: MCP_AUTH, MCP_AUTH_TOKENS. ",
+        ),
+        (
+            &[
+                ("MCP_PUBLIC_URL", PUBLIC_URL),
+                ("STEAM_ALLOWED_IDS", "76561197960287930, 76561197960287931"),
+            ],
+            "set but ignored: MCP_PUBLIC_URL, STEAM_ALLOWED_IDS. ",
+        ),
+    ];
+    for (extra, expected) in cases {
+        let mut env = vec![("STEAM_ID", USER), ("STEAM_API_KEY", STEAM_KEY)];
+        env.extend_from_slice(extra);
+        for args in [[].as_slice(), &["stdio"]] {
+            let output = run(args, &env);
+            assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+            assert!(stdout(&output).is_empty(), "stdout belongs to the protocol");
+            let log = stderr(&output);
+            let warnings: Vec<&str> = log
+                .lines()
+                .filter(|line| line.contains("set but ignored"))
+                .collect();
+            assert_eq!(warnings.len(), 1, "one line:\n{log}");
+            let warning = warnings[0];
+            assert!(warning.contains("WARN"), "{warning}");
+            assert!(warning.contains(expected), "{warning}");
+            assert!(
+                warning.contains("only apply to `mcp-server-steam http`")
+                    && warning.contains("add the `http` argument"),
+                "{warning}"
+            );
+            assert!(!log.contains(TOKEN), "secrets are not echoed:\n{log}");
+            // And why the process ends, after the warning.
+            let ended = log.find(NOTHING_TO_SERVE).expect("why it ends");
+            assert!(
+                log.find("set but ignored").expect("warned") < ended,
+                "{log}"
+            );
+        }
+    }
+    // Nothing of the kind when nothing of the kind is set.
+    let plain = run(&[], &[("STEAM_ID", USER), ("STEAM_API_KEY", STEAM_KEY)]);
+    assert!(!stderr(&plain).contains("ignored"), "{}", stderr(&plain));
+}
+
+/// The server on HTTP, as a process of its own.
+struct HttpProcess {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+    /// What it logged until it was ready.
+    startup: String,
+    /// Where it listens.
+    address: std::net::SocketAddr,
+    _data_dir: tempfile::TempDir,
+}
+
+impl HttpProcess {
+    /// Starts `mcp-server-steam http` and waits until it serves.
+    fn start(args: &[&str], env: &[(&str, &str)]) -> Self {
+        use std::io::BufRead;
+        let data_dir = tempfile::tempdir().expect("a temporary directory");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-server-steam"))
+            .arg("http")
+            .args(args)
+            .env_clear()
+            .envs(env.iter().copied())
+            .env("STEAM_MCP_DATA_DIR", data_dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs");
+        let log = std::io::BufReader::new(child.stderr.take().expect("stderr is piped"));
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in log.lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut startup = String::new();
+        let address = loop {
+            let Ok(line) = lines.recv_timeout(std::time::Duration::from_secs(60)) else {
+                let _ = child.kill();
+                panic!("{args:?} did not start serving:\n{startup}");
+            };
+            startup.push_str(&line);
+            startup.push('\n');
+            if let Some((_, rest)) = line.split_once("MCP endpoint ready at http://") {
+                let address = rest.split("/mcp").next().expect("an address");
+                break address.parse().expect("a socket address");
+            }
+        };
+        HttpProcess {
+            child,
+            lines,
+            startup,
+            address,
+            _data_dir: data_dir,
+        }
+    }
+
+    /// Sends one request to the server on this machine, under any `Host`,
+    /// and returns the whole answer.
+    fn get(&self, path: &str, host: &str, token: Option<&str>) -> String {
+        use std::io::Read;
+        let port = self.address.port();
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("the server listens");
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let method = if path == "/mcp" { "POST" } else { "GET" };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{authorization}Content-Length: \
+             0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).expect("sent");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).expect("answered");
+        answer
+    }
+
+    /// Stops the server and returns everything it logged.
+    fn stop(mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let mut log = std::mem::take(&mut self.startup);
+        for line in self.lines.iter() {
+            log.push_str(&line);
+            log.push('\n');
+        }
+        log
+    }
+}
+
+impl Drop for HttpProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_server_for_other_machines_names_the_option_that_lets_them_in() {
+    // Reachable from other machines, with tokens, and no --public-url.
+    let env = [("STEAM_ID", USER), ("MCP_AUTH_TOKENS", TOKEN)];
+    let server = HttpProcess::start(&["--listen", "0.0.0.0:0", "--auth", "token"], &env);
+    let port = server.address.port();
+    assert!(server.address.ip().is_unspecified());
+    let advice = format!("Add --public-url http://<address>:{port}");
+    assert!(
+        server.startup.contains(&advice),
+        "expected `{advice}` in:\n{}",
+        server.startup
+    );
+    assert!(
+        server
+            .startup
+            .contains("403 Forbidden: Host header is not allowed"),
+        "{}",
+        server.startup
+    );
+
+    // What the warning describes: this machine under another name.
+    let by_name = server.get("/mcp", &format!("mybox.lan:{port}"), Some(TOKEN));
+    assert!(by_name.starts_with("HTTP/1.1 403 "), "{by_name}");
+    assert!(
+        by_name.ends_with("Forbidden: Host header is not allowed"),
+        "{by_name}"
+    );
+    let local = server.get("/mcp", &format!("localhost:{port}"), Some(TOKEN));
+    assert!(!local.starts_with("HTTP/1.1 403 "), "{local}");
+    // The root says what this is, to anybody, under any name.
+    let root = server.get("/", &format!("mybox.lan:{port}"), None);
+    assert!(root.starts_with("HTTP/1.1 200 "), "{root}");
+    assert!(
+        root.ends_with(&format!(
+            "mcp-server-steam {}\nMCP is served at /mcp\n",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{root}"
+    );
+
+    let log = server.stop();
+    // A refused host name is not worth a warning for every request, and
+    // with tokens there is no sign-in that a proxy could slow down.
+    for absent in [
+        "DNS rebinding",
+        "mybox.lan",
+        "sign-in",
+        "client-ip-header",
+        TOKEN,
+    ] {
+        assert!(!log.contains(absent), "`{absent}` in:\n{log}");
+    }
+}
+
+#[test]
+fn a_public_url_with_tokens_starts_without_advice_about_sign_ins() {
+    let env = [("STEAM_ID", USER), ("MCP_AUTH_TOKENS", TOKEN)];
+    let args = [
+        "--listen",
+        "localhost:0",
+        "--auth",
+        "token",
+        "--public-url",
+        "http://mybox.lan:18097",
+    ];
+    let server = HttpProcess::start(&args, &env);
+    // `localhost` is an address to listen on like any other.
+    assert!(server.address.ip().is_loopback(), "{}", server.address);
+    // The public URL is the name that is accepted now.
+    let by_name = server.get("/mcp", "mybox.lan:18097", Some(TOKEN));
+    assert!(!by_name.starts_with("HTTP/1.1 403 "), "{by_name}");
+    let other = server.get("/mcp", "otherbox.lan:18097", Some(TOKEN));
+    assert!(other.starts_with("HTTP/1.1 403 "), "{other}");
+    let log = server.stop();
+    for absent in [
+        "sign-in",
+        "client-ip-header",
+        "CLIENT-IP-HEADER",
+        "no --public-url",
+        "DNS rebinding",
+    ] {
+        assert!(!log.contains(absent), "`{absent}` in:\n{log}");
+    }
 }

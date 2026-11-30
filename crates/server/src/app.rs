@@ -108,6 +108,11 @@ pub fn shutdown_on_signals() -> anyhow::Result<CancellationToken> {
 /// Builds the backend and serves the configured transport until the client
 /// leaves (stdio) or a shutdown signal arrives.
 pub async fn run(config: Config) -> anyhow::Result<()> {
+    // First, before anything can fail or the client can leave: a setting
+    // that was ignored is often why the rest does not do what was meant.
+    for warning in &config.warnings {
+        tracing::warn!("{warning}");
+    }
     if config.steam_api_key.is_none() {
         tracing::warn!(
             "STEAM_API_KEY is not set: library, play history and wishlist tools will report \

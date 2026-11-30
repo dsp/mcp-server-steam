@@ -19,6 +19,7 @@
 //! - [`http`] and [`stdio`]: the transports.
 //! - [`config`], [`bootstrap`], [`app`]: the binary's configuration,
 //!   composition root and main loop.
+//! - [`maintenance`]: the periodic removal of expired rows.
 //!
 //! ```no_run
 //! # use std::sync::Arc;
@@ -43,6 +44,7 @@ pub mod config;
 pub mod errors;
 pub mod http;
 pub mod identity;
+pub mod maintenance;
 pub mod params;
 mod progress;
 mod prompts;
@@ -61,7 +63,7 @@ mod ui;
 
 pub use app::run;
 pub use config::{Cli, Config};
-pub use identity::{AuthedUser, Identity, NoUser};
+pub use identity::{AuthedUser, Identity, NoUser, PendingUser};
 pub use secret::Secret;
 pub use server::{Services, SteamMcpServer};
 pub use stdio::serve_stdio;

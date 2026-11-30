@@ -1,10 +1,12 @@
 //! The HTTP transport: one stateless JSON endpoint behind layered checks.
 //!
 //! ```text
-//! request ─▶ deadline ─▶ origin check ─┬─▶ GET  /healthz
-//!                                      └─▶ auth ─▶ rmcp ─▶ SteamMcpServer
-//!                                                  (Host allow-list, body limit,
-//!                                                   protocol headers, POST only)
+//! connection ─▶ cap on connections, header timeout, header size limit
+//! request ─▶ deadline ─▶ caller address ─┬─▶ origin check ─┬─▶ GET  /healthz
+//!                                        │                 └─▶ gzip ─▶ auth ─▶ rmcp ─▶ SteamMcpServer
+//!                                        │                     (Host allow-list, body limit,
+//!                                        │                      protocol headers, POST only)
+//!                                        └─▶ OAuth endpoints (`--auth oauth` only, see `oauth`)
 //! ```
 //!
 //! Every request stands alone: no sessions, no `GET` stream, no server
@@ -12,11 +14,15 @@
 //! balancer or scale to zero, and it is all protocol 2026-07-28 needs.
 //! A plain JSON body answers each request; rmcp switches to an event
 //! stream by itself only when a handler sends progress before its result.
+//!
+//! The server speaks plain HTTP. On the internet it belongs behind a
+//! reverse proxy that terminates TLS.
 
 pub mod auth;
+pub mod client_ip;
+pub mod oauth;
 pub mod origin;
 
-use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,19 +30,25 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::StreamExt;
-use http::{StatusCode, header};
+use http::{HeaderMap, Method, StatusCode, header};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use tower_http::compression::CompressionLayer;
 
 use self::auth::AuthMode;
+use self::client_ip::ClientIpSource;
 use self::origin::{Origin, OriginPolicy, PublicUrl};
 use crate::server::SteamMcpServer;
 
@@ -52,6 +64,21 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// How long one request may take. A full taste analysis of a large library
 /// is the slowest thing the server does and stays well under this.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Connections served at once. Each costs a task and a small buffer; the
+/// cap keeps what an unauthenticated peer can hold open bounded.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1_024;
+
+/// How long a client has to send a complete request head, and how long a
+/// kept-alive connection may sit idle before its next one. Without this a
+/// peer can hold a connection open for ever by sending nothing, or one
+/// byte at a time.
+pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest request head (request line and headers) that is read. Far more
+/// than any client sends, far less than hyper's default of about 400 KiB,
+/// all of which arrives before authentication.
+const MAX_HEADER_BYTES: usize = 32 * 1024;
 
 /// How long in-flight requests get to finish after a shutdown signal.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -69,13 +96,19 @@ pub struct HttpConfig {
     pub auth: AuthMode,
     /// Browser origins allowed to call the server, besides `public_url`.
     pub allowed_origins: Vec<Origin>,
-    /// The operator accepted serving without authentication on an address
-    /// other machines can reach.
+    /// The operator accepted serving without authentication where other
+    /// machines can reach the server.
     pub allow_unauthenticated_remote: bool,
     /// Upper bound for one request, including a streamed response.
     pub request_timeout: Duration,
     /// Largest accepted request body, in bytes.
     pub max_body_bytes: usize,
+    /// Which address a request is counted under by the rate limits.
+    pub client_ip: ClientIpSource,
+    /// Connections served at once.
+    pub max_connections: usize,
+    /// Time allowed for a request head, and for idling between requests.
+    pub header_read_timeout: Duration,
 }
 
 impl HttpConfig {
@@ -90,6 +123,9 @@ impl HttpConfig {
             allow_unauthenticated_remote: false,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            client_ip: ClientIpSource::default(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
         }
     }
 
@@ -97,6 +133,7 @@ impl HttpConfig {
     pub fn validate(&self) -> Result<(), UnauthenticatedExposure> {
         check_exposure(
             self.listen,
+            self.public_url.as_ref(),
             self.auth.authenticates(),
             self.allow_unauthenticated_remote,
         )
@@ -105,27 +142,46 @@ impl HttpConfig {
 
 /// The server would hand one user's data to anyone who can reach it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "refusing to serve without authentication on {listen}: anyone who can reach that address \
-     could read the configured user's library and memories. Listen on a loopback address \
-     (127.0.0.1), use --auth token, or pass --i-understand-no-auth if something in front of \
-     this server authenticates"
-)]
-pub struct UnauthenticatedExposure {
-    pub listen: SocketAddr,
+pub enum UnauthenticatedExposure {
+    #[error(
+        "refusing to serve without authentication on {listen}: anyone who can reach that address \
+         could read the configured user's library and memories. Listen on a loopback address \
+         (127.0.0.1), use --auth token or --auth oauth, or pass --i-understand-no-auth if \
+         something in front of this server authenticates"
+    )]
+    Listen { listen: SocketAddr },
+    #[error(
+        "refusing to serve without authentication behind --public-url {public_url}: a public URL \
+         means a proxy or tunnel forwards outside traffic to this server, and anyone who can \
+         reach that URL could read the configured user's library and memories. Use --auth token \
+         or --auth oauth, or pass --i-understand-no-auth if the proxy itself authenticates"
+    )]
+    PublicUrl { public_url: String },
 }
 
-/// Unauthenticated serving is allowed on loopback only, unless the
-/// operator explicitly accepts the risk.
+/// Unauthenticated serving is allowed only where nobody else can reach
+/// the server, unless the operator explicitly accepts the risk.
+///
+/// Two things can expose it: listening on an address other machines can
+/// connect to, and a public URL, which says that a reverse proxy or tunnel
+/// forwards outside traffic to it even when it listens on loopback.
 pub fn check_exposure(
     listen: SocketAddr,
+    public_url: Option<&PublicUrl>,
     authenticated: bool,
     acknowledged: bool,
 ) -> Result<(), UnauthenticatedExposure> {
-    if authenticated || acknowledged || listen.ip().is_loopback() {
-        Ok(())
-    } else {
-        Err(UnauthenticatedExposure { listen })
+    if authenticated || acknowledged {
+        return Ok(());
+    }
+    if !listen.ip().is_loopback() {
+        return Err(UnauthenticatedExposure::Listen { listen });
+    }
+    match public_url {
+        Some(url) if !url.origin().is_loopback() => Err(UnauthenticatedExposure::PublicUrl {
+            public_url: url.to_string(),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -148,7 +204,8 @@ fn allowed_hosts(config: &HttpConfig) -> Vec<String> {
     hosts
 }
 
-/// The server as an axum router: `POST /mcp` and `GET /healthz`.
+/// The server as an axum router: `POST /mcp`, `GET /healthz` and, in
+/// `oauth` mode, the authorization server's endpoints.
 ///
 /// `server` should be built with the [`crate::Identity`] that
 /// [`AuthMode::identity`] gives for `config.auth`. The router does not
@@ -177,44 +234,138 @@ fn build_router(
         Arc::new(NeverSessionManager::default()),
         mcp_config,
     );
-    let protected =
-        Router::new()
-            .route_service(MCP_PATH, mcp)
-            .layer(middleware::from_fn_with_state(
-                Arc::new(config.auth.clone()),
-                auth::authenticate,
-            ));
+    // Layers added later run earlier. Compression sits outside the auth
+    // check and only ever sees its responses; by default it leaves event
+    // streams (progress) and tiny bodies alone.
+    let protected = Router::new()
+        .route_service(MCP_PATH, mcp)
+        .layer(middleware::from_fn_with_state(
+            Arc::new(config.auth.clone()),
+            auth::authenticate,
+        ))
+        .layer(CompressionLayer::new());
     let origins = OriginPolicy::new(config.public_url.as_ref(), &config.allowed_origins);
-    // Layers added later run earlier: deadline first, then the origin check.
-    Router::new()
+    let mut app = Router::new()
         .route(HEALTH_PATH, get(health))
         .merge(protected)
         .layer(middleware::from_fn_with_state(
             Arc::new(origins),
             origin::check_origin,
-        ))
-        .layer(middleware::from_fn_with_state(
-            config.request_timeout,
-            enforce_deadline,
-        ))
+        ));
+    // The authorization server has its own rules about origins: its
+    // metadata and token endpoints are open to scripts anywhere, and its
+    // browser pages check where a form came from themselves.
+    if let AuthMode::OAuth(oauth) = &config.auth {
+        app = app.merge(oauth.routes());
+    }
+    app.layer(middleware::from_fn_with_state(
+        Arc::new(config.client_ip.clone()),
+        client_ip::attribute,
+    ))
+    .layer(middleware::from_fn_with_state(
+        RequestRules {
+            time_limit: config.request_timeout,
+            auth: config.auth.name(),
+        },
+        enforce_deadline,
+    ))
 }
 
-/// Liveness probe. Says nothing about Steam or any user: it answers
-/// unauthenticated callers.
+/// Liveness probe. Says nothing about Steam, any user or the build: it
+/// answers unauthenticated callers.
 async fn health() -> Response {
-    const BODY: &str = concat!(
-        "{\"status\":\"ok\",\"name\":\"mcp-server-steam\",\"version\":\"",
-        env!("CARGO_PKG_VERSION"),
-        "\"}"
-    );
     (
         [
             (header::CONTENT_TYPE, "application/json"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        BODY,
+        "{\"status\":\"ok\"}",
     )
         .into_response()
+}
+
+/// JSON-RPC error code for a request the server gave up on.
+const REQUEST_TIMEOUT_CODE: i32 = -32001;
+
+/// The answer to a request that ran out of time: a JSON-RPC error, so an
+/// MCP client can show it like any other. The request id is unknown at
+/// this layer (the body belongs to the handler that was cancelled), which
+/// JSON-RPC expresses as `null`.
+fn timed_out() -> Response {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+            "code": REQUEST_TIMEOUT_CODE,
+            "message": "Request timed out: the server cancelled it after its time limit.",
+        },
+    });
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+/// What the outermost middleware needs to know.
+#[derive(Debug, Clone, Copy)]
+struct RequestRules {
+    time_limit: Duration,
+    /// The authentication mode, for the request log.
+    auth: &'static str,
+}
+
+/// Longest method or tool name that is logged.
+const MAX_LOGGED_NAME_CHARS: usize = 64;
+
+/// Header naming the JSON-RPC method of a request (protocol 2026-07-28).
+const MCP_METHOD_HEADER: &str = "mcp-method";
+/// Header naming what the method is applied to: for `tools/call`, the tool.
+const MCP_NAME_HEADER: &str = "mcp-name";
+
+/// What an MCP request asks for, as far as its headers say and as far as
+/// it may be logged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct McpCall {
+    /// The JSON-RPC method; `-` when the client did not name it (clients
+    /// of older protocol revisions) or sent something that is not one.
+    method: String,
+    /// The tool, for `tools/call`; `-` otherwise.
+    tool: String,
+}
+
+impl McpCall {
+    /// Reads the routing headers. The body is never looked at: arguments
+    /// stay out of the log by construction. The headers come from the
+    /// caller, before authentication, so only short values made of
+    /// characters that method and tool names use are taken over.
+    fn from_headers(headers: &HeaderMap) -> Self {
+        let name = |header: &str| {
+            headers
+                .get(header)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= MAX_LOGGED_NAME_CHARS
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
+                })
+                .map(str::to_owned)
+        };
+        let method = name(MCP_METHOD_HEADER);
+        // For other methods the name is a resource URI or a prompt name,
+        // which is nobody's business in a log.
+        let tool = (method.as_deref() == Some("tools/call"))
+            .then(|| name(MCP_NAME_HEADER))
+            .flatten();
+        let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
+        McpCall {
+            method: or_dash(method),
+            tool: or_dash(tool),
+        }
+    }
 }
 
 /// Middleware: bounds how long a request may take, and logs its outcome.
@@ -225,30 +376,42 @@ async fn health() -> Response {
 /// notifications) is cut off at the same deadline, so a stalled handler
 /// cannot hold a connection open indefinitely.
 ///
-/// Only method, path, status and duration are logged; never headers.
-async fn enforce_deadline(State(limit): State<Duration>, request: Request, next: Next) -> Response {
+/// Every MCP request is logged with one line at `info`: method, tool,
+/// status, duration and authentication mode. Other requests are logged at
+/// `debug` with their path. Never logged: headers, bodies, the query
+/// string (it carries sign-in parameters), tool arguments, tokens and the
+/// acting user (the auth middleware logs the SteamID at `debug`).
+async fn enforce_deadline(
+    State(rules): State<RequestRules>,
+    request: Request,
+    next: Next,
+) -> Response {
     let started = Instant::now();
-    let deadline = started + limit;
+    let deadline = started + rules.time_limit;
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    let call = (method == Method::POST && path == MCP_PATH)
+        .then(|| McpCall::from_headers(request.headers()));
     let response = match tokio::time::timeout_at(deadline, next.run(request)).await {
         Ok(response) => end_stream_at(response, deadline),
         Err(_) => {
             tracing::warn!(%method, path, "request exceeded the time limit");
-            (
-                StatusCode::GATEWAY_TIMEOUT,
-                "Gateway Timeout: the request took too long and was cancelled.",
-            )
-                .into_response()
+            timed_out()
         }
     };
-    tracing::debug!(
-        %method,
-        path,
-        status = response.status().as_u16(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "request served"
-    );
+    let status = response.status().as_u16();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match call {
+        Some(call) => tracing::info!(
+            method = call.method,
+            tool = call.tool,
+            status,
+            elapsed_ms,
+            auth = rules.auth,
+            "MCP request"
+        ),
+        None => tracing::debug!(%method, path, status, elapsed_ms, "request served"),
+    }
     response
 }
 
@@ -288,6 +451,12 @@ pub async fn serve(
 
 /// Serves on an already bound listener until `shutdown` is cancelled, then
 /// lets in-flight requests finish for a short grace period.
+///
+/// Connections are served by hyper directly rather than through
+/// `axum::serve`, which offers no limits: here at most
+/// `config.max_connections` are open at once, a request head has to
+/// arrive within `config.header_read_timeout` (which also ends idle
+/// kept-alive connections), and a head larger than 32 KiB is refused.
 pub async fn serve_on(
     listener: TcpListener,
     server: SteamMcpServer,
@@ -300,12 +469,13 @@ pub async fn serve_on(
     // The socket that is actually open decides, not what the config claims.
     check_exposure(
         address,
+        config.public_url.as_ref(),
         config.auth.authenticates(),
         config.allow_unauthenticated_remote,
     )?;
     let remote = !address.ip().is_loopback();
-    if remote && !config.auth.authenticates() {
-        tracing::warn!(%address, "serving WITHOUT authentication on a non-loopback address");
+    if !config.auth.authenticates() && (remote || config.public_url.is_some()) {
+        tracing::warn!(%address, "serving WITHOUT authentication where other machines can reach it");
     }
     if remote && config.public_url.is_none() {
         tracing::warn!(
@@ -326,20 +496,61 @@ pub async fn serve_on(
     let hard_stop = CancellationToken::new();
     let _cut_off_on_return = hard_stop.clone().drop_guard();
     let app = build_router(server, &config, hard_stop);
-    let serving = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-        .into_future();
-    let grace_expired = async {
-        shutdown.cancelled().await;
-        tokio::time::sleep(SHUTDOWN_GRACE).await;
-    };
+
+    let mut http1 = hyper::server::conn::http1::Builder::new();
+    http1
+        .timer(TokioTimer::new())
+        .header_read_timeout(config.header_read_timeout)
+        .max_buf_size(MAX_HEADER_BYTES);
+    let slots = Arc::new(Semaphore::new(config.max_connections.max(1)));
+    let connections = GracefulShutdown::new();
+
+    loop {
+        // A free slot first, then a connection: at the cap nothing more is
+        // accepted, and the kernel's backlog makes further peers wait.
+        let slot = tokio::select! {
+            slot = slots.clone().acquire_owned() => slot.context("the connection limiter closed")?,
+            () = shutdown.cancelled() => break,
+        };
+        let (stream, peer) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    // Out of file descriptors, or the peer vanished while
+                    // it was queued. Neither is a reason to stop serving.
+                    tracing::warn!(%error, "could not accept a connection");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+            () = shutdown.cancelled() => break,
+        };
+        // Small JSON exchanges: do not wait to coalesce packets.
+        let _ = stream.set_nodelay(true);
+        let app = app.clone();
+        let service = hyper::service::service_fn(move |mut request: http::Request<_>| {
+            request.extensions_mut().insert(ConnectInfo(peer));
+            app.clone().oneshot(request)
+        });
+        let connection = connections.watch(http1.serve_connection(TokioIo::new(stream), service));
+        tokio::spawn(async move {
+            // Errors here are the peer's: it went away, timed out or sent
+            // something that is not HTTP.
+            if let Err(error) = connection.await {
+                tracing::debug!(%error, "a connection ended with an error");
+            }
+            drop(slot);
+        });
+    }
+    drop(listener);
+
     tokio::select! {
-        result = serving => result.context("the HTTP server failed"),
-        () = grace_expired => {
+        () = connections.shutdown() => {}
+        () = tokio::time::sleep(SHUTDOWN_GRACE) => {
             tracing::warn!("shutting down with requests still in flight");
-            Ok(())
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -364,7 +575,116 @@ mod tests {
         let mut acknowledged = config("0.0.0.0:8080");
         acknowledged.allow_unauthenticated_remote = true;
         assert!(acknowledged.validate().is_ok());
-        assert!(check_exposure("0.0.0.0:8080".parse().expect("address"), true, false).is_ok());
+        assert!(
+            check_exposure("0.0.0.0:8080".parse().expect("address"), None, true, false).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_public_url_exposes_a_loopback_listener() {
+        // Listening on loopback is not private when a tunnel or proxy
+        // forwards a public name to it.
+        let mut tunnelled = config("127.0.0.1:8080");
+        tunnelled.public_url = Some("https://steam.example.com".parse().expect("url"));
+        let error = tunnelled.validate().expect_err("refused");
+        assert_eq!(
+            error,
+            UnauthenticatedExposure::PublicUrl {
+                public_url: "https://steam.example.com".to_owned()
+            }
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("--public-url https://steam.example.com"),
+            "{message}"
+        );
+        assert!(message.contains("--i-understand-no-auth"), "{message}");
+        assert!(message.contains("--auth oauth"), "{message}");
+
+        // A public URL that is this machine exposes nothing.
+        for local in [
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+        ] {
+            let mut local_only = config("127.0.0.1:8080");
+            local_only.public_url = Some(local.parse().expect("url"));
+            assert!(local_only.validate().is_ok(), "{local}");
+        }
+        // Acknowledged, or authenticated, it starts.
+        tunnelled.allow_unauthenticated_remote = true;
+        assert!(tunnelled.validate().is_ok());
+        let public: PublicUrl = "https://steam.example.com".parse().expect("url");
+        let listen = "127.0.0.1:8080".parse().expect("address");
+        assert!(check_exposure(listen, Some(&public), true, false).is_ok());
+        assert!(check_exposure(listen, Some(&public), false, false).is_err());
+    }
+
+    #[test]
+    fn the_request_log_takes_only_names_from_the_headers() {
+        let call = |pairs: &[(&'static str, &str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(*name, value.parse().expect("header value"));
+            }
+            McpCall::from_headers(&headers)
+        };
+        let logged = |method: &str, tool: &str| McpCall {
+            method: method.to_owned(),
+            tool: tool.to_owned(),
+        };
+        assert_eq!(
+            call(&[("mcp-method", "tools/call"), ("mcp-name", "save_memory")]),
+            logged("tools/call", "save_memory")
+        );
+        assert_eq!(
+            call(&[("mcp-method", "tools/list")]),
+            logged("tools/list", "-")
+        );
+        // Older clients name nothing.
+        assert_eq!(call(&[]), logged("-", "-"));
+        // A resource URI or prompt name is not a tool and is not logged.
+        assert_eq!(
+            call(&[
+                ("mcp-method", "resources/read"),
+                ("mcp-name", "steam://library")
+            ]),
+            logged("resources/read", "-")
+        );
+        // Nothing an unauthenticated caller sends can forge or flood a log
+        // line: no spaces, quotes, control characters or long values.
+        for forged in [
+            "tools/call status=200 auth=oauth",
+            "tools/call\"",
+            "x\ty",
+            "tools/call\u{1b}[2J",
+            &"a".repeat(MAX_LOGGED_NAME_CHARS + 1),
+            "",
+        ] {
+            let Ok(value) = http::HeaderValue::from_str(forged) else {
+                continue;
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("mcp-method", value.clone());
+            headers.insert("mcp-name", value);
+            assert_eq!(
+                McpCall::from_headers(&headers),
+                logged("-", "-"),
+                "{forged:?}"
+            );
+        }
+        let long_tool = "t".repeat(MAX_LOGGED_NAME_CHARS + 1);
+        assert_eq!(
+            call(&[("mcp-method", "tools/call"), ("mcp-name", &long_tool)]),
+            logged("tools/call", "-")
+        );
+    }
+
+    #[test]
+    fn timeouts_are_json_rpc_errors() {
+        let response = timed_out();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
     }
 
     #[test]

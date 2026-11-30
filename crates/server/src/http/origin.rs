@@ -9,6 +9,14 @@
 //!
 //! Requests without `Origin` pass: that is every non-browser MCP client,
 //! and a browser cannot be made to omit the header on a cross-site POST.
+//!
+//! An origin that is allowed is, by that, a browser application that is
+//! meant to use the server. A browser only lets such a script read
+//! responses that say so, and first asks permission with a preflight that
+//! carries no credentials. So for allowed origins, and only for them, the
+//! preflight is answered here, before authentication, and every response
+//! (errors and `401` challenges included) names the origin. The origin is
+//! always spelled out, never `*`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -17,7 +25,7 @@ use std::sync::Arc;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use http::{StatusCode, Uri, header};
+use http::{HeaderValue, Method, StatusCode, Uri, header};
 
 /// A web origin: scheme, host and port (RFC 6454).
 ///
@@ -70,9 +78,28 @@ impl Origin {
         })
     }
 
+    /// The scheme: `http` or `https`.
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
     /// The host, lower case; IPv6 literals keep their brackets.
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// Whether the host is this machine itself: `localhost` or a loopback
+    /// address literal. A name that merely resolves to loopback is not.
+    pub fn is_loopback(&self) -> bool {
+        let host = self.host.as_str();
+        let literal = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(host);
+        host == "localhost"
+            || literal
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
     }
 
     fn has_default_port(&self) -> bool {
@@ -180,24 +207,90 @@ impl OriginPolicy {
     }
 }
 
-/// Middleware: rejects requests from origins that are not allowed.
+/// What a script on an allowed origin may send to `/mcp`.
+const CORS_ALLOW_METHODS: &str = "POST, OPTIONS";
+/// The request headers of the 2026-07-28 HTTP transport, plus the ones
+/// older clients still send (the server ignores those, but a preflight
+/// that refuses them would stop the request).
+const CORS_ALLOW_HEADERS: &str = "content-type, authorization, accept, mcp-protocol-version, \
+                                  mcp-method, mcp-name, mcp-session-id, last-event-id";
+/// Response headers a script may read: the challenge that starts sign-in.
+const CORS_EXPOSE_HEADERS: &str = "www-authenticate";
+/// How long a browser may remember a preflight answer, in seconds.
+const CORS_MAX_AGE: &str = "600";
+
+/// Longest piece of a request header that is written to the log.
+const MAX_LOGGED_HEADER_CHARS: usize = 200;
+
+/// A header value for the log: lossy, without control characters, and cut
+/// short. Rejected headers are attacker-chosen and arrive before
+/// authentication, so they must not be able to flood or forge log lines.
+pub(crate) fn loggable(value: &HeaderValue) -> String {
+    let text = String::from_utf8_lossy(value.as_bytes());
+    let mut shown: String = text
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_LOGGED_HEADER_CHARS)
+        .collect();
+    if text.chars().count() > MAX_LOGGED_HEADER_CHARS {
+        shown.push('\u{2026}');
+    }
+    shown
+}
+
+fn add_cors(response: &mut Response, origin: &HeaderValue) {
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+    headers.append(header::VARY, HeaderValue::from_static("origin"));
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(CORS_EXPOSE_HEADERS),
+    );
+}
+
+/// Middleware: rejects requests from origins that are not allowed, and
+/// speaks CORS with the ones that are.
 pub(crate) async fn check_origin(
     State(policy): State<Arc<OriginPolicy>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if policy.permits(request.headers().get(header::ORIGIN)) {
+    let Some(origin) = request.headers().get(header::ORIGIN).cloned() else {
         return next.run(request).await;
+    };
+    if !policy.permits(Some(&origin)) {
+        tracing::warn!(
+            origin = %loggable(&origin),
+            "rejected a request from an origin that is not allowed"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            "Forbidden: this Origin is not allowed. The operator can allow it with \
+             --allowed-origin.",
+        )
+            .into_response();
     }
-    tracing::warn!(
-        origin = ?request.headers().get(header::ORIGIN),
-        "rejected a request from an origin that is not allowed"
-    );
-    (
-        StatusCode::FORBIDDEN,
-        "Forbidden: this Origin is not allowed. The operator can allow it with --allowed-origin.",
-    )
-        .into_response()
+    // A preflight asks whether the real request may be sent. It carries
+    // no credentials by design, so it is answered before authentication.
+    let preflight = request.method() == Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let mut response = if preflight {
+        (
+            StatusCode::NO_CONTENT,
+            [
+                (header::ACCESS_CONTROL_ALLOW_METHODS, CORS_ALLOW_METHODS),
+                (header::ACCESS_CONTROL_ALLOW_HEADERS, CORS_ALLOW_HEADERS),
+                (header::ACCESS_CONTROL_MAX_AGE, CORS_MAX_AGE),
+            ],
+        )
+            .into_response()
+    } else {
+        next.run(request).await
+    };
+    add_cors(&mut response, &origin);
+    response
 }
 
 #[cfg(test)]
@@ -269,5 +362,46 @@ mod tests {
         assert!(!policy.permits(Some(&header("null"))));
         assert!(!policy.permits(Some(&header("not an origin"))));
         assert!(!OriginPolicy::default().permits(Some(&header("http://localhost:8080"))));
+    }
+
+    #[test]
+    fn loopback_is_recognised_by_name_and_literal_only() {
+        for local in [
+            "http://localhost:8080",
+            "http://LOCALHOST",
+            "http://127.0.0.1:1",
+            "http://127.8.9.10",
+            "http://[::1]:8080",
+        ] {
+            assert!(origin(local).is_loopback(), "{local}");
+        }
+        for remote in [
+            "https://steam.example.com",
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com",
+            "http://192.168.1.20",
+            "http://0.0.0.0",
+            "http://[::]",
+            "http://[2001:db8::1]",
+        ] {
+            assert!(!origin(remote).is_loopback(), "{remote}");
+        }
+        assert_eq!(origin("HTTPS://Example.com").scheme(), "https");
+    }
+
+    #[test]
+    fn logged_header_values_are_short_and_single_line() {
+        let header = |bytes: &[u8]| http::HeaderValue::from_bytes(bytes).expect("header");
+        assert_eq!(
+            loggable(&header(b"https://evil.example")),
+            "https://evil.example"
+        );
+        let huge = "x".repeat(200_000);
+        let shown = loggable(&header(huge.as_bytes()));
+        assert_eq!(shown.chars().count(), MAX_LOGGED_HEADER_CHARS + 1);
+        assert!(shown.ends_with('\u{2026}'));
+        // Tabs are the only control characters a header value can carry,
+        // and bytes that are not UTF-8 must not break the log line.
+        assert_eq!(loggable(&header(b"a\tb\xff")), "ab\u{fffd}");
     }
 }

@@ -493,8 +493,7 @@ function artwork(game) {
   return box;
 }
 
-// A game that cannot be bought here says so, and a price from an older copy of the store page
-// (stale_as_of) is never shown as if it were current. The same cases as the text the model gets.
+// As price_text in render.rs: no purchase where none is possible, and an old price says so.
 function priceTag(game) {
   const price = game.price;
   const muted = (text) => h('p', { class: 'price muted', text });

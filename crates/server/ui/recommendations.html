@@ -484,8 +484,7 @@ function artwork(game) {
   return box;
 }
 
-// A game that cannot be bought here says so, and a price from an older copy of the store page
-// (stale_as_of) is never shown as if it were current. The same cases as the text the model gets.
+// As price_text in render.rs: no purchase where none is possible, and an old price says so.
 function priceTag(game) {
   const price = game.price;
   const muted = (text) => h('p', { class: 'price muted', text });
@@ -534,7 +533,7 @@ function card(rec) {
   const msg = h('p', { class: 'msg', role: 'alert' });
   const report = (text) => { msg.textContent = text; };
   let memoryId = null;
-  let earlier = null; // the verdict "Not interested" replaced, which Undo puts back
+  let earlier = null; // the verdict this replaced, restored by Undo
 
   const button = (label, style, needs, about) => h('button', { class: 'btn ' + style, type: 'button', 'data-needs': needs, 'aria-label': `${about} ${name}` }, label);
   const tell = button('Tell me more', 'primary', 'message', 'Tell me more about');
@@ -566,7 +565,6 @@ function card(rec) {
     });
     const data = saved.structuredContent || {};
     memoryId = (data.memory && data.memory.id) || data.id || null;
-    // Saving replaced what the user had said about this game before, if anything. Kept for Undo.
     const before = data.replaced;
     const verdict = before && before.rule && before.rule.type === 'game_feedback' ? before.rule.verdict : null;
     earlier = ['loved', 'liked', 'mixed', 'disliked'].includes(verdict) && typeof before.text === 'string'
@@ -577,7 +575,6 @@ function card(rec) {
   });
   act(undo, async () => {
     if (earlier) {
-      // Saving the earlier verdict again replaces "not interested", as that replaced it.
       const days = Math.ceil((earlier.expiresAt - Date.now() / 1000) / 86400);
       await bridge.callTool('save_memory', {
         text: earlier.text,

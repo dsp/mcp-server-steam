@@ -1,0 +1,41 @@
+{
+  "620": {
+    "success": true,
+    "data": {
+      "price_overview": {
+        "currency": "USD",
+        "initial": 999,
+        "final": 999,
+        "discount_percent": 0,
+        "initial_formatted": "",
+        "final_formatted": "$9.99"
+      }
+    }
+  },
+  "1245620": {
+    "success": true,
+    "data": {
+      "price_overview": {
+        "currency": "USD",
+        "initial": 5999,
+        "final": 5999,
+        "discount_percent": 0,
+        "initial_formatted": "",
+        "final_formatted": "$59.99"
+      }
+    }
+  },
+  "1091500": {
+    "success": true,
+    "data": {
+      "price_overview": {
+        "currency": "USD",
+        "initial": 5999,
+        "final": 1799,
+        "discount_percent": 70,
+        "initial_formatted": "$59.99",
+        "final_formatted": "$17.99"
+      }
+    }
+  }
+}

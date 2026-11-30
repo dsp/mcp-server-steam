@@ -1,0 +1,121 @@
+{
+  "memories": [
+    {
+      "id": "m_7f3k2a",
+      "text": "I love roguelikes, especially ones with a lot of build variety.",
+      "rule": { "type": "taste", "subject": "Roguelike", "sentiment": "love" },
+      "source": "conversation",
+      "created_at": 1786800000,
+      "updated_at": 1786800000,
+      "expires_at": null
+    },
+    {
+      "id": "m_c91d04",
+      "text": "Co-op is great when my daughter joins in.",
+      "rule": { "type": "taste", "subject": "Co-op", "sentiment": "like" },
+      "source": "conversation",
+      "created_at": 1789000000,
+      "updated_at": 1789000000,
+      "expires_at": null
+    },
+    {
+      "id": "m_48be90",
+      "text": "Battle royale games stress me out.",
+      "rule": { "type": "taste", "subject": "Battle Royale", "sentiment": "dislike" },
+      "source": "conversation",
+      "created_at": 1789050000,
+      "updated_at": 1789050000,
+      "expires_at": null
+    },
+    {
+      "id": "m_03e8aa",
+      "text": "No horror games please, I can't stand jump scares.",
+      "rule": { "type": "taste", "subject": "Horror", "sentiment": "avoid" },
+      "source": "conversation",
+      "created_at": 1786800300,
+      "updated_at": 1791000000,
+      "expires_at": null
+    },
+    {
+      "id": "m_5b77c1",
+      "text": "My budget is 30 euros per game.",
+      "rule": { "type": "budget", "max_price_cents": 3000, "currency": "EUR" },
+      "source": "conversation",
+      "created_at": 1787500000,
+      "updated_at": 1787500000,
+      "expires_at": null
+    },
+    {
+      "id": "m_a20b5e",
+      "text": "I only buy when it's at least half off, unless it's brand new.",
+      "rule": { "type": "min_discount", "percent": 50 },
+      "source": "conversation",
+      "created_at": 1787500600,
+      "updated_at": 1787500600,
+      "expires_at": null
+    },
+    {
+      "id": "m_d0c2f7",
+      "text": "Only have my Steam Deck with me until January.",
+      "rule": { "type": "platform", "require": "deck_verified" },
+      "source": "conversation",
+      "created_at": 1795000000,
+      "updated_at": 1795000000,
+      "expires_at": 1799366400
+    },
+    {
+      "id": "m_3a9e11",
+      "text": "Skip anything below 80% positive.",
+      "rule": { "type": "min_review_score", "percent": 80 },
+      "source": "import",
+      "created_at": 1780000000,
+      "updated_at": 1780000000,
+      "expires_at": null
+    },
+    {
+      "id": "m_b5512d",
+      "text": "Hades is my favourite game of the last five years.",
+      "rule": { "type": "game_feedback", "app_id": 1145360, "name": "Hades", "verdict": "loved" },
+      "source": "conversation",
+      "created_at": 1786800900,
+      "updated_at": 1786800900,
+      "expires_at": null
+    },
+    {
+      "id": "m_e4410f",
+      "text": "Not interested in Vampire Survivors",
+      "rule": { "type": "game_feedback", "app_id": 1794680, "name": "Vampire Survivors", "verdict": "not_interested" },
+      "source": "ui",
+      "created_at": 1794300000,
+      "updated_at": 1794300000,
+      "expires_at": null
+    },
+    {
+      "id": "m_19ad3c",
+      "text": "I mostly play on weekends with my daughter, so couch co-op is a plus.",
+      "rule": null,
+      "source": "conversation",
+      "created_at": 1789000000,
+      "updated_at": 1789000000,
+      "expires_at": null
+    },
+    {
+      "id": "m_66f0b2",
+      "text": "Trying to finish what I already own before buying more.",
+      "rule": null,
+      "source": "ui",
+      "created_at": 1791500000,
+      "updated_at": 1792100000,
+      "expires_at": null
+    },
+    {
+      "id": "m_f18c06",
+      "text": "On holiday this week, so only short sessions.\nNothing that needs a mouse.",
+      "rule": null,
+      "source": "conversation",
+      "created_at": 1790000000,
+      "updated_at": 1790000000,
+      "expires_at": 1790604800
+    }
+  ]
+}

@@ -1,16 +1,26 @@
 { pkgs, lib, config, ... }: {
-  name = "mcp-steam";
-  languages.java = {
+  name = "mcp-server-steam";
+
+  packages = with pkgs; [
+    cmake
+    jq
+    pkg-config
+    sqlite
+  ];
+
+  languages.rust = {
     enable = true;
-    jdk.package = pkgs.jdk;
-    maven.enable = true;
+  };
+
+  languages.javascript = {
+    enable = true;
+    package = pkgs.nodejs_22;
+    npm.enable = true;
   };
 
   enterTest = ''
-    mvn compile
-    mvn spotless:check
+    cargo fmt --all --check
+    RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features --locked
+    cargo test --workspace --all-features --locked
   '';
-
-  # watch local changes and build the project to ./dist
-  # processes.build.exec = "${pkgs.watchexec}/bin/watchexec mvn package";
 }

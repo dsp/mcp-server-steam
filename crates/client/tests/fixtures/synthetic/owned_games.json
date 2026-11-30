@@ -1,0 +1,45 @@
+{
+  "response": {
+    "game_count": 2,
+    "games": [
+      {
+        "appid": 620,
+        "name": "Portal 2",
+        "playtime_forever": 1153,
+        "playtime_2weeks": 260,
+        "img_icon_url": "2e478fc6874d06ae5baf0d147f6f21203291aa02",
+        "has_community_visible_stats": true,
+        "playtime_windows_forever": 700,
+        "playtime_mac_forever": 0,
+        "playtime_linux_forever": 453,
+        "playtime_deck_forever": 367,
+        "rtime_last_played": 1788544366,
+        "capsule_filename": "library_600x900.jpg",
+        "sort_as": "portal 2",
+        "has_workshop": true,
+        "has_market": false,
+        "has_dlc": true,
+        "has_leaderboards": true,
+        "content_descriptorids": [],
+        "playtime_disconnected": 0
+      },
+      {
+        "appid": 1245620,
+        "name": "ELDEN RING",
+        "playtime_forever": 0,
+        "img_icon_url": "b6e290dd5a92ce98f89089a207733c70c41a1871",
+        "has_community_visible_stats": true,
+        "playtime_windows_forever": 0,
+        "playtime_mac_forever": 0,
+        "playtime_linux_forever": 0,
+        "playtime_deck_forever": 0,
+        "rtime_last_played": 0,
+        "content_descriptorids": [
+          2,
+          5
+        ],
+        "playtime_disconnected": 0
+      }
+    ]
+  }
+}

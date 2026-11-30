@@ -1,0 +1,100 @@
+[package]
+name = "mcp-server-steam"
+description = "Steam advisor MCP server: play history, buy advice and recommendations steered by long-term preferences."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+name = "mcp_server_steam"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mcp-server-steam"
+path = "src/main.rs"
+
+[features]
+# `StubAdvisor` and hand-built fixtures, for tests in this and dependent crates,
+# and the seams that let a test stand in for Steam's sign-in endpoint.
+testing = ["steam-mcp-client/testing"]
+# The binary for the interoperability suite in `tests/interop`: reads where
+# Steam lives from `STEAM_MCP_INTEROP_*` variables (loopback addresses only)
+# and says so in `--version`. Off by default; never enable it in a release
+# build. Without it the variables are not looked at (`src/interop.rs`,
+# `tests/interop_gate.rs`).
+interop = ["testing"]
+
+[dependencies]
+steam-mcp-core.workspace = true
+steam-mcp-client.workspace = true
+steam-mcp-storage.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+jiff.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Tool arguments are parsed with the path to each value, so that an error
+# names the parameter that is wrong.
+serde_path_to_error = "0.1"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "net", "signal"] }
+tracing.workspace = true
+
+# MCP SDK. No `macros`: tools are registered through a typed table (see
+# `tools.rs`), which keeps identity, error mapping and dual text/structured
+# output in one place instead of repeating them per tool.
+rmcp = { version = "3.12", default-features = false, features = [
+    "server",
+    "transport-io",
+    "transport-streamable-http-server",
+] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+http = "1"
+# Connections are served by hyper directly, for the limits `axum::serve`
+# does not offer: header read timeout, header size, connection cap.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "server-graceful", "service", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["compression-gzip"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+dirs = "7"
+futures-util = "0.3"
+# Task ids and OAuth secrets: random bits straight from the operating system.
+getrandom = "0.4"
+sha2 = "0.11"
+subtle = "2.6"
+tokio-util = "0.7"
+# The OAuth authorization server (`http::oauth`): the encoding of its
+# secrets, URL handling, and the guarded fetch of client metadata documents.
+base64 = "0.22"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+url = "2.5"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
+
+[dev-dependencies]
+mcp-server-steam = { path = ".", features = ["testing"] }
+# In-memory ports, the in-memory auth store and the OpenID test endpoint,
+# for the OAuth end-to-end tests.
+steam-mcp-core = { workspace = true, features = ["testing"] }
+steam-mcp-client = { workspace = true, features = ["testing"] }
+steam-mcp-storage = { workspace = true, features = ["testing"] }
+tempfile = "3"
+# The HTTP tests talk to loopback only, so the client needs no TLS backend.
+rmcp = { version = "3.12", default-features = false, features = [
+    "client",
+    "transport-streamable-http-client-reqwest",
+] }
+jsonschema = { version = "0.63", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+# A paused clock for the task and time-budget tests.
+tokio = { workspace = true, features = ["test-util"] }
+# Steam and IsThereAnyDeal on a local port, for the end-to-end tests of the
+# real composition (`tests/e2e.rs`).
+wiremock = "0.6.5"
+
+[lints]
+workspace = true

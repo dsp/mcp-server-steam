@@ -1,0 +1,180 @@
+{
+  "specials": {
+    "id": "cat_specials",
+    "name": "Specials",
+    "items": [
+      {
+        "id": 1091500,
+        "type": 0,
+        "name": "Cyberpunk 2077",
+        "discounted": true,
+        "discount_percent": 70,
+        "original_price": 5999,
+        "final_price": 1799,
+        "currency": "USD",
+        "large_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1091500/f5283a1d1a2a44b9b67a861cc2e047859557a872/capsule_616x353_alt_assets_9.jpg?t=1794474878",
+        "small_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1091500/e104809f1370b37190ab346ff28f2dbf5037fed6/capsule_184x69_alt_assets_9.jpg?t=1794474878",
+        "windows_available": true,
+        "mac_available": true,
+        "linux_available": false,
+        "streamingvideo_available": false,
+        "discount_expiration": 1796950800,
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1091500/48a93d6445a67520ea49833c93dae8f2e68fc540/header_alt_assets_9.jpg?t=1794474878",
+        "controller_support": "full"
+      },
+      {
+        "id": 1174180,
+        "type": 0,
+        "name": "Red Dead Redemption 2",
+        "discounted": true,
+        "discount_percent": 75,
+        "original_price": 5999,
+        "final_price": 1499,
+        "currency": "USD",
+        "large_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1174180/capsule_616x353.jpg?t=1759502961",
+        "small_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1174180/capsule_184x69.jpg?t=1759502961",
+        "windows_available": true,
+        "mac_available": false,
+        "linux_available": false,
+        "streamingvideo_available": false,
+        "discount_expiration": 1796666400,
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1174180/header.jpg?t=1759502961"
+      },
+      {
+        "id": 3768760,
+        "type": 0,
+        "name": "007 First Light",
+        "discounted": true,
+        "discount_percent": 50,
+        "original_price": 6999,
+        "final_price": 3499,
+        "currency": "USD",
+        "large_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/3768760/5f00c1e26710d38616c7f29bbf39d08c113786d5/capsule_616x353_alt_assets_5.jpg?t=1795703859",
+        "small_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/3768760/b22c316df2d62a2d1edd8e2bbac3e3d503a09cd9/capsule_184x69_alt_assets_5.jpg?t=1795703859",
+        "windows_available": true,
+        "mac_available": false,
+        "linux_available": false,
+        "streamingvideo_available": false,
+        "discount_expiration": 1796666400,
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/3768760/be65391533f072e79699be70ef2d47b7b2ac57ee/header_alt_assets_5.jpg?t=1795703859",
+        "controller_support": "full"
+      }
+    ]
+  },
+  "coming_soon": {
+    "id": "cat_comingsoon",
+    "name": "Coming Soon",
+    "items": [
+      {
+        "id": 4966990,
+        "type": 0,
+        "name": "Arcane Abyss",
+        "discounted": false,
+        "discount_percent": 0,
+        "original_price": null,
+        "final_price": 0,
+        "currency": "USD",
+        "large_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4966990/ee021bf344194525e6be74b398b6a4be879651d8/capsule_616x353.jpg?t=1795529408",
+        "small_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4966990/ab5dad817d961237607e2d537d6101e12a7c6ca3/capsule_184x69.jpg?t=1795529408",
+        "windows_available": true,
+        "mac_available": false,
+        "linux_available": false,
+        "streamingvideo_available": false,
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4966990/0a4297b6810742ef70016a8c1515be07e3107bb7/header.jpg?t=1795529408"
+      }
+    ]
+  },
+  "top_sellers": {
+    "id": "cat_topsellers",
+    "name": "Top Sellers",
+    "items": [
+      {
+        "id": 4165910,
+        "type": 0,
+        "name": "Steam Machine",
+        "discounted": false,
+        "discount_percent": 0,
+        "original_price": 104900,
+        "final_price": 104900,
+        "currency": "USD",
+        "large_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4165910/63912f6b25ab1403d7eed3eb49484c71a8520501/capsule_616x353.jpg?t=1794365408",
+        "small_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4165910/078827d20191ceda1d7e205f34510095fb1b1fda/capsule_184x69.jpg?t=1794365408",
+        "windows_available": true,
+        "mac_available": true,
+        "linux_available": true,
+        "streamingvideo_available": false,
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4165910/6e3f2fedcd1e7faa80fe3b5c349a62a73dde5d10/header.jpg?t=1794365408"
+      },
+      {
+        "id": 1675200,
+        "type": 0,
+        "name": "Steam Deck",
+        "discounted": false,
+        "discount_percent": 0,
+        "original_price": 39900,
+        "final_price": 39900,
+        "currency": "USD",
+        "large_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1675200/ce93cfd12a888ecfbb5428b11bcc15e4352a21d0/capsule_616x353.jpg?t=1781214136",
+        "small_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1675200/0f9e2ea28cf0382479618500fc527b7ccf251b8f/capsule_184x69.jpg?t=1781214136",
+        "windows_available": true,
+        "mac_available": true,
+        "linux_available": true,
+        "streamingvideo_available": false,
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1675200/4c51ecfd17183d45c466ad78f5fdb92920e6224d/header.jpg?t=1781214136",
+        "headline": "Now Shipping"
+      }
+    ]
+  },
+  "new_releases": {
+    "id": "cat_newreleases",
+    "name": "New Releases",
+    "items": [
+      {
+        "id": 5569950,
+        "type": 0,
+        "name": "Mine Ore Else",
+        "discounted": true,
+        "discount_percent": 20,
+        "original_price": 999,
+        "final_price": 799,
+        "currency": "USD",
+        "large_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5569950/26413538daaaacb6d36c91cc3ba1480fbb2449a2/capsule_616x353.jpg?t=1795948624",
+        "small_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5569950/8b876f89fa9df3c202ab847d4917faba740dd745/capsule_184x69.jpg?t=1795948624",
+        "windows_available": true,
+        "mac_available": true,
+        "linux_available": true,
+        "streamingvideo_available": false,
+        "discount_expiration": 1797184803,
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5569950/b8d05d0b6c0c1d592aee1610ccf6b15fa0cf1a29/header.jpg?t=1795948624",
+        "controller_support": "full"
+      },
+      {
+        "id": 5577930,
+        "type": 0,
+        "name": "Spooky House Maker",
+        "discounted": true,
+        "discount_percent": 15,
+        "original_price": 699,
+        "final_price": 594,
+        "currency": "USD",
+        "large_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5577930/f8b78085ca21d22a0004d6e5cc9a918f585c500c/capsule_616x353.jpg?t=1795948616",
+        "small_capsule_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5577930/a17bd401c05cac098da06715bdfa572a1821b044/capsule_184x69.jpg?t=1795948616",
+        "windows_available": true,
+        "mac_available": true,
+        "linux_available": false,
+        "streamingvideo_available": false,
+        "discount_expiration": 1796580054,
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5577930/4f8e9d738a17b932784fcaa9ea4136e3b37a3d71/header.jpg?t=1795948616"
+      }
+    ]
+  },
+  "genres": {
+    "id": "cat_genres",
+    "name": "Genres"
+  },
+  "trailerslideshow": {
+    "id": "cat_trailerslideshow",
+    "name": "Trailer TV"
+  },
+  "status": 1
+}

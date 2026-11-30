@@ -1,0 +1,70 @@
+{
+  "mimeType": "text/html;profile=mcp-app",
+  "views": [
+    {
+      "uri": "ui://steam/recommendations.html",
+      "file": "recommendations.html",
+      "name": "Recommendations",
+      "description": "Recommended games as cards with price, reviews, reasons and actions.",
+      "tool": "recommend_games",
+      "calls": ["save_memory", "delete_memory"],
+      "meta": {
+        "ui": {
+          "csp": {
+            "resourceDomains": [
+              "https://shared.akamai.steamstatic.com",
+              "https://shared.fastly.steamstatic.com",
+              "https://shared.cloudflare.steamstatic.com",
+              "https://shared.steamstatic.com",
+              "https://cdn.akamai.steamstatic.com",
+              "https://cdn.fastly.steamstatic.com",
+              "https://cdn.cloudflare.steamstatic.com",
+              "https://steamcdn-a.akamaihd.net",
+              "https://media.steampowered.com"
+            ]
+          },
+          "prefersBorder": false
+        }
+      }
+    },
+    {
+      "uri": "ui://steam/buy-advice.html",
+      "file": "buy-advice.html",
+      "name": "Buy advice",
+      "description": "Verdict, price against the historic low, reviews, taste match and the evidence for each game.",
+      "tool": "get_buy_advice",
+      "calls": [],
+      "meta": {
+        "ui": {
+          "csp": {
+            "resourceDomains": [
+              "https://shared.akamai.steamstatic.com",
+              "https://shared.fastly.steamstatic.com",
+              "https://shared.cloudflare.steamstatic.com",
+              "https://shared.steamstatic.com",
+              "https://cdn.akamai.steamstatic.com",
+              "https://cdn.fastly.steamstatic.com",
+              "https://cdn.cloudflare.steamstatic.com",
+              "https://steamcdn-a.akamaihd.net",
+              "https://media.steampowered.com"
+            ]
+          },
+          "prefersBorder": false
+        }
+      }
+    },
+    {
+      "uri": "ui://steam/memories.html",
+      "file": "memories.html",
+      "name": "Memories",
+      "description": "Review, edit and delete what the server remembers about the user.",
+      "tool": "list_memories",
+      "calls": ["list_memories", "save_memory", "update_memory", "delete_memory"],
+      "meta": {
+        "ui": {
+          "prefersBorder": true
+        }
+      }
+    }
+  ]
+}

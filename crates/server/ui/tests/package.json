@@ -1,0 +1,22 @@
+{
+  "name": "steam-mcp-ui-tests",
+  "description": "Headless browser tests for the MCP Apps views of mcp-server-steam.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "shots": "node screenshots.mjs",
+    "sync": "node sync-shared.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/core": "2.4.0",
+    "@modelcontextprotocol/ext-apps": "2.0.4",
+    "esbuild": "0.28.2",
+    "playwright": "1.63.0",
+    "zod": "4.6.7"
+  }
+}

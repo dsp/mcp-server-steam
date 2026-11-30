@@ -1,28 +1,34 @@
-# Build stage
-FROM alpine:latest AS builder
+# Build stage. The image's own stable toolchain is used; rust-toolchain.toml
+# is left out of the build context so rustup does not download another one.
+FROM rust:1-slim-bookworm AS build
+WORKDIR /src
 
-# Add build arg
-ARG VERSION=1.0-SNAPSHOT
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY skills ./skills
 
-# Install devenv
-RUN apk add --no-cache openjdk21 maven
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p mcp-server-steam \
+ && cp target/release/mcp-server-steam /mcp-server-steam \
+ && mkdir /data
 
-# Copy project files
-WORKDIR /build
-COPY pom.xml .
-COPY src/ src/
+# Runtime stage: glibc, CA certificates and an unprivileged user, no shell.
+FROM gcr.io/distroless/cc-debian12:nonroot
 
-# Build with version
-RUN mvn package -Dversion=$VERSION
+LABEL org.opencontainers.image.title="mcp-server-steam" \
+      org.opencontainers.image.description="Steam advisor MCP server: play history, buy advice and recommendations steered by long-term preferences." \
+      org.opencontainers.image.source="https://github.com/dsp/mcp-server-steam" \
+      org.opencontainers.image.licenses="MIT"
 
-# Find the jar with dependencies (most reliable approach)
-RUN mv $(find target -name "mcp-steam-*.jar") target/app.jar
+COPY --from=build /mcp-server-steam /usr/local/bin/mcp-server-steam
+# Saved preferences and the cache live here; mount a volume to keep them.
+COPY --from=build --chown=nonroot:nonroot /data /data
+ENV STEAM_MCP_DATA_DIR=/data
+VOLUME /data
 
-# Runtime stage
-FROM alpine:latest AS mcp-server-steam
+# Used only by `http`; publish it with `-p 127.0.0.1:8080:8080` and pass
+# `http --listen 0.0.0.0:8080`. The default command speaks MCP over stdio.
+EXPOSE 8080
 
-RUN apk add --no-cache openjdk21-jre
-WORKDIR /app
-COPY --from=builder /build/target/app.jar app.jar
-
-CMD ["java", "-jar", "app.jar"]
+ENTRYPOINT ["/usr/local/bin/mcp-server-steam"]

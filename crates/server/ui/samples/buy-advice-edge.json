@@ -1,0 +1,112 @@
+{
+  "advice": [
+    {
+      "game": {
+        "app_id": 230410,
+        "name": "Warframe",
+        "kind": "game",
+        "store_url": "https://store.steampowered.com/app/230410",
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/230410/header.jpg",
+        "is_free": true,
+        "review_percent": 87,
+        "review_count": 612409,
+        "review_label": "Very Positive",
+        "tags": ["Free to Play", "Looter Shooter", "Co-op", "Action", "Sci-fi", "Third-Person Shooter"],
+        "release_date": "2013-03-25",
+        "coming_soon": false,
+        "early_access": false,
+        "platforms": { "windows": true, "mac": false, "linux": false },
+        "deck": "playable",
+        "on_wishlist": false
+      },
+      "verdict": "free",
+      "confidence": "high",
+      "factors": [
+        { "signal": "price", "direction": "neutral", "weight": 3, "detail": "Free to play; there is nothing to buy." },
+        { "signal": "reviews", "direction": "for", "weight": 2, "detail": "87% of 612,409 reviews are positive." }
+      ],
+      "notes": [],
+      "missing": ["Taste match: your Steam library is private"]
+    },
+    {
+      "game": {
+        "app_id": 2987650,
+        "name": "Lanternfall",
+        "kind": "game",
+        "store_url": "https://store.steampowered.com/app/2987650",
+        "is_free": false,
+        "tags": ["Metroidvania", "Hand-drawn"],
+        "coming_soon": true,
+        "early_access": false,
+        "platforms": { "windows": true, "mac": false, "linux": true },
+        "on_wishlist": true
+      },
+      "verdict": "not_released",
+      "confidence": "low",
+      "factors": [
+        { "signal": "release", "direction": "neutral", "weight": 3, "detail": "Not released yet. It is on your wishlist, so Steam will notify you at launch." }
+      ],
+      "notes": [],
+      "missing": ["Price", "Reviews", "Price history"]
+    },
+    {
+      "game": {
+        "app_id": 1145360,
+        "name": "Hades",
+        "kind": "game",
+        "store_url": "https://store.steampowered.com/app/1145360",
+        "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1145360/header.jpg",
+        "is_free": false,
+        "price": {
+          "currency": "USD",
+          "initial_cents": 2499,
+          "final_cents": 2499,
+          "discount_percent": 0,
+          "discount_ends_at": null
+        },
+        "review_percent": 98,
+        "review_count": 262519,
+        "review_label": "Overwhelmingly Positive",
+        "tags": ["Action Roguelike", "Roguelike", "Hack and Slash", "Mythology", "Indie", "Great Soundtrack"],
+        "release_date": "2020-09-17",
+        "coming_soon": false,
+        "early_access": false,
+        "platforms": { "windows": true, "mac": true, "linux": false },
+        "deck": "verified",
+        "owned": { "playtime_hours": 212.4, "playtime_2weeks_hours": 3.5, "last_played": 1795900000 },
+        "on_wishlist": false
+      },
+      "verdict": "already_owned",
+      "confidence": "high",
+      "factors": [
+        { "signal": "ownership", "direction": "neutral", "weight": 3, "detail": "You own it and have played it for 212.4 hours." }
+      ],
+      "price_history": {
+        "steam_low": { "currency": "USD", "cents": 999, "discount_percent": 60, "at": null, "shop": "Steam" },
+        "all_time_low": null,
+        "best_current_elsewhere": null
+      },
+      "notes": [],
+      "missing": []
+    },
+    {
+      "game": {
+        "app_id": 3141590,
+        "name": "Untitled Prototype",
+        "kind": "other",
+        "store_url": "https://store.steampowered.com/app/3141590",
+        "is_free": false,
+        "tags": [],
+        "coming_soon": false,
+        "early_access": false,
+        "platforms": { "windows": false, "mac": false, "linux": false },
+        "on_wishlist": false
+      },
+      "verdict": "consider",
+      "confidence": "low",
+      "factors": [],
+      "notes": [],
+      "missing": ["Price", "Reviews", "Price history", "Taste match: no tags or genres on the store page"]
+    }
+  ]
+}

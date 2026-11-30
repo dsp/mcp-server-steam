@@ -1,20 +1,121 @@
-name: Build Check
-run-name: Push and PR checks
+name: CI
 on:
-  - push
-  - pull_request
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
 
 jobs:
-  checks:
+  check:
+    name: Format, lint, test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-java
-      - run: mvn spotless:check
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features
+      - name: Test
+        run: cargo test --workspace --all-features --locked
+      - name: Documentation
+        run: cargo doc --workspace --no-deps --document-private-items --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
 
-  build:
+  msrv:
+    name: Minimum supported Rust version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-java
-      - run: mvn compile
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
+      - name: Install Rust ${{ steps.msrv.outputs.version }}
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: rustup toolchain install "$MSRV" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - name: Check
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: cargo +"$MSRV" check --workspace --all-targets --all-features --locked
+
+  views:
+    name: MCP Apps views
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/server/ui/tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/server/ui/tests/package-lock.json
+      - run: npm ci
+      - name: Install the browser
+        run: npx playwright install --with-deps chromium
+      - run: npm test
+
+  interop:
+    name: Interoperability with the official TypeScript client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: interop
+      # The default build must not know the override variables at all. This
+      # runs before the feature is switched on, against the default binary.
+      - name: The default build ignores the interop overrides
+        run: cargo test -p mcp-server-steam --locked --test interop_gate
+      - name: Build the interop test binary
+        run: cargo build -p mcp-server-steam --locked --features interop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/interop/package-lock.json
+      - run: npm ci
+        working-directory: tests/interop
+      - run: npm test
+        working-directory: tests/interop
+        env:
+          MCP_SERVER_STEAM_BIN: ${{ github.workspace }}/target/debug/mcp-server-steam
+
+  image:
+    name: Container image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: mcp-server-steam:ci
+          cache-from: type=gha,scope=ci-image
+          cache-to: type=gha,scope=ci-image,mode=max
+      - name: Smoke test
+        run: |
+          docker run --rm mcp-server-steam:ci --version
+          docker run --rm mcp-server-steam:ci --help > /dev/null

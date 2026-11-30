@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/client", "crates/storage", "crates/server"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+repository = "https://github.com/dsp/mcp-server-steam"
+
+[workspace.dependencies]
+steam-mcp-core = { path = "crates/core", version = "2.0.0" }
+steam-mcp-client = { path = "crates/client", version = "2.0.0" }
+steam-mcp-storage = { path = "crates/storage", version = "2.0.0" }
+
+anyhow = "1"
+async-trait = "0.1"
+jiff = { version = "1", features = ["serde"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.rustdoc]
+# The docs are built with private items, where such links resolve.
+private_intra_doc_links = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+# HTTP handlers return a ready response as their error; boxing it buys nothing.
+result_large_err = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

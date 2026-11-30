@@ -180,7 +180,7 @@ async fn an_existing_database_and_its_companions_are_made_private() {
     assert_eq!(listed.len(), 1);
 }
 
-/// The repro from the review: an empty, world-writable file where the
+/// An empty, world-writable file planted where the
 /// database is going to be.
 #[cfg(unix)]
 #[tokio::test]

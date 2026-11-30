@@ -579,7 +579,7 @@ async fn a_full_table_refuses_registrations_with_a_retry_hint(
 async fn oversized_records_are_refused(store: &dyn AuthStore, _: &FixedClock) {
     let over = |limit: usize| "x".repeat(limit + 1);
 
-    // The registration from the review: a megabyte of name and a megabyte
+    // A registration with a megabyte of name and a megabyte
     // of redirect URIs.
     let huge = NewOAuthClient {
         client_id: "big".to_owned(),

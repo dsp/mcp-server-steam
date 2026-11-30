@@ -958,6 +958,7 @@ impl TasteModel {
             defining_games: self.defining_games(),
             stats,
             memories_applied: self.memories_applied(),
+            degraded: false,
             store_gaps: None,
             caveats: Vec::new(),
         }

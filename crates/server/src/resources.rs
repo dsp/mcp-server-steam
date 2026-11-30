@@ -113,7 +113,10 @@ pub(crate) fn is_known(uri: &str) -> bool {
     parse(uri).is_some()
 }
 
+/// The URI is the caller's text and is repeated cut short and made
+/// printable, in the message and in `data` alike.
 pub(crate) fn not_found(uri: &str) -> ErrorData {
+    let uri = crate::errors::shown_uri(uri);
     ErrorData::resource_not_found(
         format!("resource not found: {uri}"),
         Some(serde_json::json!({ "uri": uri })),

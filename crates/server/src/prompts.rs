@@ -1,10 +1,15 @@
 //! Prompts: ready-made workflows a user can start from the client's UI.
 //!
 //! They double as the fallback for clients without Skills, so each one is a
-//! complete instruction: which tools to call and in what order, to read
-//! memories first, to present the engine's verdict with its evidence rather
-//! than inventing one, and to offer saving a memory when the user reveals a
-//! preference.
+//! complete instruction: which tool answers the question (the advice tools
+//! apply the user's memories themselves, so no prompt reads them first,
+//! except the interview, which is about them), to present the engine's
+//! verdict with its evidence rather than inventing one, and to offer saving
+//! a memory when the user reveals a preference.
+//!
+//! What a prompt argument carries (a game name, a mood) is the user's text
+//! and is placed in the instruction as a quoted value, cleaned like every
+//! other outside text (see [`crate::render::sanitize`]).
 //!
 //! The list is static, so it is the same for every user and safe to cache
 //! publicly.

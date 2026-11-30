@@ -929,6 +929,7 @@ impl Advisor for SteamAdvisor {
         if !covers_all {
             profile.coverage.sampled = sampled(&owned, self.config.quick_analysis_games);
         }
+        profile.degraded = !complete;
         profile.store_gaps = fetched.gaps(&owned_ids);
         profile.caveats = fetched.caveats(&owned_ids, now);
         Ok(profile)

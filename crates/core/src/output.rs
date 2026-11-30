@@ -418,8 +418,14 @@ pub struct TasteProfile {
     pub stats: LibraryStats,
     /// Memories that shaped the profile.
     pub memories_applied: Vec<MemoryId>,
-    /// Present when store pages of played games could not be loaded or
-    /// are older copies.
+    /// True when store pages of played games could not be loaded, so the
+    /// profile rests on less than it should: `coverage.complete` is then
+    /// false, `store_gaps` has the counts and the caveats say so. A quick
+    /// analysis of a large library is not that (`coverage.sampled`). State
+    /// it up front.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub degraded: bool,
+    /// Present when store pages of played games could not be loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_gaps: Option<StoreGaps>,
     /// Limits of this profile, in plain words. Empty when there are none.

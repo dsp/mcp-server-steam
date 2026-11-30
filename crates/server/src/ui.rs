@@ -20,7 +20,9 @@
 //!   extension.** Resource lists are what clients offer users to attach as
 //!   context, and 30 KB of HTML is noise there. The Apps specification
 //!   lets servers leave UI-only resources out of the list, and a host
-//!   never needs the list to render a view.
+//!   never needs the list to render a view. Because the list differs by
+//!   what a request declares, it is marked for the asking client's cache
+//!   only (`cacheScope: "private"`), never for one shared between clients.
 //!
 //! The wiring (URIs, owning tools, CSP) is duplicated in
 //! `ui/resources.json` for the browser tests of the views; `tests/
@@ -33,10 +35,14 @@ use serde_json::json;
 /// The resource MIME type of an MCP Apps view, exactly as hosts match it.
 pub const MIME_TYPE: &str = "text/html;profile=mcp-app";
 
-/// Added to the text of a tool result when the host renders its view: the
-/// model does not see the view, only that the user does.
-pub(crate) const VIEW_NOTE: &str = "The user sees this result as an interactive view; comment \
-                                    on it briefly instead of repeating it in full.";
+/// Added to the text of a tool result when the client declared that it
+/// renders views. That is a capability, not a promise for this result: a
+/// host may still show plain text, and the model cannot see which. So the
+/// note does not claim that the user is looking at the view. It says what
+/// to do in either case, and the rest of the text stays complete.
+pub(crate) const VIEW_NOTE: &str = "This result may be shown to the user as an interactive view. \
+                                    If it is, add only a short comment instead of repeating it; \
+                                    otherwise present it in full.";
 
 /// The Steam CDN origins game artwork is served from. A host builds the
 /// view's `img-src` from this list; the views load nothing else.
@@ -175,8 +181,12 @@ mod tests {
     }
 
     #[test]
-    fn the_note_is_one_short_sentence() {
-        assert!(VIEW_NOTE.split_whitespace().count() <= 20);
-        assert_eq!(VIEW_NOTE.matches('.').count(), 1);
+    fn the_note_is_short_and_claims_nothing_it_cannot_know() {
+        assert!(VIEW_NOTE.split_whitespace().count() <= 30);
+        // Declaring the extension is not rendering this result: the note
+        // covers both cases instead of asserting one.
+        assert!(VIEW_NOTE.starts_with("This result may be shown"));
+        assert!(VIEW_NOTE.contains("otherwise present it in full"));
+        assert!(!VIEW_NOTE.contains("The user sees"));
     }
 }

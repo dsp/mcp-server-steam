@@ -18,10 +18,10 @@ use common::{request, server, server_requiring_auth};
 use mcp_server_steam::params::RuleInput;
 use mcp_server_steam::stdio::serve_transport;
 use mcp_server_steam::testing::{self, StubAdvisor, StubCall, fixtures};
-use mcp_server_steam::{AnalysisBudget, Identity, SteamMcpServer, TaskLimits};
+use mcp_server_steam::{AnalysisBudget, Identity, Limits, SteamMcpServer, TaskLimits};
 use serde_json::{Value, json};
-use steam_mcp_core::Error;
 use steam_mcp_core::advisor::AnalysisDepth;
+use steam_mcp_core::{Error, SteamId};
 use tokio::io::{
     AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
 };
@@ -31,7 +31,7 @@ const TASKS: &str = "io.modelcontextprotocol/tasks";
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const UI: &str = "io.modelcontextprotocol/ui";
 const APP_MIME: &str = "text/html;profile=mcp-app";
-const VIEW_NOTE: &str = "The user sees this result as an interactive view";
+const VIEW_NOTE: &str = "This result may be shown to the user as an interactive view.";
 
 /// Longer than anything a test waits for. The task tests run on a paused
 /// clock, where waiting for a response lets virtual time jump ahead.
@@ -67,8 +67,8 @@ impl Wire {
         }
     }
 
-    /// Sends a request and returns the whole response.
-    async fn call(&mut self, method: &str, mut params: Value) -> Value {
+    /// Sends a request without waiting for its response, and returns its id.
+    async fn send(&mut self, method: &str, mut params: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         params["_meta"] = json!({
@@ -80,6 +80,18 @@ impl Wire {
             .write_all(line.as_bytes())
             .await
             .expect("write to the server");
+        id
+    }
+
+    /// Sends a request and returns the whole response.
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params).await;
+        self.response(id).await
+    }
+
+    /// The response to the request `id`. Other messages that arrive first
+    /// are dropped.
+    async fn response(&mut self, id: u64) -> Value {
         loop {
             let line = tokio::time::timeout(PATIENCE, self.lines.next_line())
                 .await
@@ -326,8 +338,9 @@ async fn the_text_mentions_the_view_only_when_the_host_renders_it() {
         let plain = basic.tool(name, arguments.clone()).await;
         let shown = with_ui.tool(name, arguments).await;
         assert!(!text(&plain).contains(VIEW_NOTE), "{name}");
-        // One sentence in front; the rest of the text stays complete,
-        // because the model does not see the view.
+        // One line in front that claims nothing the server cannot know:
+        // the client declared that it can render views, not that it does.
+        // The rest of the text stays complete.
         let (note, rest) = text(&shown)
             .split_once("\n\n")
             .expect("a note and the text");
@@ -784,8 +797,76 @@ async fn cancelling_a_task_stops_the_work() {
 
     // The analysis was dropped, not left to finish in the background.
     tokio::time::sleep(Duration::from_secs(700)).await;
-    assert_eq!(stub.answered(), 0);
+    assert_eq!(
+        stub.answered(),
+        1,
+        "only the library check before the task ever answered"
+    );
     assert_eq!(full_calls(&stub), 1);
+}
+
+/// A client that starts and cancels in a loop keeps no more than a user's
+/// share of finished tasks, and starts no more analyses than a user may.
+#[tokio::test(start_paused = true)]
+async fn cancelled_tasks_are_pruned_and_starts_are_limited() {
+    let stub = Arc::new(StubAdvisor::new());
+    stub.stall_full_analysis(Duration::from_secs(600));
+    let retained = TaskLimits::default().retained_per_user;
+
+    // With room to start as often as it likes: every cancelled task but the
+    // last few is gone, like finished ones.
+    let roomy = Limits {
+        analysis_starts_per_user: 1_000,
+        ..Limits::default()
+    };
+    let mut wire = tasks_client(server(&stub).with_limits(roomy));
+    let mut ids = Vec::new();
+    for _ in 0..60 {
+        let id = start_task(&mut wire).await;
+        wire.result("tasks/cancel", json!({ "taskId": id })).await;
+        ids.push(id);
+    }
+    let mut kept = 0;
+    for id in &ids {
+        let response = wire.call("tasks/get", json!({ "taskId": id })).await;
+        if response.get("error").is_none() {
+            assert_eq!(response["result"]["status"], "cancelled", "{response}");
+            kept += 1;
+        }
+    }
+    assert_eq!(kept, retained, "of 60 cancelled tasks");
+    assert_eq!(
+        wire.result("tasks/get", json!({ "taskId": ids[59] })).await["status"],
+        "cancelled",
+        "the newest are the ones kept"
+    );
+
+    // With the default limits the loop also stops starting analyses: the
+    // later tasks complete at once with the quick profile, saying why.
+    let stub = Arc::new(StubAdvisor::new());
+    stub.stall_full_analysis(Duration::from_secs(600));
+    let limit = Limits::default().analysis_starts_per_user;
+    let mut wire = tasks_client(server(&stub));
+    let mut last = String::new();
+    for _ in 0..40 {
+        last = start_task(&mut wire).await;
+        wire.result("tasks/cancel", json!({ "taskId": last })).await;
+    }
+    assert_eq!(full_calls(&stub), limit, "analyses started by 40 rounds");
+    let id = start_task(&mut wire).await;
+    assert_ne!(id, last);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let done = wire.result("tasks/get", json!({ "taskId": id })).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    let partial = &done["result"]["structuredContent"]["partial"];
+    assert_eq!(partial["reason"], "busy", "{done}");
+    assert!(
+        partial["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Do not ask for depth \"full\" again")),
+        "{done}"
+    );
+    assert_eq!(full_calls(&stub), limit);
 }
 
 #[tokio::test(start_paused = true)]
@@ -795,17 +876,21 @@ async fn a_tool_error_completes_the_task_and_a_crash_fails_it() {
 
     // A domain error is a tool result with `isError`: the request worked,
     // the tool says no. So the task completed.
-    stub.fail_with(|| Error::PrivateProfile);
+    stub.fail_analysis_with(|| Error::Upstream {
+        service: "Steam",
+        status: Some(503),
+        message: "store data is unavailable".to_owned(),
+    });
     let id = start_task(&mut wire).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let done = wire.result("tasks/get", json!({ "taskId": id })).await;
     assert_eq!(done["status"], "completed", "{done}");
     assert_eq!(done["result"]["isError"], true);
     assert_eq!(done["result"]["resultType"], "complete");
-    assert!(text(&done["result"]).contains("Privacy Settings"), "{done}");
+    assert!(text(&done["result"]).contains("Steam"), "{done}");
 
     // Only a failure of the server itself fails the task.
-    stub.fail_with(|| panic!("the analysis crashed"));
+    stub.fail_analysis_with(|| panic!("the analysis crashed"));
     let id = start_task(&mut wire).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let failed = wire.result("tasks/get", json!({ "taskId": id })).await;
@@ -820,6 +905,50 @@ async fn a_tool_error_completes_the_task_and_a_crash_fails_it() {
     stub.succeed();
     let profile = wire.tool("get_profile", json!({})).await;
     assert_eq!(profile["resultType"], "complete");
+}
+
+/// What a task could only say after a poll, a client that polls is told at
+/// once: bad arguments and a library that cannot be read never become a
+/// task.
+#[tokio::test(start_paused = true)]
+async fn what_can_be_checked_at_once_is_checked_before_a_task_starts() {
+    let stub = Arc::new(StubAdvisor::new());
+    let mut wire = tasks_client(server(&stub));
+    let mut basic = Wire::basic(server(&stub));
+
+    let invalid = wire
+        .tool("get_taste_profile", json!({ "depth": "deep" }))
+        .await;
+    assert_eq!(invalid["resultType"], "complete", "{invalid}");
+    assert_eq!(invalid["isError"], true);
+    assert!(text(&invalid).contains("`depth`"), "{invalid}");
+    assert!(stub.calls().is_empty());
+
+    stub.fail_with(|| Error::PrivateProfile);
+    let started = tokio::time::Instant::now();
+    let hidden = wire.tool("get_taste_profile", full()).await;
+    assert_eq!(hidden["resultType"], "complete", "{hidden}");
+    assert_eq!(hidden["isError"], true);
+    assert!(hidden.get("taskId").is_none(), "{hidden}");
+    assert!(text(&hidden).contains("Privacy Settings"), "{hidden}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(full_calls(&stub), 0, "no analysis was started for it");
+    // The same words a client without tasks reads.
+    let plain = basic.tool("get_taste_profile", full()).await;
+    assert_eq!(text(&plain), text(&hidden));
+
+    // A library that is only slow is not a broken one: the task starts and
+    // waits where the call cannot.
+    stub.succeed();
+    stub.stall_for(Duration::from_secs(3_600));
+    let started = tokio::time::Instant::now();
+    let created = wire.tool("get_taste_profile", full()).await;
+    assert_eq!(created["resultType"], "task", "{created}");
+    assert!(
+        started.elapsed() <= AnalysisBudget::default().fallback + Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -881,6 +1010,68 @@ async fn a_task_belongs_to_its_user() {
     );
 }
 
+/// A request for a method this server serves whose params do not have the
+/// shape of that method is the caller's mistake and is said as one:
+/// invalid params naming what is expected, not "method not found".
+#[tokio::test]
+async fn malformed_params_of_a_served_method_are_invalid_params() {
+    let stub = Arc::new(StubAdvisor::new());
+    let mut wire = Wire::declaring(server(&stub), json!({ TASKS: {}, SKILLS: {} }));
+    for method in ["tasks/get", "tasks/cancel"] {
+        for params in [
+            json!({}),
+            json!({ "taskId": 5 }),
+            json!({ "taskId": null }),
+            json!({ "taskId": ["a"] }),
+        ] {
+            let error = wire.error(method, params.clone()).await;
+            assert_eq!(error["code"], -32602, "{method} {params}: {error}");
+            let message = error["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains(method) && message.contains("`taskId` must be a string"),
+                "{method} {params}: {error}"
+            );
+        }
+    }
+    for (method, params, expected) in [
+        ("tools/call", json!({}), "`name` must be a string"),
+        (
+            "tools/call",
+            json!({ "name": 5 }),
+            "`name` must be a string",
+        ),
+        (
+            "tools/call",
+            json!({ "name": "get_profile", "arguments": [] }),
+            "an object",
+        ),
+        ("resources/read", json!({}), "`uri` must be a string"),
+        (
+            "resources/read",
+            json!({ "uri": 5 }),
+            "`uri` must be a string",
+        ),
+        (
+            "skills/get",
+            json!({ "uri": null }),
+            "`uri` must be a string",
+        ),
+        ("prompts/get", json!({}), "`name` must be a string"),
+    ] {
+        let error = wire.error(method, params.clone()).await;
+        assert_eq!(error["code"], -32602, "{method} {params}: {error}");
+        let message = error["message"].as_str().unwrap_or_default();
+        assert!(message.contains(expected), "{method} {params}: {error}");
+    }
+    // A method nobody serves is still that, with its name kept short.
+    let unknown = wire
+        .error(&format!("tasks/{}", "x".repeat(5_000)), json!({}))
+        .await;
+    assert_eq!(unknown["code"], -32601, "{unknown}");
+    assert!(unknown.to_string().len() < 400, "{unknown}");
+    assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+}
+
 #[tokio::test(start_paused = true)]
 async fn tasks_are_bounded_and_expire() {
     let stub = Arc::new(StubAdvisor::new());
@@ -896,19 +1087,19 @@ async fn tasks_are_bounded_and_expire() {
     let mut owner = tasks_client(owner_server);
     let id = start_task(&mut owner).await;
 
-    // The server runs as many analyses as it allows: the next user gets a
-    // plain error result to act on, not a task and not a protocol error.
-    let refused = other.tool("get_taste_profile", full()).await;
-    assert_eq!(refused["resultType"], "complete", "{refused}");
-    assert_eq!(refused["isError"], true);
-    assert!(text(&refused).contains("depth \"quick\""), "{refused}");
-    assert!(refused.get("taskId").is_none());
-    assert_eq!(full_calls(&stub), 1);
-    // The quick analysis still works for them.
-    let quick = other
-        .tool("get_taste_profile", json!({ "depth": "quick" }))
-        .await;
-    assert_ne!(quick["isError"], true, "{quick}");
+    // The registry holds as many unfinished tasks as it allows: the next
+    // user gets no task, and is answered inline like a client without the
+    // extension. Not an error: declaring tasks never makes an answer worse.
+    let inline = other.tool("get_taste_profile", full()).await;
+    assert_eq!(inline["resultType"], "complete", "{inline}");
+    assert_ne!(inline["isError"], true, "{inline}");
+    assert!(inline.get("taskId").is_none());
+    assert!(inline["structuredContent"]["likes"].is_array(), "{inline}");
+    assert!(
+        inline["structuredContent"].get("partial").is_none(),
+        "{inline}"
+    );
+    assert_eq!(full_calls(&stub), 2);
 
     // Finished, the result stays readable until the task expires.
     tokio::time::sleep(Duration::from_secs(40)).await;
@@ -959,6 +1150,180 @@ async fn a_task_that_runs_out_of_time_settles_for_the_quick_profile() {
     assert!(
         text(&done["result"]).starts_with("Partial result."),
         "{done}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// One limit on full analyses, whichever way they are answered
+// ---------------------------------------------------------------------------
+
+fn numbered_user(number: u64) -> SteamId {
+    SteamId::new(76_561_197_960_288_000 + number).expect("a valid steam id")
+}
+
+/// The server runs a bounded number of full analyses at once, counted over
+/// tasks and inline calls together. Who finds no room is not refused: they
+/// wait briefly and then get the quick profile, saying why.
+#[tokio::test(start_paused = true)]
+async fn full_analyses_share_one_limit_on_both_paths() {
+    let stub = Arc::new(StubAdvisor::new());
+    stub.stall_full_analysis(Duration::from_secs(30));
+    let limits = Limits {
+        analyses: 3,
+        ..Limits::default()
+    };
+    let base = server(&stub).with_limits(limits);
+    let budget = AnalysisBudget::default();
+
+    // One task and eleven inline calls, each from its own user, at once.
+    let mut polling = tasks_client(base.with_identity(Identity::single_user(numbered_user(0))));
+    start_task(&mut polling).await;
+    let mut waiting = Vec::new();
+    for number in 1..12 {
+        let mut wire =
+            Wire::basic(base.with_identity(Identity::single_user(numbered_user(number))));
+        let id = wire
+            .send(
+                "tools/call",
+                json!({ "name": "get_taste_profile", "arguments": full() }),
+            )
+            .await;
+        waiting.push((wire, id));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(full_calls(&stub), 3, "analyses running at once");
+
+    let started = tokio::time::Instant::now();
+    let (mut whole, mut busy) = (0, 0);
+    for (wire, id) in &mut waiting {
+        let response = wire.response(*id).await;
+        let result = &response["result"];
+        assert_ne!(result["isError"], true, "{response}");
+        assert!(
+            result["structuredContent"]["likes"].is_array(),
+            "{response}"
+        );
+        match result["structuredContent"]["partial"]["reason"].as_str() {
+            None => whole += 1,
+            Some("busy") => {
+                busy += 1;
+                let message = result["structuredContent"]["partial"]["message"]
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(message.contains("as many as it allows"), "{message}");
+                assert!(text(result).starts_with("Partial result."), "{response}");
+            }
+            Some(other) => panic!("unexpected reason {other}: {response}"),
+        }
+    }
+    assert_eq!((whole, busy), (2, 9));
+    assert!(started.elapsed() < budget.inline, "{:?}", started.elapsed());
+    assert_eq!(full_calls(&stub), 3, "nobody started a fourth meanwhile");
+}
+
+/// When the server is busy, a client that declared tasks gets exactly what
+/// a client without them gets.
+#[tokio::test(start_paused = true)]
+async fn declaring_tasks_never_makes_the_answer_worse() {
+    let stub = Arc::new(StubAdvisor::new());
+    stub.stall_full_analysis(Duration::from_secs(600));
+    let base = server(&stub)
+        .with_task_limits(TaskLimits {
+            total: 1,
+            ..TaskLimits::default()
+        })
+        .with_limits(Limits {
+            analyses: 1,
+            ..Limits::default()
+        });
+    let other = base.with_identity(Identity::single_user(testing::other_user()));
+    let mut owner = tasks_client(base);
+    let mut with_tasks = tasks_client(other.clone());
+    let mut without = Wire::basic(other);
+    start_task(&mut owner).await;
+
+    let started = tokio::time::Instant::now();
+    let declared = with_tasks.tool("get_taste_profile", full()).await;
+    let waited = started.elapsed();
+    let plain = without.tool("get_taste_profile", full()).await;
+    for result in [&declared, &plain] {
+        assert_eq!(result["resultType"], "complete", "{result}");
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(
+            result["structuredContent"]["partial"]["reason"], "busy",
+            "{result}"
+        );
+    }
+    assert_eq!(declared, plain);
+    let budget = AnalysisBudget::default();
+    assert!(
+        waited >= budget.queue && waited < budget.queue + budget.fallback,
+        "it queued briefly, within the deadline of a call: {waited:?}"
+    );
+    assert_eq!(full_calls(&stub), 1, "the busy server took on no more work");
+
+    // A user whose own full analysis is running does not get a second one
+    // on another connection: they are told to wait for the first.
+    let shared = server(&stub);
+    let mut first = Wire::basic(shared.clone());
+    let mut second = Wire::basic(shared);
+    let running = first
+        .send(
+            "tools/call",
+            json!({ "name": "get_taste_profile", "arguments": full() }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = full_calls(&stub);
+    let result = second.tool("get_taste_profile", full()).await;
+    let partial = &result["structuredContent"]["partial"];
+    assert_eq!(partial["reason"], "busy", "{result}");
+    assert!(
+        partial["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("already running for this user")),
+        "{result}"
+    );
+    assert_eq!(full_calls(&stub), before);
+    let first_result = first.response(running).await;
+    assert_eq!(
+        first_result["result"]["structuredContent"]["partial"]["reason"], "time_budget",
+        "{first_result}"
+    );
+}
+
+/// A request timeout shorter than the analysis budget shortens the analysis.
+/// It never turns the quick profile the call falls back to into a timeout
+/// error.
+#[tokio::test(start_paused = true)]
+async fn a_short_tool_deadline_still_ends_in_the_quick_profile() {
+    let stub = Arc::new(StubAdvisor::new());
+    stub.stall_full_analysis(Duration::from_secs(3_600));
+    // `--request-timeout 30` leaves a tool call 27 seconds.
+    let deadline = Duration::from_secs(27);
+    let mut wire = Wire::basic(server(&stub).tool_timeout(deadline));
+    let started = tokio::time::Instant::now();
+    let result = wire.tool("get_taste_profile", full()).await;
+    assert!(started.elapsed() < deadline, "{:?}", started.elapsed());
+    assert_ne!(result["isError"], true, "{result}");
+    assert!(result["structuredContent"]["likes"].is_array(), "{result}");
+    let partial = &result["structuredContent"]["partial"];
+    assert_eq!(partial["reason"], "time_budget", "{result}");
+    // The message speaks of the time that was really allowed.
+    assert!(
+        partial["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("within 15 seconds")),
+        "{result}"
+    );
+
+    // Even a deadline of a few seconds leaves room for the fallback.
+    let mut hurried = Wire::basic(server(&stub).tool_timeout(Duration::from_secs(6)));
+    let result = hurried.tool("get_taste_profile", full()).await;
+    assert_ne!(result["isError"], true, "{result}");
+    assert_eq!(
+        result["structuredContent"]["partial"]["reason"], "time_budget",
+        "{result}"
     );
 }
 

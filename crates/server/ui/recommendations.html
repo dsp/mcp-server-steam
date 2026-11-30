@@ -154,13 +154,18 @@ const hours = (n) => new Intl.NumberFormat(undefined, { minimumFractionDigits: 1
 const words = (value) => String(value ?? '').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
 const say = (text) => { live.textContent = text; };
 
-// Money arrives as integer hundredths plus an ISO 4217 code. Falls back to "19.99 EUR" when Intl rejects the code.
+// A label from a table keyed by a value from a tool result. Own keys only: "constructor" is not a label.
+const pick = (table, key) => (typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : undefined);
+
+// Money arrives as integer hundredths plus an ISO 4217 code. Anything but three capital letters is not
+// a currency; a code Intl does not know is shown as "19.99 EUR".
 function money(cents, currency) {
   const amount = (Number(cents) || 0) / 100;
+  if (!/^[A-Z]{3}$/.test(currency)) return `${amount.toFixed(2)} (currency unknown)`;
   try {
     return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(amount);
   } catch {
-    return `${amount.toFixed(2)} ${clean(currency, 8)}`.trim();
+    return `${amount.toFixed(2)} ${currency}`;
   }
 }
 
@@ -173,11 +178,70 @@ function when(value) {
   return h('time', { datetime: date.toISOString().slice(0, 10), text });
 }
 
-// Text derived from tool results that leaves the view (chat messages, memory text):
-// no control or bidi characters, single spaces, bounded length.
-function clean(text, max = 120) {
-  const plain = String(text ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ');
-  return Array.from(plain.replace(/\s+/g, ' ').trim()).slice(0, max).join('');
+// Text from tool results or from the user that leaves the view: chat messages, model context, labels.
+// A port of `sanitize` in src/render.rs; tests/sanitize-vectors.json holds the two to each other.
+// The result is one line with nothing invisible in it, and it holds no double quote of any kind
+// (each becomes '), so text this file puts between double quotes ends at its closing quote. A heading
+// marker at the start, a separator dot next to a space and the bracket of a memory tag are taken out.
+// The character sets of render.rs, as hexadecimal code points and ranges.
+const within = (set) => {
+  const ranges = set.split(' ').map((range) => range.split('-').map((point) => parseInt(point, 16)));
+  return (c) => { const p = c.codePointAt(0); return ranges.some(([from, to = from]) => p >= from && p <= to); };
+};
+const isInvisible = within('AD 34F 61C 115F-1160 17B4-17B5 180B-180F 200B-200F 202A-202E 2060-206F 3164 FE00-FE0F FEFF FFA0'
+  + ' FFF0-FFFB 1BCA0-1BCA3 1D173-1D17A E000-F8FF E0000-E0FFF F0000-10FFFF');
+const isQuote = within('22 AB BB 2BA 2DD 2EE 2F6 5F4 2018-201F 2033-2034 2036-2037 2039-203A 2057 275B-275E 2E02-2E05 2E09-2E0A'
+  + ' 2E0C-2E0D 2E1C-2E1D 2E20-2E21 2E42 3003 301D-301F FF02 1F676-1F678');
+const isSeparatorDot = within('B7 387 16EB 2022 2027 2219 22C5 2E31 2E33 30FB A78F FF65 10101');
+const isPictograph = within('2190-21FF 2300-23FF 2600-27BF 2B00-2BFF 1F000-1FAFF');
+const isAscii = (c) => c.codePointAt(0) < 0x80;
+const isLetter = (c) => /\p{Alphabetic}/u.test(c);
+const isLoneSurrogate = (c) => c.length === 1 && c >= '\uD800' && c <= '\uDFFF';
+// Zero-width joiners stay between characters whose shape they change: letters outside ASCII and pictographs.
+const joins = (c) => c !== undefined && !isAscii(c) && !isInvisible(c) && (isLetter(c) || isPictograph(c));
+const JOINER = '\u200D', NON_JOINER = '\u200C', EMOJI_STYLE = '\uFE0F';
+
+function sanitize(text, max = 120) {
+  const chars = Array.from(String(text ?? '')).filter((c) => !isLoneSurrogate(c));
+  const out = [];
+  let space = false;
+  let cut = false;
+  for (let i = 0; i < chars.length; i += 1) {
+    let c = chars[i];
+    const before = space ? undefined : out[out.length - 1]; // the character this one would touch
+    if (c === JOINER || c === NON_JOINER) {
+      if (!((joins(before) || before === EMOJI_STYLE) && joins(chars[i + 1]))) continue;
+    } else if (c === EMOJI_STYLE) {
+      if (before === undefined || isAscii(before) || isLetter(before) || isInvisible(before)) continue;
+    } else if (isInvisible(c)) {
+      continue;
+    } else if (/[\p{Cc}\p{White_Space}]/u.test(c)) {
+      space = out.length > 0;
+      continue;
+    } else if (isQuote(c)) {
+      c = "'";
+    }
+    if (out.length + (space ? 1 : 0) >= max) { cut = true; break; }
+    if (space) out.push(' ');
+    space = false;
+    out.push(c);
+  }
+  for (;;) { // "# x", "## x", "# # x": heading markers followed by a space or by nothing
+    let marks = 0;
+    while (out[marks] === '#') marks += 1;
+    if (!marks || (marks < out.length && out[marks] !== ' ')) break;
+    out.splice(0, marks + 1);
+  }
+  const spaced = (c) => c === undefined || c === ' ';
+  for (let i = 0; i < out.length; i += 1) {
+    if (isSeparatorDot(out[i]) && (spaced(out[i - 1]) || spaced(out[i + 1]))) out[i] = '-';
+    if (out[i] === '[' || out[i] === '\uFF3B') {
+      let at = i + 1;
+      while (out[at] === ' ') at += 1;
+      if (out.slice(at, at + 6).join('').replace(/[A-Z]/g, (letter) => letter.toLowerCase()) === 'memory') out[i] = '(';
+    }
+  }
+  return out.join('') + (cut ? '\u2026' : '');
 }
 
 const textOf = (result) => list(result && result.content)
@@ -422,19 +486,27 @@ function reviewText(game) {
 // shared:game-js end
 
 const SOURCES = { backlog: 'Backlog', wishlist: 'Wishlist', store: 'Store', similar: 'Similar' };
-const dismissed = new Map(); // app id -> cleaned name
+const dismissed = new Map(); // app id -> how the game is named to the model
+
+// What the model and the chat are told about a game. The app id is the reference. The name comes from
+// the store, so it is only ever given sanitised and between double quotes, which it cannot close.
+const NAME_CHARS = 80;
+const reference = (appId, gameName) => {
+  const named = sanitize(gameName, NAME_CHARS);
+  return `Steam app ${appId}` + (named ? ` ("${named}")` : '');
+};
 
 function tellModel() {
-  const names = [...dismissed.values()].map((name) => `"${name}"`).join(', ');
-  bridge.updateContext(names
-    ? `In the recommendations view the user marked these games as not interested (saved as memories): ${names}.`
+  const games = [...dismissed.values()].join(', ');
+  bridge.updateContext(games
+    ? `In the recommendations view the user marked these games as not interested (saved as memories): ${games}.`
     : 'In the recommendations view the user has no games marked as not interested.');
 }
 
 function card(rec) {
   const game = rec.game;
-  const appId = Number(game.app_id) || 0;
-  const name = clean(game.name) || `app ${appId}`;
+  const appId = Math.trunc(Number(game.app_id)) || 0;
+  const name = sanitize(game.name) || `app ${appId}`;
   const msg = h('p', { class: 'msg', role: 'alert' });
   const report = (text) => { msg.textContent = text; };
   let memoryId = null;
@@ -451,19 +523,20 @@ function card(rec) {
     gone.hidden = !isDismissed;
     dismiss.dataset.needs = isDismissed ? 'none' : 'tool:save_memory';
     undo.dataset.needs = isDismissed && memoryId ? 'tool:delete_memory' : 'none';
-    if (isDismissed) dismissed.set(appId, name); else dismissed.delete(appId);
+    if (isDismissed) dismissed.set(appId, reference(appId, game.name)); else dismissed.delete(appId);
     report('');
     syncControls();
     tellModel();
   };
 
   act(tell, async () => {
-    await bridge.sendMessage(`Should I buy "${name}" (Steam app ${appId})? Give me buy advice.`);
+    await bridge.sendMessage(`Should I buy ${reference(appId, game.name)}? Give me buy advice.`);
     report('');
   });
   act(dismiss, async () => {
+    // The rule names the game by app id and the server resolves the name; none of it goes into the text.
     const saved = await bridge.callTool('save_memory', {
-      text: `Not interested in ${name}`,
+      text: 'Not interested (marked in the recommendations view)',
       rule: { type: 'game_feedback', game: String(appId), verdict: 'not_interested' },
     });
     const data = saved.structuredContent || {};
@@ -492,7 +565,7 @@ function card(rec) {
   const art = artwork(game);
   const body = h('div', { class: 'body' },
     h('div', { class: 'title' },
-      h('div', {}, h('p', { class: 'label', text: SOURCES[rec.source] || words(rec.source) }), h('h2', { text: game.name })),
+      h('div', {}, h('p', { class: 'label', text: pick(SOURCES, rec.source) || words(rec.source) }), h('h2', { text: game.name })),
       h('p', { class: 'score' }, h('b', { text: String(Number(rec.score) || 0) }), h('small', { text: 'match' }))),
     h('div', {}, priceTag(game), h('p', { class: 'muted small', text: reviewText(game) })),
     chips('Status', badges, 'ok'),
@@ -512,11 +585,19 @@ function fold(title, items) {
   return items.length && h('details', {}, h('summary', { text: `${title} (${count(items.length)})` }), h('ul', {}, items));
 }
 
-function coverageLine(coverage) {
+// A large library is judged by its most played games, by design: that is said plainly, and nothing is
+// called incomplete unless the result says that data could not be loaded (`degraded`).
+function coverageLine(data) {
+  const coverage = data.coverage;
   if (!coverage || !coverage.played_games) return 'No play history was available, so results are not personalised.';
   const share = Math.round((Number(coverage.hours_covered) || 0) * 100);
-  return `Based on ${count(coverage.games_with_metadata)} of ${plural(coverage.played_games, 'played game', 'played games')} (${share}% of your playtime).`
-    + (coverage.complete ? '' : ' The analysis was cut short; asking again gives a fuller picture.');
+  const covered = Number(coverage.games_with_metadata) || 0;
+  const played = plural(coverage.played_games, 'played game', 'played games');
+  const sampled = !coverage.complete && covered < Number(coverage.played_games);
+  if (sampled && data.degraded === true) {
+    return `Based on ${count(covered)} of ${played} (${share}% of your playtime). Data for the rest could not be loaded.`;
+  }
+  return `Based on ${sampled ? `your ${count(covered)} most-played` : count(covered)} of ${played} (${share}% of your playtime).`;
 }
 
 function render(data) {
@@ -530,7 +611,7 @@ function render(data) {
       fold('Filtered out', list(data.excluded).map((x) => h('li', {}, h('b', { text: x.name }), ' — ', String(x.reason)))),
       fold('Your notes', list(data.notes).map((note) => h('li', { text: note.text }))),
       fold('Caveats', list(data.caveats).map((text) => h('li', { text }))),
-      h('p', { class: 'muted small', text: coverageLine(data.coverage) })));
+      h('p', { class: 'muted small', text: coverageLine(data) })));
 }
 
 startView('steam-recommendations', 'Finding games for you…', (data) => Array.isArray(data.items), render);

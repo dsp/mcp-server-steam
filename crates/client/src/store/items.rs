@@ -14,8 +14,10 @@ use steam_mcp_core::model::{
     AppKind, DeckCompat, Platforms, Price, Release, ReviewSummary, StoreApp,
 };
 
+use super::Availability;
 use crate::de;
 use crate::region::Locale;
+use crate::text;
 
 /// How many community tags to ask for per app. Twenty is what the store
 /// page itself shows and is plenty for similarity.
@@ -64,6 +66,13 @@ pub(super) struct StoreItem {
     name: Option<String>,
     #[serde(default, rename = "type", deserialize_with = "de::opt_u64")]
     kind: Option<u64>,
+    /// Whether the page is shown in the requested country.
+    #[serde(default, deserialize_with = "de::opt_bool")]
+    visible: Option<bool>,
+    /// The app exists but is not offered in the requested country. The
+    /// spelling is Steam's.
+    #[serde(default, deserialize_with = "de::bool_or_false")]
+    unvailable_for_country_restriction: bool,
     #[serde(default, deserialize_with = "de::bool_or_false")]
     is_free: bool,
     #[serde(default, deserialize_with = "de::bool_or_false")]
@@ -213,7 +222,20 @@ impl StoreItem {
     /// where 1 is OK; unknown ids come back as a bare entry with another
     /// code and no name.
     pub(super) fn is_usable(&self) -> bool {
-        self.success.unwrap_or(1) == 1 && self.name.as_deref().is_some_and(|name| !name.is_empty())
+        self.success.unwrap_or(1) == 1
+            && self
+                .name
+                .as_deref()
+                .is_some_and(|name| !text::name(name).is_empty())
+    }
+
+    /// What the entry says about the app in the requested country. Kept
+    /// next to the page because the page model has no place for it yet.
+    pub(super) fn availability(&self) -> Availability {
+        Availability {
+            visible: self.visible,
+            restricted_in_country: self.unvailable_for_country_restriction,
+        }
     }
 
     pub(super) fn has_price(&self) -> bool {
@@ -243,7 +265,7 @@ impl StoreItem {
             Some(info) => (
                 names(info.developers),
                 names(info.publishers),
-                info.short_description.filter(|text| !text.is_empty()),
+                text::clean_opt(info.short_description, text::MAX_DESCRIPTION_CHARS),
             ),
             None => (Vec::new(), Vec::new(), None),
         };
@@ -251,7 +273,7 @@ impl StoreItem {
 
         StoreApp {
             app_id,
-            name: self.name.unwrap_or_default(),
+            name: text::name(&self.name.unwrap_or_default()),
             kind: match self.kind.unwrap_or(0) {
                 0 => AppKind::Game,
                 1 => AppKind::Demo,
@@ -330,19 +352,18 @@ impl StoreItem {
         } else {
             weighted.into_iter().map(|(id, _)| id).collect()
         };
-        ordered
-            .into_iter()
-            .filter_map(|id| names.get(&id).cloned())
-            .collect()
+        text::labels(
+            ordered.into_iter().filter_map(|id| names.get(&id).cloned()),
+            text::MAX_TAGS_PER_APP,
+        )
     }
 }
 
 fn names(creators: Vec<Creator>) -> Vec<String> {
-    creators
-        .into_iter()
-        .filter_map(|creator| creator.name)
-        .filter(|name| !name.is_empty())
-        .collect()
+    text::labels(
+        creators.into_iter().filter_map(|creator| creator.name),
+        text::MAX_LIST_ITEMS,
+    )
 }
 
 fn price(option: &PurchaseOption, currency: &str) -> Option<Price> {
@@ -374,7 +395,7 @@ fn review_summary(summary: WireReviewSummary) -> Option<ReviewSummary> {
     Some(ReviewSummary {
         positive,
         negative: total - positive,
-        label: summary.review_score_label.filter(|label| !label.is_empty()),
+        label: text::clean_opt(summary.review_score_label, text::MAX_LABEL_CHARS),
     })
 }
 
@@ -397,9 +418,10 @@ fn utc_date(unix_seconds: i64) -> Option<String> {
 fn header_image(assets: &Assets) -> Option<String> {
     let format = assets.asset_url_format.as_deref()?;
     let header = assets.header.as_deref().filter(|name| !name.is_empty())?;
-    format
+    let url = format
         .contains("${FILENAME}")
-        .then(|| format!("{ASSET_BASE}{}", format.replace("${FILENAME}", header)))
+        .then(|| format!("{ASSET_BASE}{}", format.replace("${FILENAME}", header)));
+    text::https_url(url)
 }
 
 /// English names for the store's feature category ids.

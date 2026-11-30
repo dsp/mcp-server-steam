@@ -22,10 +22,33 @@
 //! - **Achievements.** Steam does say so here: HTTP 403 with
 //!   `"Profile is not public"` in the body.
 //!
+//! Resolving that ambiguity costs extra requests (the library probe, the
+//! summary). Their answers ("this library is hidden", "this account
+//! exists") are remembered per account for a minute, in process memory
+//! only, so that a private profile costs those requests once and not on
+//! every tool call.
+//!
 //! None of these response shapes could be checked against the live service
 //! when this was written; `examples/live_smoke.rs` exists to confirm them.
+//!
+//! # Telling failures apart
+//!
+//! A lookup that found nothing is `Ok(None)` (or [`Error::NotFound`] for
+//! an account id); it never comes back as an error that could also mean
+//! an outage. The errors mean:
+//!
+//! | Error | Meaning |
+//! |---|---|
+//! | [`Error::Upstream`] with `status: None` | Steam was not reached at all: no network, DNS, a timeout ([`crate::http::unreachable`]) |
+//! | [`Error::Upstream`] with a status | Steam answered with a failure or with something unusable |
+//! | [`Error::RateLimited`] | Steam said 429, or this server's own queue was too long ([`crate::http::throttled_by_own_queue`]) |
+//! | [`Error::Unauthorized`] | Steam rejected the API key |
+//! | [`Error::NotConfigured`] | there is no API key |
+//! | [`Error::InvalidInput`] | the argument can never work |
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -35,23 +58,74 @@ use steam_mcp_core::model::{
 };
 use steam_mcp_core::ports::PlayerData;
 use steam_mcp_core::{AppId, Error, Result, SteamId};
+use tokio::time::Instant;
 
 use crate::de;
 use crate::http::{ApiKey, Reply, Request, Upstream};
+use crate::text;
 
 /// Valve documents this header as an alternative to the `key` query
 /// parameter. It is used for every Web API call so the key never becomes
 /// part of a URL.
 pub(crate) const KEY_HEADER: &str = "x-webapi-key";
 
+/// How long "the library is hidden / visible" and "the account exists"
+/// are remembered per account.
+const PRIVACY_MEMO_TTL: Duration = Duration::from_secs(60);
+
+/// Accounts remembered at once; when full, the memo starts over.
+const PRIVACY_MEMO_CAPACITY: usize = 4_096;
+
+/// A small per-account memo with a fixed lifetime, in process memory.
+struct Memo<V>(Mutex<HashMap<SteamId, (V, Instant)>>);
+
+impl<V: Copy> Memo<V> {
+    fn new() -> Self {
+        Memo(Mutex::new(HashMap::new()))
+    }
+
+    fn get(&self, user: SteamId) -> Option<V> {
+        let entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        entries
+            .get(&user)
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(value, _)| *value)
+    }
+
+    fn put(&self, user: SteamId, value: V) {
+        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries.len() >= PRIVACY_MEMO_CAPACITY && !entries.contains_key(&user) {
+            let now = Instant::now();
+            entries.retain(|_, (_, until)| now < *until);
+            if entries.len() >= PRIVACY_MEMO_CAPACITY {
+                entries.clear();
+            }
+        }
+        entries.insert(user, (value, Instant::now() + PRIVACY_MEMO_TTL));
+    }
+}
+
 /// [`PlayerData`] backed by the Steam Web API.
 ///
 /// Every method fails with [`Error::NotConfigured`] when no API key was
 /// given: the per-account methods all require one.
-#[derive(Debug)]
 pub struct SteamWebApi {
     api: Arc<Upstream>,
     key: Option<ApiKey>,
+    /// Whether the account's game details were visible when last asked.
+    library_visible: Memo<bool>,
+    /// Whether the id belonged to an account when last asked.
+    account_exists: Memo<bool>,
+}
+
+impl std::fmt::Debug for SteamWebApi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The memos hold account ids, which are personal: not printed.
+        f.debug_struct("SteamWebApi")
+            .field("api", &self.api)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Deserialize)]
@@ -130,7 +204,8 @@ impl WireGame {
             // the id is more useful downstream than an empty string.
             name: self
                 .name
-                .filter(|name| !name.trim().is_empty())
+                .map(|name| text::name(&name))
+                .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| format!("App {app_id}")),
             playtime_minutes: minutes(self.playtime_forever),
             playtime_2weeks_minutes: minutes(self.playtime_2weeks),
@@ -195,7 +270,12 @@ impl SteamWebApi {
     /// `api` must point at the Web API host and should be shared with
     /// [`crate::SteamStore`], which uses the same host and so the same quota.
     pub fn new(api: Arc<Upstream>, key: Option<ApiKey>) -> Self {
-        SteamWebApi { api, key }
+        SteamWebApi {
+            api,
+            key,
+            library_visible: Memo::new(),
+            account_exists: Memo::new(),
+        }
     }
 
     fn get(&self, path: &str) -> Result<Request> {
@@ -225,11 +305,15 @@ impl SteamWebApi {
             .find(|player| player.steamid == Some(user.as_u64()))
             .map(|player| PlayerSummary {
                 steam_id: user,
-                persona_name: player.personaname.unwrap_or_default(),
-                profile_url: player
-                    .profileurl
+                persona_name: text::name(&player.personaname.unwrap_or_default()),
+                // Built here rather than taken from the answer: it is
+                // shown as a link, and the id is all it depends on.
+                profile_url: text::https_url(player.profileurl)
+                    .filter(|url| url.starts_with("https://steamcommunity.com/"))
                     .unwrap_or_else(|| format!("https://steamcommunity.com/profiles/{user}/")),
-                avatar_url: player.avatarfull.or(player.avatarmedium).or(player.avatar),
+                avatar_url: text::https_url(player.avatarfull)
+                    .or_else(|| text::https_url(player.avatarmedium))
+                    .or_else(|| text::https_url(player.avatar)),
                 visibility: match player.communityvisibilitystate {
                     Some(3) => ProfileVisibility::Public,
                     Some(2) => ProfileVisibility::FriendsOnly,
@@ -237,7 +321,7 @@ impl SteamWebApi {
                     _ => ProfileVisibility::Unknown,
                 },
                 created_at: player.timecreated.filter(|at| *at > 0),
-                country: player.loccountrycode.filter(|code| !code.is_empty()),
+                country: text::country_code(player.loccountrycode),
             }))
     }
 
@@ -260,7 +344,34 @@ impl SteamWebApi {
     /// Whether this key may see the account's game details at all; see the
     /// module documentation for why the library is the probe.
     async fn game_details_visible(&self, user: SteamId) -> Result<bool> {
-        Ok(self.owned(user, false).await?.is_visible())
+        if let Some(visible) = self.library_visible.get(user) {
+            return Ok(visible);
+        }
+        let visible = self.owned(user, false).await?.is_visible();
+        self.library_visible.put(user, visible);
+        Ok(visible)
+    }
+
+    /// Why a hidden library is hidden: the account's choice, or there is
+    /// no such account. A failed summary lookup must not mask the answer
+    /// we already have, so it reads as "private".
+    async fn hidden_library_error(&self, user: SteamId) -> Error {
+        let exists = match self.account_exists.get(user) {
+            Some(exists) => exists,
+            None => match self.summary(user).await {
+                Ok(found) => {
+                    let exists = found.is_some();
+                    self.account_exists.put(user, exists);
+                    exists
+                }
+                Err(_) => true,
+            },
+        };
+        if exists {
+            Error::PrivateProfile
+        } else {
+            Error::NotFound(format!("Steam account {user}"))
+        }
     }
 
     /// Resolves an empty answer for a list that shares the library's privacy
@@ -291,13 +402,10 @@ impl PlayerData for SteamWebApi {
 
     async fn owned_games(&self, user: SteamId) -> Result<Vec<OwnedGame>> {
         let list = self.owned(user, true).await?;
+        self.library_visible.put(user, list.is_visible());
         if !list.is_visible() {
-            // Hidden, unless the id does not belong to any account. A failed
-            // summary lookup must not mask the answer we already have.
-            return Err(match self.summary(user).await {
-                Ok(None) => Error::NotFound(format!("Steam account {user}")),
-                Ok(Some(_)) | Err(_) => Error::PrivateProfile,
-            });
+            // Hidden, unless the id does not belong to any account.
+            return Err(self.hidden_library_error(user).await);
         }
         Ok(list
             .games
@@ -394,6 +502,10 @@ impl PlayerData for SteamWebApi {
         }))
     }
 
+    /// `Ok(None)` means Steam answered that no profile has this name. Every
+    /// error means the question was not answered (see the module
+    /// documentation for which is which); in particular an unreachable
+    /// Steam is [`Error::Upstream`] with `status: None`, never `Ok(None)`.
     async fn resolve_vanity(&self, name: &str) -> Result<Option<SteamId>> {
         let name = name.trim();
         // Steam wants only the last path segment of a profile URL. Catching

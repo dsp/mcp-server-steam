@@ -9,9 +9,10 @@ use steam_mcp_core::memory::{
     MemoryPatch, MemorySource, NewMemory, RecommendationLogEntry, RecommendationOutcome, Sentiment,
 };
 use steam_mcp_core::ports::MemoryStore;
-use steam_mcp_core::testing::{FixedClock, InMemoryMemoryStore};
+use steam_mcp_core::testing::FixedClock;
 use steam_mcp_storage::SqliteMemoryStore;
 
+use crate::reference_memory::ReferenceMemoryStore;
 use crate::support::{
     T0, alice, assert_invalid_input, bob, budget_rule, clock, every_rule, everything, in_memory_db,
     matching, note, run_against_both, taste, taste_rule, with_rule,
@@ -31,7 +32,7 @@ impl Fixture {
 
     fn reference() -> Self {
         let clock = clock();
-        let store = Box::new(InMemoryMemoryStore::new(clock.clone()));
+        let store = Box::new(ReferenceMemoryStore::new(clock.clone()));
         Fixture { clock, store }
     }
 }
@@ -55,6 +56,13 @@ run_against_both!(Fixture:
     every_rule_variant_round_trips,
     users_cannot_see_or_touch_each_others_memories,
     recommendation_log_is_newest_first_and_per_user,
+    a_lasting_memory_replaces_a_lasting_one,
+    a_temporary_memory_shadows_a_lasting_one_and_never_removes_it,
+    a_lasting_memory_replaces_lasting_and_temporary_ones,
+    a_temporary_memory_replaces_only_temporary_ones_it_outlasts,
+    temporary_notes_shadow_lasting_notes,
+    update_may_not_create_a_second_lasting_memory_on_a_subject,
+    lapsed_memories_do_not_count_toward_the_limit,
 );
 
 async fn list_all(store: &dyn MemoryStore) -> Vec<Memory> {
@@ -851,4 +859,370 @@ async fn recommendation_log_is_newest_first_and_per_user(
             .len(),
         2
     );
+}
+
+fn until(mut new: NewMemory, expires_at: i64) -> NewMemory {
+    new.expires_at = Some(expires_at);
+    new
+}
+
+async fn active(store: &dyn MemoryStore) -> Vec<Memory> {
+    store
+        .list(alice(), &MemoryFilter::default())
+        .await
+        .expect("list")
+}
+
+async fn a_lasting_memory_replaces_a_lasting_one(store: &dyn MemoryStore, clock: &FixedClock) {
+    let old = store
+        .save(alice(), with_rule("at most 20", budget_rule(2_000)))
+        .await
+        .expect("save")
+        .memory;
+    clock.advance(5);
+    let new = store
+        .save(alice(), with_rule("at most 40", budget_rule(4_000)))
+        .await
+        .expect("save");
+    assert_eq!(new.replaced, Some(old));
+    assert_eq!(list_all(store).await, [new.memory]);
+}
+
+/// "No more than 10 this week" must not erase "never more than 20": the
+/// weekly rule is stored next to the lasting one, and the lasting one
+/// counts again once the week is over.
+async fn a_temporary_memory_shadows_a_lasting_one_and_never_removes_it(
+    store: &dyn MemoryStore,
+    clock: &FixedClock,
+) {
+    let lasting = store
+        .save(alice(), with_rule("never more than 20", budget_rule(2_000)))
+        .await
+        .expect("save")
+        .memory;
+    clock.advance(5);
+    let weekly = store
+        .save(
+            alice(),
+            until(with_rule("10 this week", budget_rule(1_000)), T0 + 1_000),
+        )
+        .await
+        .expect("save");
+    assert_eq!(weekly.replaced, None, "nothing was removed");
+    assert_eq!(weekly.memory.created_at, T0 + 5);
+
+    // Both are stored; the temporary one is listed first while it is live.
+    assert_eq!(
+        active(store).await,
+        [weekly.memory.clone(), lasting.clone()]
+    );
+    assert_eq!(
+        store.get(alice(), &lasting.id).await.expect("get"),
+        Some(lasting.clone())
+    );
+
+    // After the week the lasting rule is the only one that counts.
+    clock.set(T0 + 1_000);
+    assert_eq!(active(store).await, std::slice::from_ref(&lasting));
+    assert_eq!(list_all(store).await.len(), 2);
+
+    // A second temporary rule after the first has lapsed replaces the
+    // lapsed one, still without touching the lasting rule.
+    let next = store
+        .save(
+            alice(),
+            until(with_rule("15 this week", budget_rule(1_500)), T0 + 2_000),
+        )
+        .await
+        .expect("save");
+    assert_eq!(next.replaced, Some(weekly.memory));
+    assert_eq!(active(store).await, [next.memory, lasting]);
+}
+
+async fn a_lasting_memory_replaces_lasting_and_temporary_ones(
+    store: &dyn MemoryStore,
+    clock: &FixedClock,
+) {
+    let lasting = store
+        .save(alice(), taste("Horror", Sentiment::Avoid))
+        .await
+        .expect("save")
+        .memory;
+    clock.advance(5);
+    store
+        .save(alice(), until(taste("horror", Sentiment::Like), T0 + 1_000))
+        .await
+        .expect("save");
+    store
+        .save(alice(), taste("Puzzle", Sentiment::Love))
+        .await
+        .expect("save");
+    assert_eq!(list_all(store).await.len(), 3);
+
+    clock.advance(5);
+    let settled = store
+        .save(alice(), taste("Horror", Sentiment::Love))
+        .await
+        .expect("save");
+    // Both older memories on the subject are gone; the lasting one is the
+    // one reported, and its creation time is kept.
+    assert_eq!(settled.replaced, Some(lasting));
+    assert_eq!(settled.memory.created_at, T0);
+    let all = list_all(store).await;
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], settled.memory);
+
+    // With only a temporary memory on the subject, that one is replaced.
+    let passing = store
+        .save(alice(), until(taste("Racing", Sentiment::Like), T0 + 1_000))
+        .await
+        .expect("save")
+        .memory;
+    let lasting = store
+        .save(alice(), taste("Racing", Sentiment::Dislike))
+        .await
+        .expect("save");
+    assert_eq!(lasting.replaced, Some(passing));
+    assert_eq!(lasting.memory.expires_at, None);
+    assert_eq!(list_all(store).await.len(), 3);
+}
+
+async fn a_temporary_memory_replaces_only_temporary_ones_it_outlasts(
+    store: &dyn MemoryStore,
+    clock: &FixedClock,
+) {
+    let week = store
+        .save(
+            alice(),
+            until(with_rule("10 this week", budget_rule(1_000)), T0 + 700),
+        )
+        .await
+        .expect("save")
+        .memory;
+
+    // The same subject for longer: the shorter rule is replaced.
+    clock.advance(5);
+    let month = store
+        .save(
+            alice(),
+            until(with_rule("30 this month", budget_rule(3_000)), T0 + 3_000),
+        )
+        .await
+        .expect("save");
+    assert_eq!(month.replaced, Some(week));
+    assert_eq!(month.memory.created_at, T0);
+    assert_eq!(list_all(store).await, std::slice::from_ref(&month.memory));
+
+    // A rule that ends sooner is stored next to the longer one, which
+    // counts again afterwards.
+    clock.advance(5);
+    let weekend = store
+        .save(
+            alice(),
+            until(with_rule("5 this weekend", budget_rule(500)), T0 + 200),
+        )
+        .await
+        .expect("save");
+    assert_eq!(weekend.replaced, None);
+    assert_eq!(
+        active(store).await,
+        [weekend.memory.clone(), month.memory.clone()]
+    );
+    clock.set(T0 + 200);
+    assert_eq!(active(store).await, std::slice::from_ref(&month.memory));
+
+    // The same expiry replaces.
+    let same = store
+        .save(
+            alice(),
+            until(with_rule("25 this month", budget_rule(2_500)), T0 + 3_000),
+        )
+        .await
+        .expect("save");
+    assert_eq!(same.replaced, Some(month.memory));
+    // The lapsed weekend rule went with it: it expires no later.
+    assert_eq!(list_all(store).await, [same.memory]);
+}
+
+async fn temporary_notes_shadow_lasting_notes(store: &dyn MemoryStore, clock: &FixedClock) {
+    let lasting = store
+        .save(alice(), note("I play on the couch"))
+        .await
+        .expect("save")
+        .memory;
+    clock.advance(5);
+    let passing = store
+        .save(alice(), until(note("i play on the COUCH"), T0 + 100))
+        .await
+        .expect("save");
+    assert_eq!(passing.replaced, None);
+    assert_eq!(list_all(store).await.len(), 2);
+
+    clock.set(T0 + 100);
+    assert_eq!(active(store).await, std::slice::from_ref(&lasting));
+
+    let again = store
+        .save(alice(), note("I PLAY ON THE COUCH"))
+        .await
+        .expect("save");
+    assert_eq!(again.replaced, Some(lasting));
+    assert_eq!(list_all(store).await, [again.memory]);
+}
+
+async fn update_may_not_create_a_second_lasting_memory_on_a_subject(
+    store: &dyn MemoryStore,
+    clock: &FixedClock,
+) {
+    let lasting = store
+        .save(alice(), with_rule("never more than 20", budget_rule(2_000)))
+        .await
+        .expect("save")
+        .memory;
+    let weekly = store
+        .save(
+            alice(),
+            until(with_rule("10 this week", budget_rule(1_000)), T0 + 1_000),
+        )
+        .await
+        .expect("save")
+        .memory;
+    clock.advance(5);
+
+    // Renewing or changing the temporary rule is fine: it stays temporary.
+    let renewed = store
+        .update(
+            alice(),
+            &weekly.id,
+            MemoryPatch {
+                text: Some("12 this week".to_owned()),
+                rule: Some(Some(budget_rule(1_200))),
+                expires_at: Some(Some(T0 + 2_000)),
+            },
+        )
+        .await
+        .expect("update")
+        .expect("exists");
+    assert_eq!(renewed.expires_at, Some(T0 + 2_000));
+
+    // Making it lasting would leave two lasting rules on one subject.
+    assert_invalid_input(
+        store
+            .update(
+                alice(),
+                &weekly.id,
+                MemoryPatch {
+                    expires_at: Some(None),
+                    ..MemoryPatch::default()
+                },
+            )
+            .await,
+    );
+    // So would pointing another lasting memory at the subject.
+    let other = store
+        .save(alice(), taste("Horror", Sentiment::Avoid))
+        .await
+        .expect("save")
+        .memory;
+    assert_invalid_input(
+        store
+            .update(
+                alice(),
+                &other.id,
+                MemoryPatch {
+                    rule: Some(Some(budget_rule(5_000))),
+                    ..MemoryPatch::default()
+                },
+            )
+            .await,
+    );
+    // A temporary memory may move onto a subject that has a lasting one.
+    let moved = store
+        .update(
+            alice(),
+            &other.id,
+            MemoryPatch {
+                rule: Some(Some(budget_rule(5_000))),
+                expires_at: Some(Some(T0 + 500)),
+                ..MemoryPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+        .expect("exists");
+    assert_eq!(moved.rule, Some(budget_rule(5_000)));
+
+    // The lasting rule may itself become temporary, and then the other
+    // may become lasting.
+    store
+        .update(
+            alice(),
+            &lasting.id,
+            MemoryPatch {
+                expires_at: Some(Some(T0 + 50)),
+                ..MemoryPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+        .expect("exists");
+    let promoted = store
+        .update(
+            alice(),
+            &weekly.id,
+            MemoryPatch {
+                expires_at: Some(None),
+                ..MemoryPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+        .expect("exists");
+    assert_eq!(promoted.expires_at, None);
+    assert_eq!(list_all(store).await.len(), 3);
+}
+
+/// Memories past their expiry stay for a while so that they can be shown
+/// and renewed, but they must not lock a user out of saving new ones.
+async fn lapsed_memories_do_not_count_toward_the_limit(
+    store: &dyn MemoryStore,
+    clock: &FixedClock,
+) {
+    let kept = store
+        .save(alice(), note("lasting"))
+        .await
+        .expect("save")
+        .memory;
+    for i in 0..MAX_MEMORIES_PER_USER - 1 {
+        store
+            .save(alice(), until(note(&format!("this week {i}")), T0 + 100))
+            .await
+            .expect("save below the limit");
+    }
+    // Full while they are live.
+    assert_invalid_input(store.save(alice(), note("one too many")).await);
+    assert_eq!(list_all(store).await.len(), MAX_MEMORIES_PER_USER);
+
+    clock.set(T0 + 100);
+    assert_eq!(active(store).await, std::slice::from_ref(&kept));
+    let saved = store
+        .save(alice(), note("after the week"))
+        .await
+        .expect("lapsed memories do not block a save")
+        .memory;
+    // The lapsed ones made room rather than piling up beyond the limit.
+    let all = list_all(store).await;
+    assert!(all.len() <= MAX_MEMORIES_PER_USER, "{}", all.len());
+    assert_eq!(active(store).await, [saved, kept]);
+
+    // The limit still holds for memories that count.
+    for i in 0..MAX_MEMORIES_PER_USER - 2 {
+        store
+            .save(alice(), note(&format!("lasting {i}")))
+            .await
+            .expect("save below the limit");
+    }
+    assert_invalid_input(store.save(alice(), note("one too many")).await);
+    assert_eq!(list_all(store).await.len(), MAX_MEMORIES_PER_USER);
+    // Another user is not affected by any of this.
+    store.save(bob(), note("mine")).await.expect("other user");
 }

@@ -26,12 +26,15 @@ mod itad;
 pub mod openid;
 mod region;
 mod store;
+mod text;
 mod web_api;
 
-pub use cache::{CacheTtls, CachedCatalog, CachedPlayerData, CachedPriceHistory};
-pub use clients::{BaseUrls, SteamClients, SteamClientsBuilder};
+pub use cache::{
+    CacheTtls, CachedApp, CachedCatalog, CachedPlayerData, CachedPriceHistory, CatalogLookup,
+};
+pub use clients::{BaseUrls, RateLimits, SteamClients, SteamClientsBuilder};
 pub use http::{ApiKey, HttpConfig, RateLimit, RetryPolicy, Upstream};
 pub use itad::IsThereAnyDeal;
-pub use store::SteamStore;
+pub use store::{AppLookup, AppPage, AppSource, Availability, SteamStore};
 pub use url::Url;
 pub use web_api::SteamWebApi;

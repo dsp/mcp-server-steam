@@ -17,12 +17,18 @@ use tokio::sync::Mutex;
 
 use crate::de;
 use crate::http::{ApiKey, Request, Upstream};
+use crate::text;
 use crate::web_api::KEY_HEADER;
 
 pub(crate) type TagNames = HashMap<u32, String>;
 
 /// Cache namespace; the suffix changes whenever the stored format does.
-const NAMESPACE: &str = "steam.tags.v1";
+/// `v2`: names are cleaned and the dictionary is bounded before storing.
+const NAMESPACE: &str = "steam.tags.v2";
+
+/// Most tags kept per language. Steam has a few hundred; the bound keeps
+/// a misbehaving answer from filling memory and the cache.
+const MAX_TAGS: usize = 4_000;
 
 /// How long a stale dictionary is reused before the upstream is asked
 /// again, so an outage is not hammered by every catalog request.
@@ -109,7 +115,9 @@ impl TagDirectory {
         if let Some(cache) = &self.persistent {
             match cache.get(NAMESPACE, language).await {
                 Ok(Some(entry)) => {
-                    if let Ok(names) = serde_json::from_str::<TagNames>(&entry.value) {
+                    if let Ok(names) = serde_json::from_str::<TagNames>(&entry.value)
+                        && names.len() <= MAX_TAGS
+                    {
                         let names = Arc::new(names);
                         if entry.is_fresh(now) {
                             memo.insert(
@@ -212,7 +220,13 @@ impl TagDirectory {
         };
         Ok(tags
             .into_iter()
-            .filter_map(|tag| Some((tag.tagid?, tag.name.filter(|name| !name.is_empty())?)))
+            .filter_map(|tag| {
+                Some((
+                    tag.tagid?,
+                    text::clean_opt(tag.name, text::MAX_LABEL_CHARS)?,
+                ))
+            })
+            .take(MAX_TAGS)
             .collect())
     }
 }

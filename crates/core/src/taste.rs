@@ -644,6 +644,10 @@ pub struct TasteModel {
     covered_minutes: u64,
 }
 
+/// How a list of games opens the caveat that says it could not be ranked
+/// by taste. The sentence goes on with what the ranking used instead.
+pub const NO_TASTE: &str = "Play history is unavailable or too small to infer taste";
+
 impl TasteModel {
     /// Builds the model.
     ///

@@ -59,7 +59,7 @@ use crate::quality::{popularity, quality};
 use crate::recommend::{
     MAX_EXCLUSIONS, applied_memories, deal_depth, discount_sentence, notes, review_share,
 };
-use crate::taste::{FitScore, TasteModel};
+use crate::taste::{FitScore, NO_TASTE, TasteModel};
 use crate::text::{self, count, percent};
 
 /// Most deals or wishlist entries one call returns.
@@ -165,10 +165,9 @@ pub fn deals(input: &DealInput<'_>) -> DealSet {
     } = offers(input);
     let limit = input.request.limit.clamp(1, MAX_DEALS);
     if !input.taste.is_usable() {
-        caveats.push(
-            "Play history is unavailable or too small to infer taste; deals are ranked by discount, review quality and popularity."
-                .to_owned(),
-        );
+        caveats.push(format!(
+            "{NO_TASTE}; deals are ranked by discount, review quality and popularity."
+        ));
     } else if input.taste.is_narrow() {
         caveats.push(
             "Nearly all of your play time is in one or two games, so the taste profile is narrow."

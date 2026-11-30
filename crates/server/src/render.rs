@@ -706,6 +706,11 @@ fn stats_line(stats: &LibraryStats) -> String {
 fn coverage_text(coverage: &Coverage, data_missing: bool) -> String {
     let playtime = share(coverage.hours_covered);
     let (covered, played) = (coverage.games_with_metadata, coverage.played_games);
+    // Nothing was played, or nothing is known to have been (a private
+    // library, a server without an API key): "0 of 0 games" says less.
+    if played == 0 {
+        return "no play history to go on".to_owned();
+    }
     match (&coverage.sampled, data_missing) {
         (Some(sample), false) => format!(
             "based on your {} most-played of {} played games ({} of playtime)",
@@ -1083,6 +1088,10 @@ pub fn game_report(report: &GameReport) -> String {
                 text.push_str(&format!(", last played {}", date(at)));
             }
             you.push(text);
+        }
+        // No library to look in is not the same as not owning the game.
+        None if report.library_unknown => {
+            you.push("ownership unknown, the library could not be read".to_owned());
         }
         None => you.push("does not own it".to_owned()),
     }
@@ -1962,6 +1971,20 @@ Played before that, then dropped:
             coverage_text(&coverage(150, 0.92, true, None), false),
             "based on 150 of 198 played games (92% of playtime)"
         );
+        // No play history at all is said in words, not as "0 of 0".
+        let nothing = Coverage {
+            played_games: 0,
+            games_with_metadata: 0,
+            hours_covered: 0.0,
+            complete: true,
+            sampled: None,
+        };
+        for data_missing in [false, true] {
+            assert_eq!(
+                coverage_text(&nothing, data_missing),
+                "no play history to go on"
+            );
+        }
     }
 
     #[test]
@@ -2050,6 +2073,24 @@ Similar games waiting in the backlog: \"Curse of the Dead Gods\" (app 1123770), 
 Caveats:
 - Price history covers authorized shops only."
         );
+    }
+
+    /// A library that could not be read (no API key, a private profile)
+    /// is never rendered as "does not own it".
+    #[test]
+    fn an_unknown_library_is_not_rendered_as_not_owning_the_game() {
+        let mut report = fixtures::game_report();
+        report.game.owned = None;
+        report.achievements = None;
+        let known = game_report(&report);
+        assert!(known.contains("\nUser: does not own it\n"), "{known}");
+        report.library_unknown = true;
+        let unknown = game_report(&report);
+        assert!(
+            unknown.contains("\nUser: ownership unknown, the library could not be read\n"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("does not own"), "{unknown}");
     }
 
     #[test]

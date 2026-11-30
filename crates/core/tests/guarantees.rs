@@ -18,7 +18,7 @@ use common::{
     DAY, FARM, QUIET, SOULS, Script, World, factor, names, player, priced, reviewed,
     store_app_named,
 };
-use steam_mcp_core::advisor::{Advisor, NoProgress};
+use steam_mcp_core::advisor::{Advisor, AnalysisDepth, NoProgress};
 use steam_mcp_core::memory::{
     GameVerdict, Memory, MemoryFilter, MemoryId, MemoryPatch, MemorySource, NewMemory,
     PlatformRequirement, RecommendationLogEntry, RecommendationOutcome, Rule, SavedMemory,
@@ -29,7 +29,8 @@ use steam_mcp_core::model::{
     ReviewSummary, SearchHit, UnixSeconds, WishlistItem,
 };
 use steam_mcp_core::output::{
-    Confidence, DealRequest, Direction, RecommendRequest, RecommendationSource, Signal, Verdict,
+    Confidence, DealRequest, Direction, LibraryQuery, RecommendRequest, RecommendationSource,
+    Signal, Verdict,
 };
 use steam_mcp_core::ports::{Catalog, CatalogAnswer, MemoryStore, PlayerData};
 use steam_mcp_core::sales::{SaleWindow, Season, outlook};
@@ -1161,49 +1162,337 @@ async fn a_library_that_failed_to_load_is_not_an_empty_library() {
     assert_plain_words(&owned_game.missing);
 }
 
-/// A server without a Web API key never has a library to load. That is a
-/// way to run the server, not an outage: the store-based answers are
-/// given, and say that ownership is unknown.
-#[tokio::test]
-async fn a_server_without_a_key_still_answers_from_the_store() {
-    fn no_key() -> Error {
-        Error::NotConfigured("no Steam Web API key is configured".to_owned())
-    }
-    let mut script = Script::souls_fan()
-        .store(priced(store_app(10, "Store Souls", SOULS), 3999, 50))
-        .exists(priced(store_app(50, "Ember", SOULS), 3999, 50));
-    script.featured.specials.push(AppId(50));
+// ---------------------------------------------------------------------------
+// A server without a Steam Web API key
+// ---------------------------------------------------------------------------
+
+/// What every account lookup answers on a server without a key.
+fn no_key() -> Error {
+    Error::no_steam_api_key()
+}
+
+/// The sentence a list of store games carries on a server without a key.
+const NO_KEY_LIST: &str = "No Steam Web API key is set (STEAM_API_KEY), so your library is unknown: games you own are not filtered out and nothing is ranked by your play history.";
+
+/// A world whose Steam account cannot be read for want of a key. The
+/// script's library and wishlist exist on Steam all the same: the server
+/// just cannot see them.
+fn keyless(script: Script) -> World {
+    keyless_with(script, false).0
+}
+
+fn keyless_with(script: Script, featured_down: bool) -> (World, Arc<WatchedCatalog>) {
     let outage = Outage {
         library: Some(no_key),
+        summary: Some(no_key),
         wishlist: Some(no_key),
+        featured_down,
         ..Outage::default()
     };
-    let (world, _) = world_with(script, outage);
-    let advisor = &world.advisor;
+    world_with(script, outage)
+}
 
-    let request = RecommendRequest {
+fn from_store() -> RecommendRequest {
+    RecommendRequest {
         sources: vec![RecommendationSource::Store],
         ..RecommendRequest::default()
+    }
+}
+
+fn store_deals() -> DealRequest {
+    DealRequest {
+        include_wishlist: false,
+        ..DealRequest::default()
+    }
+}
+
+/// A server without a Web API key never has a library to load. That is a
+/// way to run the server, not an outage: the store-based answers are
+/// given, and one sentence that names the setting says what they lack.
+#[tokio::test]
+async fn a_server_without_a_key_still_answers_from_the_store() {
+    // "Souls 1" is owned and "Wished Souls" is on the wishlist; neither
+    // can be known here.
+    let mut script = Script::souls_fan()
+        .store(priced(store_app(10, "Store Souls", SOULS), 3999, 50))
+        .wish(priced(store_app(30, "Wished Souls", SOULS), 3999, 50))
+        .special(priced(store_app(50, "Ember", SOULS), 3999, 50));
+    script.featured.top_sellers.push(AppId(1));
+    let world = keyless(script);
+    let advisor = &world.advisor;
+
+    // The store alone: the answer, and the one sentence.
+    let set = world.recommend(&from_store()).await;
+    assert!(names(&set).contains(&"Store Souls"), "{:?}", names(&set));
+    assert_eq!(set.caveats, [NO_KEY_LIST]);
+    assert!(
+        set.degraded,
+        "an answer that cannot filter owned games is partial"
+    );
+    // The owned game is offered like any other, and not called owned.
+    let owned = set.items.iter().find(|item| item.game.app_id == AppId(1));
+    assert!(owned.is_some_and(|item| item.game.owned.is_none()));
+    assert!(
+        set.items
+            .iter()
+            .all(|item| item.source == RecommendationSource::Store && !item.game.on_wishlist)
+    );
+    assert_eq!(set.coverage.played_games, 0);
+
+    let deals = advisor.deals(player(), &store_deals()).await.unwrap();
+    assert!(!deals.items.is_empty());
+    assert_eq!(deals.caveats, [NO_KEY_LIST]);
+    assert!(deals.degraded);
+    assert!(deals.items.iter().all(|deal| deal.taste_score.is_none()));
+
+    // Every source: the store answers, and the sources that need the key
+    // say so without failing the call.
+    let world = keyless(
+        Script::souls_fan()
+            .store(priced(store_app(10, "Store Souls", SOULS), 3999, 50))
+            .wish(priced(store_app(30, "Wished Souls", SOULS), 3999, 50)),
+    );
+    let set = world.recommend(&RecommendRequest::default()).await;
+    assert_eq!(names(&set), ["Store Souls"]);
+    assert_eq!(
+        set.caveats,
+        [
+            NO_KEY_LIST,
+            "The backlog and the wishlist need that key, so only store games are included."
+        ]
+    );
+    assert!(set.degraded);
+    let one = RecommendRequest {
+        sources: vec![RecommendationSource::Store, RecommendationSource::Wishlist],
+        allow_repeats: true,
+        ..RecommendRequest::default()
     };
-    let set = advisor
-        .recommend(player(), &request, &NoProgress)
-        .await
-        .expect("recommendations from the store");
-    assert!(!set.items.is_empty(), "{:?}", set.caveats);
-    let deals = advisor
+    assert_eq!(
+        world.recommend(&one).await.caveats,
+        [
+            NO_KEY_LIST,
+            "The wishlist needs that key, so only store games are included."
+        ]
+    );
+    let deals = world
+        .advisor
         .deals(player(), &DealRequest::default())
         .await
-        .expect("deals from the store");
-    assert!(!deals.items.is_empty(), "{:?}", deals.caveats);
-    for caveats in [&set.caveats, &deals.caveats] {
+        .unwrap();
+    assert_eq!(deals.items.len(), 1);
+    assert_eq!(
+        deals.caveats,
+        [
+            NO_KEY_LIST,
+            "The wishlist needs that key, so only store games are included."
+        ]
+    );
+    assert!(deals.degraded);
+    assert_plain_words(&deals.caveats);
+}
+
+/// Memories live on this server, not on Steam, so their rules apply with
+/// or without a key.
+#[tokio::test]
+async fn without_a_key_saved_rules_still_apply_to_store_answers() {
+    let world = keyless(
+        Script::newcomer()
+            .special(priced(store_app(10, "Cheap Souls", SOULS), 1999, 50))
+            .special(priced(store_app(11, "Dear Souls", SOULS), 9999, 50))
+            .special(priced(store_app(12, "Shallow Souls", SOULS), 1999, 10))
+            .special(priced(store_app(13, "Cheap Farm", FARM), 1999, 50)),
+    );
+    world.remember("at most 20 dollars", budget(2000)).await;
+    world
+        .remember("only from 40% off", Rule::MinDiscount { percent: 40 })
+        .await;
+    world
+        .remember("no farming", taste("Farming Sim", Sentiment::Avoid))
+        .await;
+
+    let set = world.recommend(&from_store()).await;
+    assert_eq!(names(&set), ["Cheap Souls"], "{:#?}", set.excluded);
+    assert_eq!(set.caveats, [NO_KEY_LIST]);
+    let deals = world.advisor.deals(player(), &store_deals()).await.unwrap();
+    let offered: Vec<&str> = deals.items.iter().map(|d| d.game.name.as_str()).collect();
+    assert_eq!(offered, ["Cheap Souls"], "{:#?}", deals.excluded);
+}
+
+/// A request that only the account could answer is an error that says
+/// what is missing; it is never an empty list.
+#[tokio::test]
+async fn without_a_key_a_request_for_account_data_alone_is_an_error() {
+    let world = keyless(
+        Script::souls_fan()
+            .backlog(store_app(20, "Backlog Souls", SOULS))
+            .wish(priced(store_app(30, "Wished Souls", SOULS), 3999, 50))
+            .store(priced(store_app(10, "Store Souls", SOULS), 3999, 50)),
+    );
+    let advisor = &world.advisor;
+    for sources in [
+        vec![RecommendationSource::Backlog],
+        vec![RecommendationSource::Wishlist],
+        vec![
+            RecommendationSource::Backlog,
+            RecommendationSource::Wishlist,
+        ],
+    ] {
+        let request = RecommendRequest {
+            sources: sources.clone(),
+            ..RecommendRequest::default()
+        };
+        let set = advisor.recommend(player(), &request, &NoProgress).await;
         assert!(
-            caveats
-                .iter()
-                .any(|c| c.contains("which games you own") && c.contains("not configured")),
-            "{caveats:?}"
+            matches!(set, Err(Error::NotConfigured(_))),
+            "{sources:?}: {set:?}"
         );
-        assert_plain_words(caveats);
     }
+    // Games like one the caller names come from the same sources.
+    let similar = RecommendRequest {
+        sources: vec![RecommendationSource::Backlog],
+        similar_to: vec![AppId(10)],
+        ..RecommendRequest::default()
+    };
+    let set = advisor.recommend(player(), &similar, &NoProgress).await;
+    assert!(matches!(set, Err(Error::NotConfigured(_))), "{set:?}");
+    let similar = RecommendRequest {
+        sources: vec![RecommendationSource::Similar],
+        similar_to: vec![AppId(1)],
+        ..RecommendRequest::default()
+    };
+    let set = world.recommend(&similar).await;
+    assert_eq!(names(&set), ["Store Souls"]);
+
+    let wishlist_only = DealRequest {
+        include_store: false,
+        ..DealRequest::default()
+    };
+    let deals = advisor.deals(player(), &wishlist_only).await;
+    assert!(matches!(deals, Err(Error::NotConfigured(_))), "{deals:?}");
+
+    let view = advisor.wishlist(player(), 10).await;
+    assert!(matches!(view, Err(Error::NotConfigured(_))), "{view:?}");
+    let profile = advisor.profile(player()).await;
+    assert!(
+        matches!(profile, Err(Error::NotConfigured(_))),
+        "{profile:?}"
+    );
+    let library = advisor.library(player(), &LibraryQuery::default()).await;
+    assert!(
+        matches!(library, Err(Error::NotConfigured(_))),
+        "{library:?}"
+    );
+    let recent = advisor.recent_activity(player()).await;
+    assert!(matches!(recent, Err(Error::NotConfigured(_))), "{recent:?}");
+    let taste = advisor
+        .taste_profile(player(), AnalysisDepth::Quick, &NoProgress)
+        .await;
+    assert!(matches!(taste, Err(Error::NotConfigured(_))), "{taste:?}");
+}
+
+/// The store is the one source a keyless server has. When it is down the
+/// answer is the outage, which passes, and not the missing key, which
+/// does not.
+#[tokio::test]
+async fn without_a_key_a_store_outage_is_reported_as_the_outage() {
+    let script = Script::souls_fan().store(priced(store_app(10, "Store Souls", SOULS), 3999, 50));
+    let (world, _) = keyless_with(script, true);
+    let advisor = &world.advisor;
+    for request in [RecommendRequest::default(), from_store()] {
+        let set = advisor.recommend(player(), &request, &NoProgress).await;
+        assert!(matches!(set, Err(Error::Upstream { .. })), "{set:?}");
+    }
+    for request in [DealRequest::default(), store_deals()] {
+        let deals = advisor.deals(player(), &request).await;
+        assert!(matches!(deals, Err(Error::Upstream { .. })), "{deals:?}");
+    }
+}
+
+/// Everything the store showed was shown before: that is an empty answer
+/// with its reason, not a complaint about the key.
+#[tokio::test]
+async fn without_a_key_an_exhausted_store_is_an_empty_answer_not_an_error() {
+    let world =
+        keyless(Script::souls_fan().store(priced(store_app(10, "Store Souls", SOULS), 3999, 50)));
+    let first = world.recommend(&RecommendRequest::default()).await;
+    assert_eq!(names(&first), ["Store Souls"]);
+    let second = world.recommend(&RecommendRequest::default()).await;
+    assert!(second.items.is_empty());
+    assert!(
+        second.caveats.iter().any(|c| c.contains("allow_repeats")),
+        "{:?}",
+        second.caveats
+    );
+}
+
+/// Buy advice and game reports answer from the store, reviews and price
+/// history, and say that ownership and taste are unknown. They never
+/// claim the user does not own the game.
+#[tokio::test]
+async fn without_a_key_advice_marks_ownership_and_taste_as_missing() {
+    let world = keyless(
+        Script::souls_fan()
+            .exists(reviewed(
+                priced(store_app(50, "Ember", SOULS), 3999, 50),
+                9_500,
+                500,
+            ))
+            .low(50, 1999),
+    );
+    let advisor = &world.advisor;
+
+    let set = advisor
+        .buy_advice(player(), &[AppId(50), AppId(1)])
+        .await
+        .unwrap();
+    assert!(set.unanswered.is_empty());
+    let advice = &set.advice[0];
+    assert_eq!(
+        advice.missing,
+        [
+            "Ownership could not be checked: no Steam Web API key is set (STEAM_API_KEY), so you may already own this game.",
+            "Play history: no Steam Web API key is set (STEAM_API_KEY), so the taste fit could not be judged.",
+        ]
+    );
+    assert!(advice.taste.is_none());
+    assert!(advice.confidence < Confidence::High);
+    // The store, the reviews and the price history are all used.
+    assert_eq!(factor(advice, Signal::Reviews).direction, Direction::For);
+    factor(advice, Signal::Price);
+    assert!(advice.price_history.is_some());
+    // The owned game is advised on like any other.
+    let owned_game = &set.advice[1];
+    assert_ne!(owned_game.verdict, Verdict::AlreadyOwned);
+    assert!(owned_game.game.owned.is_none());
+    assert!(owned_game.missing[0].contains("you may already own this game"));
+
+    let report = advisor.game(player(), AppId(1)).await.unwrap();
+    assert!(report.library_unknown);
+    assert!(report.game.owned.is_none());
+    assert!(report.taste.is_none());
+    assert!(report.achievements.is_none());
+    assert_eq!(
+        report.caveats,
+        [
+            "No Steam Web API key is set (STEAM_API_KEY), so your library is unknown: whether you own this game and how it fits your taste cannot be said.",
+            "Price history is unavailable: the price tracker has no record of this game.",
+        ]
+    );
+
+    let hits = advisor.search_games(player(), "Ember", 5).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].owned.is_none() && !hits[0].on_wishlist);
+}
+
+/// With the library readable, a report does not call it unknown.
+#[tokio::test]
+async fn a_readable_library_is_not_called_unknown() {
+    let world = Script::souls_fan().start();
+    let report = world.advisor.game(player(), AppId(1)).await.unwrap();
+    assert!(!report.library_unknown);
+    assert!(report.game.owned.is_some());
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json.get("library_unknown").is_none(), "omitted when false");
 }
 
 #[tokio::test]

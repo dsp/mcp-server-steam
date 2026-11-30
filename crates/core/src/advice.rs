@@ -170,9 +170,16 @@ pub enum LibraryAccess {
     Available,
     /// Steam hides the library from us.
     Private,
+    /// The server has no Steam Web API key, so no library can be read.
+    NoKey,
     /// The lookup failed for another reason.
     Unavailable,
 }
+
+/// Why nothing about the account is known on a server without a Steam
+/// Web API key, as the answers word it. It names the setting, so the
+/// reader knows what to change.
+pub const NO_KEY: &str = "no Steam Web API key is set (STEAM_API_KEY)";
 
 /// Everything the advice needs, fetched beforehand.
 #[derive(Debug, Clone)]
@@ -331,6 +338,7 @@ impl<'a> Weighing<'a> {
         let why = match self.input.library {
             LibraryAccess::Available => return,
             LibraryAccess::Private => "your Steam library is private",
+            LibraryAccess::NoKey => NO_KEY,
             LibraryAccess::Unavailable => "the Steam library could not be loaded",
         };
         self.missing.push(format!(
@@ -636,20 +644,22 @@ impl<'a> Weighing<'a> {
     /// How well the game matches what the user plays.
     fn taste_fit(&mut self) -> Fit {
         if !self.input.taste.is_usable() {
-            self.missing.push(
-                match self.input.library {
-                    LibraryAccess::Private => {
-                        "Play history: your Steam library is private, so the taste fit could not be judged."
-                    }
-                    LibraryAccess::Unavailable => {
-                        "Play history: the Steam library could not be loaded, so the taste fit could not be judged."
-                    }
-                    LibraryAccess::Available => {
-                        "Play history: too few played games to judge the taste fit."
-                    }
+            self.missing.push(match self.input.library {
+                LibraryAccess::Private => {
+                    "Play history: your Steam library is private, so the taste fit could not be judged."
+                        .to_owned()
                 }
-                .to_owned(),
-            );
+                LibraryAccess::NoKey => {
+                    format!("Play history: {NO_KEY}, so the taste fit could not be judged.")
+                }
+                LibraryAccess::Unavailable => {
+                    "Play history: the Steam library could not be loaded, so the taste fit could not be judged."
+                        .to_owned()
+                }
+                LibraryAccess::Available => {
+                    "Play history: too few played games to judge the taste fit.".to_owned()
+                }
+            });
             return Fit::Unknown;
         }
         if !self.fit.known {
@@ -1686,6 +1696,24 @@ mod tests {
         let full_price = Case::stranger().advise(&souls(0));
         assert_eq!(full_price.verdict, Verdict::Consider);
         assert_eq!(full_price.confidence, Confidence::Low);
+    }
+
+    #[test]
+    fn without_a_key_the_advice_names_the_setting_that_is_missing() {
+        let mut case = Case::stranger().low(1999);
+        case.library = LibraryAccess::NoKey;
+        let advice = case.advise(&souls(50));
+        assert_eq!(advice.verdict, Verdict::Consider);
+        assert_eq!(advice.confidence, Confidence::Low);
+        assert_eq!(
+            advice.missing,
+            [
+                "Ownership could not be checked: no Steam Web API key is set (STEAM_API_KEY), so you may already own this game.",
+                "Play history: no Steam Web API key is set (STEAM_API_KEY), so the taste fit could not be judged."
+            ]
+        );
+        assert!(advice.game.owned.is_none());
+        assert!(advice.taste.is_none());
     }
 
     #[test]

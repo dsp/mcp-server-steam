@@ -16,7 +16,9 @@ scenario('stdio: the server introduces itself through server/discover', async (w
 
   assert.equal(client.getProtocolEra(), 'modern');
   assert.equal(client.getNegotiatedProtocolVersion(), MODERN);
-  assert.deepEqual(client.getDiscoverResult().supportedVersions, [MODERN], 'only the stateless revision by default');
+  const supported = client.getDiscoverResult().supportedVersions;
+  assert.equal(supported.at(-1), MODERN, 'the stateless revision is the newest one served');
+  assert.ok(supported.includes('2025-11-25'), 'older revisions are served by default');
 
   const info = client.getServerVersion();
   assert.equal(info.name, 'mcp-server-steam');

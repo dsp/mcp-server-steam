@@ -4,6 +4,7 @@
 //! secrets to itself while doing it. Serving itself is covered by the
 //! protocol, HTTP and end-to-end tests.
 
+use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 const USER: &str = "76561197960287930";
@@ -30,6 +31,35 @@ fn run(args: &[&str], env: &[(&str, &str)]) -> Output {
         .expect("the binary runs")
 }
 
+/// Like [`run`], with `input` on stdin, which is then closed.
+fn run_with_input(args: &[&str], env: &[(&str, &str)], input: &str) -> Output {
+    let data_dir = tempfile::tempdir().expect("a temporary directory");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-server-steam"))
+        .args(args)
+        .env_clear()
+        .envs(env.iter().copied())
+        .env("STEAM_MCP_DATA_DIR", data_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(input.as_bytes())
+        .expect("the binary reads its input");
+    child.wait_with_output().expect("the binary ends")
+}
+
+/// What a client of an older MCP revision sends first.
+const INITIALIZE: &str = concat!(
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","#,
+    r#""capabilities":{},"clientInfo":{"name":"older-client","version":"1.0"}}}"#,
+    "\n"
+);
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -53,8 +83,9 @@ fn help_is_the_documentation() {
         "[env: STEAM_LANGUAGE",
         "[env: STEAM_MCP_DATA_DIR",
         "[env: LOG_LEVEL",
-        "--legacy-protocol",
-        "[env: MCP_LEGACY_PROTOCOL",
+        "--strict-protocol",
+        "[env: MCP_STRICT_PROTOCOL",
+        "unless --strict-protocol is given",
         "STEAM_API_KEY",
         "ITAD_API_KEY",
         "MCP_AUTH_TOKENS",
@@ -262,7 +293,7 @@ fn configuration_errors_are_precise() {
 fn a_valid_stdio_configuration_serves_until_the_client_leaves() {
     let modes: [(Args, Env); 2] = [
         (&[], &[]),
-        (&["stdio", "--legacy-protocol"], &[("LOG_LEVEL", "debug")]),
+        (&["stdio", "--strict-protocol"], &[("LOG_LEVEL", "debug")]),
     ];
     for (args, extra) in modes {
         let mut env = vec![("STEAM_ID", USER), ("STEAM_API_KEY", STEAM_KEY)];
@@ -284,5 +315,60 @@ fn a_valid_stdio_configuration_serves_until_the_client_leaves() {
             !message.contains(STEAM_KEY),
             "secrets are not echoed:\n{message}"
         );
+    }
+}
+
+#[test]
+fn a_client_that_starts_with_initialize_is_served_by_default() {
+    let base = [("STEAM_ID", USER), ("STEAM_API_KEY", STEAM_KEY)];
+    // Also with the variable that used to switch this on: it is not read
+    // any more, and setting it must not stop the server.
+    let with_former_switch = [
+        ("STEAM_ID", USER),
+        ("STEAM_API_KEY", STEAM_KEY),
+        ("MCP_LEGACY_PROTOCOL", "1"),
+    ];
+    for env in [base.as_slice(), with_former_switch.as_slice()] {
+        let output = run_with_input(&[], env, INITIALIZE);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let answer: serde_json::Value =
+            serde_json::from_str(stdout(&output).trim()).expect("one JSON-RPC answer");
+        assert_eq!(answer["id"], 1, "{answer}");
+        assert_eq!(
+            answer["result"]["protocolVersion"], "2025-06-18",
+            "{answer}"
+        );
+        assert_eq!(
+            answer["result"]["serverInfo"]["name"], "mcp-server-steam",
+            "{answer}"
+        );
+    }
+}
+
+#[test]
+fn a_strict_server_says_why_it_refuses_an_older_client() {
+    let cases: [(Args, Env); 2] = [
+        (&["--strict-protocol"], &[]),
+        (&[], &[("MCP_STRICT_PROTOCOL", "1")]),
+    ];
+    for (args, extra) in cases {
+        let mut env = vec![("STEAM_ID", USER), ("STEAM_API_KEY", STEAM_KEY)];
+        env.extend_from_slice(extra);
+        let output = run_with_input(args, &env, INITIALIZE);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let answer: serde_json::Value =
+            serde_json::from_str(stdout(&output).trim()).expect("one JSON-RPC answer");
+        assert_eq!(answer["error"]["code"], -32022, "{answer}");
+        let message = stderr(&output);
+        for needle in [
+            "--strict-protocol (MCP_STRICT_PROTOCOL)",
+            "MCP 2026-07-28 only",
+            "Remove that option to accept older revisions",
+        ] {
+            assert!(
+                message.contains(needle),
+                "expected `{needle}` in:\n{message}"
+            );
+        }
     }
 }

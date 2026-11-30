@@ -1449,7 +1449,10 @@ async fn wire_results_carry_result_type_and_cache_hints() {
 
     let discover = wire.call("server/discover", json!({})).await;
     let result = &discover["result"];
-    assert_eq!(result["supportedVersions"], json!([MODERN]), "{discover}");
+    let versions = result["supportedVersions"]
+        .as_array()
+        .expect("supported versions");
+    assert_eq!(versions.last(), Some(&json!(MODERN)), "{discover}");
     // This revision moved the server's identity into the result's `_meta`.
     let server_info = &result["_meta"]["io.modelcontextprotocol/serverInfo"];
     assert_eq!(server_info["name"], "mcp-server-steam", "{discover}");
@@ -1641,8 +1644,16 @@ fn initialize(version: &str) -> Value {
 }
 
 #[tokio::test]
-async fn legacy_initialize_is_rejected_by_default() {
+async fn a_strict_server_rejects_legacy_initialize() {
     let stub = Arc::new(StubAdvisor::new());
+    let server = |stub: &Arc<StubAdvisor>| server(stub).accept_legacy_protocol(false);
+    let mut wire = Wire::start(server(&stub));
+    let discover = wire.call("server/discover", json!({})).await;
+    assert_eq!(
+        discover["result"]["supportedVersions"],
+        json!([MODERN]),
+        "{discover}"
+    );
     let mut wire = Wire::start(server(&stub));
     wire.send(&initialize("2025-06-18")).await;
     let response = wire.receive().await;
@@ -1656,8 +1667,12 @@ async fn legacy_initialize_is_rejected_by_default() {
     // The process ends with a hint the operator can act on.
     let error = wire.close().await.expect_err("the session never started");
     let message = format!("{error:#}");
-    assert!(message.contains("--legacy-protocol"), "{message}");
-    assert!(message.contains("MCP_LEGACY_PROTOCOL"), "{message}");
+    assert!(message.contains("--strict-protocol"), "{message}");
+    assert!(message.contains("MCP_STRICT_PROTOCOL"), "{message}");
+    assert!(
+        message.contains("Remove that option to accept older revisions"),
+        "{message}"
+    );
 
     // The rmcp client's legacy handshake fails the same way.
     let (client_io, _server) = spawn(server(&stub));
@@ -1684,9 +1699,11 @@ async fn legacy_initialize_is_rejected_by_default() {
 }
 
 #[tokio::test]
-async fn legacy_switch_accepts_older_clients() {
+async fn older_clients_are_accepted_by_default() {
     let stub = Arc::new(StubAdvisor::new());
-    let legacy = || server(&stub).accept_legacy_protocol(true);
+    // Nothing is switched on: a client that starts with `initialize` must
+    // find a working server.
+    let legacy = || server(&stub);
 
     let (client_io, _server) = spawn(legacy());
     let client = TestClient::default()

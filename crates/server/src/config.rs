@@ -115,8 +115,10 @@ pub const VERSION: &str = concat!(
     about = "Steam advisor MCP server: play history, buy advice and recommendations.",
     long_about = "Steam advisor MCP server: play history, buy advice and recommendations \
                   steered by the user's saved preferences.\n\nSpeaks MCP revision 2026-07-28 \
-                  over stdio (the default, one client per process) or stateless HTTP. Every \
-                  option can also be set through the environment variable shown next to it.",
+                  over stdio (the default, one client per process) or stateless HTTP. \
+                  Clients of older revisions, which start with `initialize`, are served \
+                  too unless --strict-protocol is given. Every option can also be set \
+                  through the environment variable shown next to it.",
     after_long_help = SECRETS_HELP
 )]
 pub struct Cli {
@@ -207,17 +209,18 @@ pub struct GlobalArgs {
     )]
     pub log_level: LogLevel,
 
-    /// Also accept MCP revisions before 2026-07-28 (clients that still send
-    /// `initialize`). Off by default; the server stays stateless either way.
+    /// Accept only MCP revision 2026-07-28. Without this option the older
+    /// revisions (clients that start with `initialize`) are accepted too;
+    /// the server stays stateless either way.
     #[arg(
         long,
-        env = "MCP_LEGACY_PROTOCOL",
+        env = "MCP_STRICT_PROTOCOL",
         hide_env_values = true,
         global = true,
         action = ArgAction::SetTrue,
         value_parser = FalseyValueParser::new()
     )]
-    pub legacy_protocol: bool,
+    pub strict_protocol: bool,
 }
 
 /// Options of the `http` transport.
@@ -556,7 +559,8 @@ pub struct Config {
     pub region_explicit: bool,
     pub data_dir: PathBuf,
     pub log_level: LogLevel,
-    /// Also accept MCP revisions before 2026-07-28.
+    /// Also accept MCP revisions before 2026-07-28. True unless
+    /// `--strict-protocol` (`MCP_STRICT_PROTOCOL`) is given.
     pub legacy_protocol: bool,
     pub transport: Transport,
 }
@@ -731,7 +735,7 @@ impl Config {
             region_explicit,
             data_dir,
             log_level: global.log_level,
-            legacy_protocol: global.legacy_protocol,
+            legacy_protocol: !global.strict_protocol,
             transport,
         })
     }
@@ -877,13 +881,27 @@ mod tests {
         assert_eq!(config.region, Region::default());
         assert_eq!(config.data_dir, PathBuf::from("/tmp/steam"));
         assert_eq!(config.log_level, LogLevel::Info);
-        assert!(!config.legacy_protocol);
+        assert!(
+            config.legacy_protocol,
+            "older revisions are served by default"
+        );
         assert!(config.steam_api_key.is_none());
 
         let explicit =
-            resolve(&["stdio", "--steam-id", USER, "--legacy-protocol"]).expect("config");
+            resolve(&["stdio", "--steam-id", USER, "--strict-protocol"]).expect("config");
         assert!(matches!(explicit.transport, Transport::Stdio));
-        assert!(explicit.legacy_protocol);
+        assert!(!explicit.legacy_protocol);
+    }
+
+    #[test]
+    fn the_former_legacy_switch_is_gone() {
+        // Older revisions are served without asking, so the option that
+        // used to ask for them does not exist. The variable of the same
+        // name is not read at all: a deployment that still sets it starts.
+        let parsed = Cli::try_parse_from(["mcp-server-steam", "--legacy-protocol"]);
+        assert!(parsed.is_err());
+        let parsed = Cli::try_parse_from(["mcp-server-steam", "http", "--strict-protocol"]);
+        assert!(parsed.expect("a global option").global.strict_protocol);
     }
 
     #[test]
@@ -1476,7 +1494,8 @@ mod tests {
             "STEAM_LANGUAGE",
             "STEAM_MCP_DATA_DIR",
             "LOG_LEVEL",
-            "MCP_LEGACY_PROTOCOL",
+            "MCP_STRICT_PROTOCOL",
+            "--strict-protocol",
             "MCP_AUTH_TOKENS",
             "stdio",
             "http",

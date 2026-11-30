@@ -244,8 +244,9 @@ fn build_router(
         // No sessions for anyone: legacy peers are served statelessly too.
         .with_legacy_session_mode(false)
         .with_json_response(true)
-        // Reject requests without protocol version metadata up front. Legacy
-        // clients never send it, so the check is off when they are welcome.
+        // Legacy clients never send protocol version metadata, so a request
+        // without it is refused up front only when they are not welcome
+        // (`--strict-protocol`).
         .with_stateless_protocol_metadata_required(!server.accepts_legacy_protocol())
         .with_allowed_hosts(allowed_hosts(config))
         .with_max_request_body_bytes(config.max_body_bytes)
@@ -549,7 +550,7 @@ pub async fn serve_on(
     tracing::info!(
         auth = config.auth.name(),
         public_url = config.public_url.as_ref().map(tracing::field::display),
-        legacy_protocol = server.accepts_legacy_protocol(),
+        strict_protocol = !server.accepts_legacy_protocol(),
         "MCP endpoint ready at http://{address}{MCP_PATH}"
     );
 

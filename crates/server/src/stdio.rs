@@ -163,9 +163,10 @@ where
             if error.code == ErrorCode::UNSUPPORTED_PROTOCOL_VERSION && !legacy =>
         {
             anyhow::bail!(
-                "the client asked for an MCP revision this server does not speak by default \
-                 ({}). Update the client to MCP 2026-07-28, or start the server with \
-                 --legacy-protocol (MCP_LEGACY_PROTOCOL=1) to accept older revisions",
+                "the client asked for an MCP revision this server was told not to accept \
+                 ({}). The server runs with --strict-protocol (MCP_STRICT_PROTOCOL), which \
+                 accepts MCP 2026-07-28 only. Remove that option to accept older revisions, \
+                 or update the client",
                 error.message
             );
         }

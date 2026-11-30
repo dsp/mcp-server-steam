@@ -139,7 +139,7 @@ impl SteamMcpServer {
             identity: services.identity,
             budget: AnalysisBudget::default(),
             tool_deadline: DEFAULT_TOOL_TIMEOUT,
-            legacy_protocol: false,
+            legacy_protocol: true,
         }
     }
 
@@ -187,12 +187,14 @@ impl SteamMcpServer {
         }
     }
 
-    /// Also accept the protocol revisions before 2026-07-28 that rmcp
-    /// speaks (with their `initialize` handshake).
+    /// Whether to also accept the protocol revisions before 2026-07-28
+    /// that rmcp speaks (with their `initialize` handshake).
     ///
-    /// Off by default: this server is written for the stateless 2026-07-28
-    /// revision. The switch is an escape hatch for clients that have not
-    /// moved yet. Legacy peers are still served without sessions.
+    /// On by default: most clients still start with `initialize`, and a
+    /// server that answers it with an error looks broken. This server is
+    /// written for the stateless 2026-07-28 revision all the same, and
+    /// legacy peers are served without sessions. Pass `false` to accept
+    /// 2026-07-28 only (`--strict-protocol`).
     pub fn accept_legacy_protocol(mut self, accept: bool) -> Self {
         self.legacy_protocol = accept;
         self

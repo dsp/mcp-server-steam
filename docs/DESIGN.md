@@ -61,14 +61,22 @@ The official Rust SDK (`rmcp` 3.12) implements 2026-07-28 natively, including th
 | Profile, library, recent play, achievements | Steam Web API (`ISteamUser`, `IPlayerService`, `ISteamUserStats`) | Needs an API key. Sees only what a stranger sees: the user's "Game details" must be public, or the key must belong to the user. |
 | Wishlist | `IWishlistService/GetWishlist` | |
 | Store metadata, price, discount end, tags, reviews, Deck rating | `IStoreBrowseService/GetItems` | Batched, so a thousand-game library is tens of requests. Primary source. |
-| Fallback metadata | `store.steampowered.com/api/appdetails` | Unofficial, about 200 requests per 5 minutes; used only for misses. |
+| Fallback metadata | `store.steampowered.com/api/appdetails` | Unofficial, about 200 requests per 5 minutes. Used only when a `GetItems` batch failed, and then for at most 10 games per call. Carries no tags, review summary or Deck rating. |
 | Search, featured lists, charts | `/api/storesearch`, `/api/featuredcategories`, `ISteamChartsService` | |
-| Price history, historic low | IsThereAnyDeal API | Optional; enabled by `ITAD_API_KEY`. Steam itself has no history. |
+| Price history, historic low | IsThereAnyDeal API | Optional; enabled by `ITAD_API_KEY`, which is sent in the `ITAD-API-Key` header, never in a URL. Steam itself has no history. |
 | Login | Steam OpenID 2.0 | Steam offers no OAuth to third parties. |
 
 Things deliberately not used: the dead `appreviews` store endpoint, HTML scraping, SteamSpy (unreliable), HowLongToBeat (no API). "Time to beat" is therefore out of scope until a dependable source exists.
 
-All store data is public and cached in SQLite (one hour for app data, which includes prices; stale entries are served if Steam is down). Per-user data is cached in process memory only, for five minutes, and never written to the shared cache.
+All store data is public and cached in SQLite. Per-user data is cached in process memory only and never written to the shared cache. How long each kind of data is kept is one struct, `CacheTtls` in `steam-mcp-client`, and its defaults are the reference: an hour for a store page (which includes the price) and for "the store has no page", five minutes for account data, a minute for "this profile is private".
+
+For every game it is asked about, the catalog gives one of three answers, and the engine keeps them apart everywhere:
+
+- **Found**: a page, with the time it was fetched. When the store cannot be asked, an expired page is still served for up to seven days, marked as an older copy. Its price is dropped once it is more than 24 hours old: a price that old is not a price.
+- **Missing**: the store answered and has no page (a delisted game, a wrong id). This is the only case that is ever "not found". It is remembered for an hour, so that the delisted games in an old library are not asked about again on every call.
+- **Unresolved**: the store could not be asked. Nothing is remembered and nothing is concluded; the game may well exist.
+
+A page also says whether the game can be bought: available, not sold in the user's country, or delisted. This comes from what Steam reports about the item (`visible`, `unvailable_for_country_restriction`, spelled as Steam spells it), not from the absence of a price. The catalog can also answer from the cache alone, without a request, which is what lets the engine rank what it already knows before deciding what to fetch.
 
 The Steam hosts were unreachable from the environment this was built in, so the Web API response shapes come from Valve's documentation rather than live calls. Parsers are tolerant, and `cargo run -p steam-mcp-client --example live_smoke` checks every endpoint against the real service with the owner's key.
 
@@ -121,13 +129,15 @@ Built from the played part of the library joined with store metadata, then adjus
 
 The model scores any store app from 0 to 100, names the liked and disliked traits behind the score, finds the most similar played games, and reports how much of the library it is based on (`coverage`). A fit resting on too few informative traits is flagged as thin and is not presented as a judgement. A history concentrated in one or two games, however many hours, is called narrow, not missing. A quick analysis covers the 150 most played games; a full one covers everything.
 
+`coverage` separates two things that look alike. A quick analysis of a large library is a sample by design: `coverage.sampled` says how many of the played games were analysed and what share of the playtime they hold, and the analysis is still `complete`. An analysis is incomplete (`complete: false`) only when something it needed was not there: store pages that could not be loaded, a time budget that ran out. Only that is reported as a partial result.
+
 ### Recommendations
 
 Candidates come from the backlog (owned, under two hours, not played in the last two weeks), the wishlist, the store's featured lists, or the pool ranked by similarity to named games. Only the sources a request uses are fetched.
 
-Store data costs one lookup per game and a request has a budget of them. Before the budget is applied, everything that could never be shown is removed from the pool with what is already in hand: games shown in the last three weeks, dismissed games, games the user rated, and games a memory refuses (these are still reported under `excluded`, from the memory alone). A backlog larger than its share of the budget is then covered in two parts. Up to half of the lookups go to games tried in the last ninety days and to games named like a series the user has played for ten hours or more. The rest of the backlog lies on a ring, each game at a position derived from its id; the day selects an arc of the ring. Asking on consecutive days walks through the whole backlog without repeats, a game leaving the backlog does not shift the others, and the result says how much was looked at and how many days a full pass takes.
+Store data costs one lookup per game and a request has a budget of them. Before the budget is applied, everything that could never be shown is removed from the pool with what is already in hand: games shown in the last three weeks, dismissed games, games the user rated, and games a memory refuses (these are still reported under `excluded`, from the memory alone). A backlog larger than its share of the budget is examined over several calls, and what one call learns the next one uses. First the whole backlog is ranked from the pages the cache already holds, of any age, which costs no request. Pages that are still fresh are used as they are. The lookups of the call then go, in this order, to the best-ranked games whose page has expired (at most half of the budget while unexamined games remain), to games that were never looked at, and to the oldest pages. Among the games never looked at, up to half of the picks are games tried in the last ninety days and games named like a series the user has played for ten hours or more; the others lie on a ring, each at a position derived from its id, and the day selects an arc of the ring, so that even a catalog that remembers nothing walks through the whole backlog on consecutive days. The result states how far the examination has got (`backlog: { examined, total }`, and in words: "412 of 1,154 backlog games have been examined so far; the rest will be examined over the next calls"). A backlog of 1,150 games is examined completely in five calls; from then on a call costs no lookups until pages expire.
 
-Candidates are filtered by hard memory rules, constraints and request filters, then scored: 0.70 taste fit, 0.30 review quality (Wilson lower bound) and 0.10 popularity when the taste model is usable, with request traits and similarity when the request names them. A discount adds up to 8 points and a wishlist entry up to 7; a rule that could not be checked costs 5. The list is picked for diversity (each pick loses up to 35 points for resembling one already picked) and every requested source with a reasonable candidate gets a slot. What was shown is logged so the next call does not repeat it; if the log cannot be written the answer is still returned, with a caveat.
+Candidates are filtered by hard memory rules, constraints and request filters, then scored: 0.70 taste fit, 0.30 review quality (Wilson lower bound) and 0.10 popularity when the taste model is usable, with request traits and similarity when the request names them. A discount adds up to 8 points and a wishlist entry up to 7; a rule that could not be checked costs 5. The list is picked for diversity (each pick loses up to 35 points for resembling one already picked) and every requested source with a reasonable candidate gets a slot. The list is returned in the order it was picked, best first, and not sorted by raw score afterwards: that would put near-identical games next to each other again. A request for games similar to named ones is the exception and is ordered by rank. What was shown is logged so the next call does not repeat it; if the log cannot be written the answer is still returned, with a caveat.
 
 ### Deals and the wishlist
 
@@ -135,7 +145,11 @@ Deals are scored 0.40 discount depth, 0.35 taste fit, 0.25 review quality, plus 
 
 ### Buy advice
 
-Decisive checks come first, in this order: already owned; not a game or DLC (a soundtrack, a tool, a demo: the result says what it is and gives `no_advice`, with no taste score); not released; free; blocked by a memory or by a platform or review rule that is demonstrably broken; released and not free but without a price in the user's region (`no_advice`: it appears not to be sold there or is delisted).
+Decisive checks come first, in this order: already owned; not a game or DLC (a soundtrack, a tool, a demo: the result says what it is and gives `no_advice`, with no taste score); not released; free; blocked by a memory or by a platform or review rule that is demonstrably broken; not sold in the user's country, or delisted (`no_advice`, said in those words, because there is no purchase to advise on); released and not free but without a price although the page is current (`no_advice`).
+
+A price is only acted on when it is current. When the page is an older copy because Steam could not be reached, the advice says how old the copy is, the price is shown as what it was then, and the verdict is never `buy_now`: a discount nobody could confirm is not a reason to buy. When the copy is too old to carry a price at all, the price is unknown, which is different from the store listing none, and the advice says to ask again later.
+
+Each requested game is answered on its own. A game whose page could not be loaded gets no advice and is listed under `unanswered` with the reason `not_loaded`; one the store has no page for is listed with `no_store_page`. The other games of the request still get their advice. The call fails only when none of the requested games has a page: as "not found" when the store has none of them, as a failure worth retrying when they could not be loaded.
 
 Otherwise three judgements are formed. *Fit* is strong (80 or more), good (65 or more), poor (under 40) or unknown. *Reception* needs at least 50 reviews. *Price* is good at or within 5% of the lowest recorded price, or at a third off with no record of a clearly lower price; it is likely to improve when the game is undiscounted and has been at least 30% cheaper, or a seasonal sale is near. They combine as follows, first match wins:
 
@@ -168,7 +182,14 @@ Sales start and end at 10:00 Pacific time. Within the margin around an estimated
 
 ### When Steam cannot be reached
 
-A failure is never read as an empty answer. A library that fails to load for any reason other than being private is an error, not "owns nothing"; a private library is answered from the store alone and says so. When no source of a request could be loaded, the request fails with the upstream error. When some sources failed, the partial result carries `degraded: true` (on recommendations, deals and the wishlist view; omitted when false) and a caveat that names the unavailable source in plain words, without transport details; the text rendering opens with "Partial result" in its first line. Cancellation always stops the request.
+Missing data is unknown, never negative. A failure is never read as an empty answer, and a game that could not be looked up is never reported as one that does not exist.
+
+- **The library.** A library that fails to load is an error, not "owns nothing". Two standing conditions are not failures: a private library, and a server without a Web API key. Both are answered from the store alone, and the answer says that ownership and play history are unknown.
+- **Sources.** When no source of a request could be loaded, the request fails with the upstream error. When some failed, the result is partial.
+- **Store pages.** A result that needed pages it could not load is partial: `degraded: true`, `coverage.complete: false` where there is a coverage, and `store_gaps: { looked_up, not_loaded, stale, oldest_stale_as_of }` with the counts. The caveat says how many of how many games could not be loaded and that those are unknown, not absent. Lists do not offer a discount that could not be confirmed, and say how many such games were left out. The wishlist view names its entries without store data in two separate lists, `not_on_store` (the store has no page any more) and `not_loaded` (try again later).
+- **Older copies.** A result built on pages from before the outage says so first, with their age ("store data from 3 days ago"), and carries `stale_as_of` on each such game.
+
+Partial results carry `degraded: true` (omitted when false) and a caveat in plain words, without transport details. The text rendering opens with "Partial result", or with "Older store data" when nothing is missing and only the age of the data is in question, and puts the caveats before the content. Cancellation always stops the request.
 
 The store region is the configured one when the operator set it explicitly (`AdvisorConfig::region_is_explicit`); otherwise it is the country on the player's profile, with the configured region as the fallback.
 
@@ -288,7 +309,7 @@ A test checks that every tool and every rule a skill mentions exists, so the pro
 
 ### Tasks (`io.modelcontextprotocol/tasks`)
 
-Most calls finish in a second or two thanks to batched store requests and caching. One does not: a full taste analysis of a large, uncached library. That call returns a task when the client declares the extension, so the client can poll instead of holding a request open.
+Most calls finish in a second or two thanks to batched store requests and caching: on a library of a thousand games, a cold `recommend_games` costs about 15 requests and a cold quick taste profile 7, and warm calls cost none once the backlog has been examined. One call does not fit that description: a full taste analysis of a large, uncached library. It costs one request per 50 played games (18 requests for 700 played games, 64 for 3,000). The Web API budget allows 120 requests back to back and then one per second, and it is shared by everybody on the server; once the burst is spent, a cold analysis proceeds at about 50 games per second, so a very large library, or several large libraries arriving at once, takes correspondingly longer. That call returns a task when the client declares the extension, so the client can poll instead of holding a request open.
 
 - With the extension: `get_taste_profile` with `depth: full` returns `resultType: "task"`. The analysis runs in the background, its progress is the task's status message, `tasks/get` returns the finished tool result, and `tasks/cancel` stops the work. A client that did not declare the extension never receives a task, and neither does a quick analysis.
 - Without it: the same call runs inline with progress notifications, bounded by a time budget (45 seconds). If the budget runs out the call returns the quick profile, says so in the first line of the text, and sets `partial: { reason: "time_budget", message }` in the structured content, next to `coverage`, which says how much of the library the profile rests on. What was fetched is cached, so calling again gets further. A task has a budget too (five minutes) and settles the same way.
@@ -334,6 +355,7 @@ A test holds the views to the server: the tools a view calls exist and are the o
 - Clients: recorded fixtures behind a local mock server; adversarial tests for OpenID verification and key redaction.
 - Storage: one behavioural suite run against both SQLite and the in-memory reference.
 - Protocol: in-process `rmcp` client for every tool, resource and prompt; raw HTTP tests for headers, status codes and auth.
+- End to end: the backend exactly as the binary builds it, against a scriptable stand-in for Steam and IsThereAnyDeal on a local port, with real SQLite storage (`crates/server/tests/e2e.rs`). This is where outages, older copies, region locks and currencies are played through, and where the request counts of the expensive calls are pinned as ceilings.
 - Interoperability: the official TypeScript client (2026-07-28 pinned) drives the built binary over stdio and HTTP, with and without each extension.
 - Each milestone ends with an adversarial review by a reviewer that did not write the code.
 

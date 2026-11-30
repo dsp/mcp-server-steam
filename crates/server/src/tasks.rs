@@ -9,10 +9,13 @@
 //!   it. Another user asking for it gets exactly the answer an unknown id
 //!   gets, so an id is not even confirmed to exist.
 //! - **Unguessable.** Ids are 192 random bits from the operating system.
-//! - **Bounded.** A user has at most [`TaskLimits::per_user`] tasks running
-//!   and the server [`TaskLimits::total`]; asking for work that is already
-//!   running returns the running task. Finished results are kept per user
-//!   up to [`TaskLimits::retained_per_user`].
+//! - **Bounded.** Asking for work that is already running returns the
+//!   running task, so a user has one running task per kind of work, and the
+//!   server has at most [`TaskLimits::total`]. Finished results, cancelled
+//!   tasks included, are kept per user up to
+//!   [`TaskLimits::retained_per_user`]. How much work may run at once is
+//!   not decided here: the work of a task takes its slot from
+//!   [`crate::limits`], like the same work asked for without a task.
 //! - **Expiring.** A task lives for [`TaskLimits::ttl`] from its creation,
 //!   the lifetime `ttlMs` promises on the wire. After that its work is
 //!   stopped if it is still running, and the entry with its result is
@@ -27,8 +30,12 @@
 //! provided (see `docs/DESIGN.md`, section 11).
 //!
 //! Time is `tokio::time`, so tests drive expiry with a paused clock.
+//!
+//! Every operation costs the same however many tasks there are: tasks are
+//! found by id, by owner and work, and by age through an index each, and
+//! nothing walks the whole registry while it is locked.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -46,11 +53,11 @@ use tokio_util::sync::CancellationToken;
 /// Bounds of the task registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskLimits {
-    /// Tasks one user may have running at once.
-    pub per_user: usize,
-    /// Tasks that may be running on the whole server at once.
+    /// Tasks that may be unfinished on the whole server at once, waiting
+    /// for their turn included.
     pub total: usize,
-    /// Finished tasks kept per user; the oldest is dropped beyond this.
+    /// Finished and cancelled tasks kept per user; the oldest is dropped
+    /// beyond this.
     pub retained_per_user: usize,
     /// Lifetime of a task from its creation, running or finished.
     pub ttl: Duration,
@@ -61,7 +68,6 @@ pub struct TaskLimits {
 impl Default for TaskLimits {
     fn default() -> Self {
         TaskLimits {
-            per_user: 2,
             total: 16,
             retained_per_user: 4,
             ttl: Duration::from_secs(10 * 60),
@@ -73,11 +79,9 @@ impl Default for TaskLimits {
 /// Why a task was not started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refused {
-    /// The user already has this many tasks running.
-    UserLimit(usize),
     /// The server as a whole is at its limit.
     ServerBusy,
-    /// No task id could be generated; the caller should work inline.
+    /// No task id could be generated.
     NoRandomness,
 }
 
@@ -112,6 +116,8 @@ struct Entry {
     work: &'static str,
     created_at: UnixSeconds,
     created: Instant,
+    /// Tells apart tasks created at the same instant, in [`Tasks::by_age`].
+    sequence: u64,
     updated: Instant,
     state: State,
     message: String,
@@ -122,7 +128,61 @@ struct Entry {
 #[derive(Default)]
 struct Tasks {
     by_id: HashMap<String, Entry>,
+    /// Every task, oldest first. All tasks live equally long, so this is
+    /// also the order in which they expire.
+    by_age: BTreeMap<(Instant, u64), String>,
+    /// The unfinished task of each user for each kind of work.
+    working: HashMap<(SteamId, &'static str), String>,
+    /// The finished tasks of each user, oldest first.
+    finished: HashMap<SteamId, VecDeque<String>>,
+    next_sequence: u64,
     sweeping: bool,
+}
+
+impl Tasks {
+    /// Removes a task from the registry and every index, stopping its work.
+    fn remove(&mut self, id: &str) {
+        let Some(entry) = self.by_id.remove(id) else {
+            return;
+        };
+        entry.stop.cancel();
+        self.by_age.remove(&(entry.created, entry.sequence));
+        if entry.state.is_working() {
+            self.working.remove(&(entry.owner, entry.work));
+        } else if let Some(finished) = self.finished.get_mut(&entry.owner) {
+            finished.retain(|other| other != id);
+            if finished.is_empty() {
+                self.finished.remove(&entry.owner);
+            }
+        }
+    }
+
+    /// Ends a working task, whether its work finished or it was cancelled,
+    /// and keeps only the newest finished tasks of its owner. A task that
+    /// is already finished stays as it is. Returns whether it changed.
+    fn finish(&mut self, id: &str, state: State, message: &str, retained: usize) -> bool {
+        let Some(entry) = self.by_id.get_mut(id) else {
+            return false;
+        };
+        if !entry.state.is_working() {
+            return false;
+        }
+        entry.state = state;
+        entry.message = message.to_owned();
+        entry.updated = Instant::now();
+        let owner = entry.owner;
+        self.working.remove(&(owner, entry.work));
+        let finished = self.finished.entry(owner).or_default();
+        finished.push_back(id.to_owned());
+        let mut dropped = Vec::new();
+        while finished.len() > retained {
+            dropped.extend(finished.pop_front());
+        }
+        for id in dropped {
+            self.remove(&id);
+        }
+        true
+    }
 }
 
 struct Inner {
@@ -160,43 +220,24 @@ impl Inner {
     }
 
     /// Drops every task whose lifetime is over, stopping work still running.
+    /// Only the oldest tasks are looked at, so this costs nothing when
+    /// nothing has expired.
     fn sweep(&self, tasks: &mut Tasks) {
         let now = Instant::now();
-        tasks.by_id.retain(|_, entry| {
-            let alive = now.saturating_duration_since(entry.created) < self.limits.ttl;
-            if !alive {
-                entry.stop.cancel();
+        while let Some((&(created, _), id)) = tasks.by_age.first_key_value() {
+            if now.saturating_duration_since(created) < self.limits.ttl {
+                break;
             }
-            alive
-        });
+            let id = id.clone();
+            tasks.remove(&id);
+        }
     }
 
     /// Records how the work ended, unless the task was cancelled or has
     /// expired in the meantime: a terminal task stays as it is.
     fn settle(&self, id: &str, state: State, message: &str) {
-        let mut tasks = self.lock();
-        let Some(entry) = tasks.by_id.get_mut(id) else {
-            return;
-        };
-        if !entry.state.is_working() {
-            return;
-        }
-        entry.state = state;
-        entry.message = message.to_owned();
-        entry.updated = Instant::now();
-        let owner = entry.owner;
-        // Keep only the newest finished tasks of this user.
-        let mut finished: Vec<(Instant, String)> = tasks
-            .by_id
-            .iter()
-            .filter(|(_, entry)| entry.owner == owner && !entry.state.is_working())
-            .map(|(id, entry)| (entry.updated, id.clone()))
-            .collect();
-        finished.sort();
-        let excess = finished.len().saturating_sub(self.limits.retained_per_user);
-        for (_, id) in finished.into_iter().take(excess) {
-            tasks.by_id.remove(&id);
-        }
+        self.lock()
+            .finish(id, state, message, self.limits.retained_per_user);
     }
 }
 
@@ -260,34 +301,28 @@ impl TaskRegistry {
             let mut tasks = inner.lock();
             inner.sweep(&mut tasks);
 
-            let running = |entry: &&Entry| entry.state.is_working();
-            let mut mine = 0;
-            for (id, entry) in &tasks.by_id {
-                if entry.owner != owner || !entry.state.is_working() {
-                    continue;
-                }
-                if entry.work == work {
-                    return Ok(Started {
-                        task: inner.snapshot(id, entry),
-                        joined: true,
-                    });
-                }
-                mine += 1;
+            if let Some(id) = tasks.working.get(&(owner, work))
+                && let Some(entry) = tasks.by_id.get(id)
+            {
+                return Ok(Started {
+                    task: inner.snapshot(id, entry),
+                    joined: true,
+                });
             }
-            if mine >= inner.limits.per_user {
-                return Err(Refused::UserLimit(inner.limits.per_user));
-            }
-            if tasks.by_id.values().filter(running).count() >= inner.limits.total {
+            if tasks.working.len() >= inner.limits.total {
                 return Err(Refused::ServerBusy);
             }
 
             let id = new_task_id().ok_or(Refused::NoRandomness)?;
             let now = Instant::now();
+            let sequence = tasks.next_sequence;
+            tasks.next_sequence += 1;
             let entry = Entry {
                 owner,
                 work,
                 created_at: inner.clock.now(),
                 created: now,
+                sequence,
                 updated: now,
                 state: State::Working,
                 message: "Starting".to_owned(),
@@ -295,6 +330,8 @@ impl TaskRegistry {
             };
             let stop = entry.stop.clone();
             let task = inner.snapshot(&id, &entry);
+            tasks.by_age.insert((now, sequence), id.clone());
+            tasks.working.insert((owner, work), id.clone());
             tasks.by_id.insert(id.clone(), entry);
             if !tasks.sweeping {
                 tasks.sweeping = true;
@@ -340,14 +377,16 @@ impl TaskRegistry {
     pub(crate) fn cancel(&self, owner: SteamId, id: &str) -> bool {
         let mut tasks = self.inner.lock();
         self.inner.sweep(&mut tasks);
-        let Some(entry) = tasks.by_id.get_mut(id).filter(|entry| entry.owner == owner) else {
+        let Some(entry) = tasks.by_id.get(id).filter(|entry| entry.owner == owner) else {
             return false;
         };
-        if entry.state.is_working() {
-            entry.state = State::Cancelled;
-            entry.message = "Cancelled by the client".to_owned();
-            entry.updated = Instant::now();
-            entry.stop.cancel();
+        let stop = entry.stop.clone();
+        // A cancelled task is a finished one: it counts towards what is
+        // kept for its owner, and the oldest beyond that is dropped, as
+        // when work completes.
+        let retained = self.inner.limits.retained_per_user;
+        if tasks.finish(id, State::Cancelled, "Cancelled by the client", retained) {
+            stop.cancel();
         }
         true
     }
@@ -405,7 +444,7 @@ async fn sweep_until_empty(inner: Weak<Inner>) {
             };
             let mut tasks = inner.lock();
             inner.sweep(&mut tasks);
-            let Some(oldest) = tasks.by_id.values().map(|entry| entry.created).min() else {
+            let Some((&(oldest, _), _)) = tasks.by_age.first_key_value() else {
                 tasks.sweeping = false;
                 return;
             };
@@ -610,7 +649,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_same_work_joins_and_other_work_is_limited() {
         let limits = TaskLimits {
-            per_user: 2,
             total: 3,
             ..TaskLimits::default()
         };
@@ -629,29 +667,79 @@ mod tests {
 
         registry
             .start(testing::user(), "b", slow(30, &dropped))
-            .expect("second kind of work");
-        assert_eq!(
-            registry
-                .start(testing::user(), "c", slow(30, &dropped))
-                .expect_err("third"),
-            Refused::UserLimit(2)
-        );
-        // Another user is not affected by that, only by the server total.
-        registry
+            .expect("another kind of work");
+        // The same work for another user is their own task.
+        let theirs = registry
             .start(testing::other_user(), "a", slow(30, &dropped))
             .expect("other user");
+        assert!(!theirs.joined);
+        assert_ne!(theirs.task.task_id, first.task.task_id);
         assert_eq!(
             registry
                 .start(testing::other_user(), "b", slow(30, &dropped))
                 .expect_err("server total"),
             Refused::ServerBusy
         );
+        // Joining needs no room.
+        assert!(
+            registry
+                .start(testing::user(), "a", slow(30, &dropped))
+                .expect("joined")
+                .joined
+        );
 
-        // Finished work frees its slot.
+        // Finished work frees its slot, and so does cancelled work.
         tokio::time::sleep(Duration::from_secs(31)).await;
-        registry
+        let next = registry
             .start(testing::user(), "c", slow(30, &dropped))
             .expect("room again");
+        registry
+            .start(testing::user(), "a", slow(30, &dropped))
+            .expect("room again");
+        registry
+            .start(testing::other_user(), "a", slow(30, &dropped))
+            .expect("room again");
+        assert!(registry.cancel(testing::user(), &next.task.task_id));
+        registry
+            .start(testing::other_user(), "c", slow(30, &dropped))
+            .expect("the cancelled task freed its slot");
+    }
+
+    /// Starting and cancelling over and over keeps nothing beyond the few
+    /// finished tasks a user may have, and no index remembers the rest.
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_tasks_are_pruned_like_finished_ones() {
+        let registry = registry(TaskLimits::default());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut ids = Vec::new();
+        for _ in 0..300 {
+            let started = registry
+                .start(testing::user(), "analysis", slow(600, &dropped))
+                .expect("started");
+            assert!(!started.joined, "the cancelled task is not joined");
+            assert!(registry.cancel(testing::user(), &started.task.task_id));
+            ids.push(started.task.task_id);
+        }
+        assert_eq!(registry.len(), 4, "the documented bound");
+        let known = ids
+            .iter()
+            .filter(|id| registry.get(testing::user(), id).is_some())
+            .count();
+        assert_eq!(known, 4);
+        assert!(registry.get(testing::user(), &ids[299]).is_some());
+        assert!(registry.get(testing::user(), &ids[0]).is_none());
+        {
+            let tasks = registry.inner.lock();
+            assert_eq!(tasks.by_age.len(), 4);
+            assert_eq!(tasks.working.len(), 0);
+            assert_eq!(tasks.finished.values().map(VecDeque::len).sum::<usize>(), 4);
+        }
+        // Expiry empties every index.
+        tokio::time::sleep(TTL + Duration::from_secs(1)).await;
+        settle().await;
+        let tasks = registry.inner.lock();
+        assert!(tasks.by_id.is_empty() && tasks.by_age.is_empty());
+        assert!(tasks.working.is_empty() && tasks.finished.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

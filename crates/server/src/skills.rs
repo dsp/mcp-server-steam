@@ -191,6 +191,20 @@ pub(crate) fn parse_frontmatter(text: &str) -> Result<SkillFrontmatter, String> 
         return Err("the frontmatter has no closing `---` line".to_owned());
     }
 
+    // Whitespace is where YAML is subtle: a tab can start a comment or end
+    // a key, and trailing or stray spaces are content in one place and
+    // nothing in another. None of the shipped files needs any of it, so
+    // none of it is read: no tab, no carriage return, no line that ends
+    // in a space. A blank line is then an empty one.
+    for line in &header {
+        if line.contains(['\t', '\r']) {
+            return Err(format!("tabs are not supported in frontmatter: `{line}`"));
+        }
+        if line.ends_with(' ') {
+            return Err(format!("trailing space in frontmatter line: `{line}`"));
+        }
+    }
+
     let mut name = None;
     let mut description = None;
     let mut extra = Vec::new();
@@ -198,24 +212,28 @@ pub(crate) fn parse_frontmatter(text: &str) -> Result<SkillFrontmatter, String> 
     while index < header.len() {
         let line = header[index];
         index += 1;
-        if line.trim().is_empty() {
+        if line.is_empty() {
             continue;
         }
-        if line.starts_with([' ', '\t', '#']) {
+        if line.starts_with([' ', '#']) {
             return Err(format!("unsupported frontmatter line: `{line}`"));
         }
+        // A key ends at a colon followed by a space. `name:demo` is one
+        // plain string in YAML, not a key and a value.
         let (key, rest) = line
-            .split_once(':')
+            .split_once(": ")
             .ok_or_else(|| format!("expected `key: value`, found `{line}`"))?;
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(format!("unsupported frontmatter key `{key}`"));
         }
-        let rest = rest.trim();
+        // Only spaces are stripped, as YAML does: any other whitespace
+        // (a no-break space) is part of the value.
+        let rest = rest.trim_start_matches(' ');
         let value = match rest {
             ">" | ">-" | "|" | "|-" => {
                 let start = index;
                 while index < header.len()
-                    && (header[index].starts_with(' ') || header[index].trim().is_empty())
+                    && (header[index].starts_with(' ') || header[index].is_empty())
                 {
                     index += 1;
                 }
@@ -252,10 +270,11 @@ fn plain_scalar(text: &str) -> Result<String, String> {
     // A leading letter rules out numbers, quotes, flow collections, anchors,
     // tags and the other indicators; the words below are YAML booleans and
     // nulls in one schema or another.
-    let is_string = first.is_alphabetic()
+    let is_string = first.is_ascii_alphabetic()
         && !text.contains(": ")
         && !text.contains(" #")
         && !text.ends_with(':')
+        && !text.chars().any(char::is_control)
         && !matches!(
             text.to_ascii_lowercase().as_str(),
             "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n"
@@ -269,14 +288,17 @@ fn plain_scalar(text: &str) -> Result<String, String> {
 
 /// A folded (`>`) or literal (`|`) block scalar of evenly indented lines.
 fn block_scalar(indicator: &str, lines: &[&str]) -> Result<String, String> {
+    // The caller has refused lines that end in a space, so a line without
+    // text is an empty line. (A line of spaces longer than the indentation
+    // would be content to YAML, which is why it is not accepted as blank.)
     let indent = lines
         .iter()
-        .find(|line| !line.trim().is_empty())
+        .find(|line| !line.is_empty())
         .map(|line| line.len() - line.trim_start_matches(' ').len())
         .ok_or("empty block scalar")?;
     let mut body = Vec::with_capacity(lines.len());
     for line in lines {
-        if line.trim().is_empty() {
+        if line.is_empty() {
             body.push("");
             continue;
         }
@@ -401,8 +423,93 @@ mod tests {
             "---\nname: a\ndescription: b\nmetadata:\n  author: x\n---\n",
             "---\nname: a\ndescription: >-\n  one\n    indented\n---\n",
             "---\nname: a\ndescription:\n---\n",
+            // Each of these a YAML parser reads differently from how a
+            // naive `key: value` reader would, or not at all.
+            // No space after the colon: one plain string, not a mapping.
+            "---\nname:demo\ndescription:Text here\n---\n",
+            "---\nname: demo\ndescription:Text here\n---\n",
+            // A tab starts a comment, or makes the colon a mapping.
+            "---\nname: demo\ndescription: Use this\t# internal note\n---\n",
+            "---\nname: demo\ndescription: Use this:\tthen that\n---\n",
+            "---\nname:\tdemo\ndescription: Text\n---\n",
+            "---\nname: demo\ndescription: >-\n\tText\n---\n",
+            // A line of spaces longer than the indentation is content.
+            "---\nname: demo\ndescription: >-\n  one\n     \n  two\n---\n",
+            "---\nname: demo\ndescription: >-\n  one \n  two\n---\n",
+            "---\nname: demo \ndescription: Text\n---\n",
+            // The end of the document, then another one.
+            "---\nname: demo\ndescription: Text\n...\nname: other\n---\n",
+            // Indicators this reader does not implement.
+            "---\nname: demo\ndescription: >+\n  Text\n---\n",
+            "---\nname: demo\ndescription: |2\n  Text\n---\n",
+            "---\nname: demo\ndescription: &a Text\n---\n",
+            "---\nname: demo\ndescription: one\n  two\n---\n",
+            "---\nname: demo\ndescription: Yes\n---\n",
+            "---\nname: demo\ndescription: ~\n---\n",
         ] {
             assert!(parse_frontmatter(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Whitespace other than a space is part of a value, as in YAML, and
+    /// never silently dropped.
+    #[test]
+    fn only_spaces_are_stripped_from_values() {
+        let parsed = parse_frontmatter("---\nname: demo\ndescription:   Text\u{00A0}\n---\n")
+            .expect("valid");
+        assert_eq!(parsed.description, "Text\u{00A0}");
+        assert!(
+            parse_frontmatter("---\nname: demo\ndescription: \u{00A0}\n---\n").is_err(),
+            "a value that is only a no-break space is not a plain string here"
+        );
+    }
+
+    /// What a strict YAML parser reads from the frontmatter of each shipped
+    /// skill, written out. This reader must read exactly the same. When a
+    /// skill's frontmatter changes, change this table to what a YAML parser
+    /// reads from the new file, not to what this reader returns.
+    #[test]
+    fn the_shipped_skills_are_read_as_a_yaml_parser_reads_them() {
+        const EXPECTED: [(&str, &str); 4] = [
+            (
+                "steam-buy-advice",
+                "Decide whether the user should buy a Steam game now, wait for a sale, or skip \
+                 it. Use when the user asks \"should I buy X\", \"is X worth it\", \"is this a \
+                 good price\", compares games to buy, or asks about a sale price.",
+            ),
+            (
+                "steam-recommendations",
+                "Recommend Steam games to play or buy, tailored to the user's library, taste and \
+                 saved preferences. Use when the user asks what to play next, what to buy, for \
+                 games like another game, for something for a particular mood, or for current \
+                 deals worth their attention.",
+            ),
+            (
+                "steam-memories",
+                "Save, review and correct the long-term gaming preferences the Steam server \
+                 remembers about the user. Use when the user states a lasting preference, \
+                 budget, platform or opinion about a game, asks what you remember about their \
+                 taste, wants to change or delete a remembered preference, or asks why something \
+                 was or was not recommended.",
+            ),
+            (
+                "steam-backlog-review",
+                "Review the user's Steam library and play history: what they play most, what \
+                 they stopped playing, how big their backlog is and what in it is worth playing. \
+                 Use when the user asks about their library, playtime, gaming habits, backlog, \
+                 \"what have I been playing\", or wants a summary of their Steam account.",
+            ),
+        ];
+        assert_eq!(EMBEDDED.len(), EXPECTED.len());
+        for (directory, text) in EMBEDDED {
+            let parsed = parse_frontmatter(text).expect("valid frontmatter");
+            let (_, description) = EXPECTED
+                .iter()
+                .find(|(name, _)| *name == directory)
+                .unwrap_or_else(|| panic!("{directory} is in the table"));
+            assert_eq!(parsed.name, *directory);
+            assert_eq!(parsed.description, *description, "{directory}");
+            assert!(parsed.extra.is_empty(), "{directory} has no other field");
         }
     }
 

@@ -119,7 +119,7 @@ test('excluded games with their reason, notes, caveats and coverage sit below th
   assert.deepEqual(await lines(sections.nth(2).getByRole('listitem')), data.caveats);
 
   assert.equal(await v.frame.locator('.extras > p').innerText(),
-    'Based on 120 of 148 played games (93% of your playtime). The analysis was cut short; asking again gives a fuller picture.');
+    'Based on your 120 most-played of 148 played games (93% of your playtime).', 'a sampled library is not called incomplete');
 });
 
 test('private library: empty state, caveats, and an honest coverage line', async () => {
@@ -138,7 +138,7 @@ test('"Not interested" saves a memory through the host, dismisses the card, and 
 
   assert.deepEqual((await v.sent('tools/call')).map((message) => message.params), [{
     name: 'save_memory',
-    arguments: { text: 'Not interested in Hades II', rule: { type: 'game_feedback', game: '1145350', verdict: 'not_interested' } },
+    arguments: { text: 'Not interested (marked in the recommendations view)', rule: { type: 'game_feedback', game: '1145350', verdict: 'not_interested' } },
   }]);
   assert.equal(await card(v, 0).locator('.body').isVisible(), false);
   assert.equal(await card(v, 0).locator('.art').isVisible(), false);
@@ -149,7 +149,7 @@ test('"Not interested" saves a memory through the host, dismisses the card, and 
 
   await v.settle();
   assert.deepEqual((await v.sent('ui/update-model-context')).map((message) => message.params), [
-    contextText('In the recommendations view the user marked these games as not interested (saved as memories): "Hades II".'),
+    contextText('In the recommendations view the user marked these games as not interested (saved as memories): Steam app 1145350 ("Hades II").'),
   ]);
 });
 
@@ -175,7 +175,7 @@ test('several dismissals are reported to the model together', async () => {
   await card(v, 2).getByRole('button', { name: /^Undo/ }).waitFor();
   await v.settle();
   assert.deepEqual((await v.sent('ui/update-model-context')).at(-1).params,
-    contextText('In the recommendations view the user marked these games as not interested (saved as memories): "Hades II", "Outer Wilds".'));
+    contextText('In the recommendations view the user marked these games as not interested (saved as memories): Steam app 1145350 ("Hades II"), Steam app 753640 ("Outer Wilds").'));
 });
 
 test('a save that returns no id still dismisses the card, without offering an undo it cannot perform', async () => {
@@ -190,7 +190,7 @@ test('"Tell me more" sends a chat message asking for buy advice on that game', a
   await card(v, 2).getByRole('button', { name: 'Tell me more about Outer Wilds' }).click();
   await v.settle();
   assert.deepEqual((await v.sent('ui/message')).map((message) => message.params), [{
-    role: 'user', content: [{ type: 'text', text: 'Should I buy "Outer Wilds" (Steam app 753640)? Give me buy advice.' }],
+    role: 'user', content: [{ type: 'text', text: 'Should I buy Steam app 753640 ("Outer Wilds")? Give me buy advice.' }],
   }]);
   assert.equal(await card(v, 2).locator('.msg').innerText(), '');
 });
@@ -320,15 +320,34 @@ test('formats money, counts and hours in the viewer locale', async () => {
   assert.match(await card(v, 0).innerText(), /Hades \(212,4 h\)/);
 });
 
-test('money falls back to "19.99 EUR" style when the currency code is rejected', async () => {
+test('money without a usable currency code says so instead of showing the code', async () => {
   const odd = structuredClone(data);
   odd.items[0].game.price = { currency: 'EURO', initial_cents: 1999, final_cents: 1999, discount_percent: 0, discount_ends_at: null };
   odd.items[1].game.price = { currency: '', initial_cents: 500, final_cents: 500, discount_percent: 0, discount_ends_at: null };
+  odd.items[3].game.price = { currency: 'XQZ', initial_cents: 700, final_cents: 700, discount_percent: 0, discount_ends_at: null };
   odd.items[2].game.price = { currency: 'JPY', initial_cents: 198000, final_cents: 198000, discount_percent: 0, discount_ends_at: null };
   const v = await open({ structured: odd });
-  assert.equal(await card(v, 0).locator('.price').innerText(), '19.99 EURO');
-  assert.equal(await card(v, 1).locator('.price').innerText(), '5.00');
+  assert.equal(await card(v, 0).locator('.price').innerText(), '19.99 (currency unknown)');
+  assert.equal(await card(v, 1).locator('.price').innerText(), '5.00 (currency unknown)');
   assert.equal(await card(v, 2).locator('.price').innerText(), '¥1,980', 'hundredths in every currency, as Steam reports them');
+  assert.match(await card(v, 3).locator('.price').innerText(), /^XQZ\s7\.00$/, 'a well-formed code nobody uses is shown as it is');
+});
+
+test('the coverage line calls a sampled library sampled, and incomplete only when data could not be loaded', async () => {
+  const line = async (coverage, degraded) => {
+    const v = await open({ structured: { ...structuredClone(data), coverage, degraded } });
+    const text = await v.frame.locator('.extras > p').innerText();
+    await v.close();
+    return text;
+  };
+  const sampled = { played_games: 198, games_with_metadata: 150, hours_covered: 0.92, complete: false };
+  assert.equal(await line(sampled, false), 'Based on your 150 most-played of 198 played games (92% of your playtime).');
+  assert.equal(await line(sampled, true), 'Based on 150 of 198 played games (92% of your playtime). Data for the rest could not be loaded.');
+  assert.equal(await line({ played_games: 40, games_with_metadata: 40, hours_covered: 1, complete: true }, false),
+    'Based on 40 of 40 played games (100% of your playtime).');
+  assert.equal(await line({ played_games: 40, games_with_metadata: 40, hours_covered: 1, complete: true }, true),
+    'Based on 40 of 40 played games (100% of your playtime).', 'a gap elsewhere in the result is in the caveats, not here');
+  for (const text of [await line(sampled, false), await line(sampled, true)]) assert.doesNotMatch(text, /again|cut short/i);
 });
 
 test('a new tool result replaces the old one and forgets dismissals', async () => {

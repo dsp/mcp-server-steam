@@ -30,7 +30,7 @@ use futures_util::future::try_join_all;
 use rmcp::RoleServer;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRoute};
 use rmcp::model::{
-    CallToolResponse, CallToolResult, ContentBlock, CreateTaskResult, Tool, ToolAnnotations,
+    CallToolResponse, CallToolResult, ContentBlock, CreateTaskResult, Task, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use schemars::JsonSchema;
@@ -38,8 +38,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use steam_mcp_core::advisor::{Advisor, AnalysisDepth, NoProgress, ProgressSink};
 use steam_mcp_core::memory::{
-    MAX_SUBJECT_CHARS, Memory, MemoryFilter, MemoryId, MemoryPatch, MemorySource, NewMemory, Rule,
-    SavedMemory, validate_text,
+    Memory, MemoryFilter, MemoryId, MemoryPatch, MemorySource, NewMemory, Rule, SavedMemory,
+    validate_text,
 };
 use steam_mcp_core::model::UnixSeconds;
 use steam_mcp_core::output::{
@@ -51,18 +51,19 @@ use steam_mcp_core::ports::Clock;
 use steam_mcp_core::{AppId, Error, SteamId};
 
 use crate::capabilities::ClientExtensions;
+use crate::identity::AuthedUser;
+use crate::limits::{Busy, CallSlot, Limiter};
 use crate::params::{
-    BuyAdviceArgs, BuyAdviceList, DELETE_ALL_CONFIRMATION, DealsArgs, DeleteAllMemoriesArgs,
-    DeleteMemoryArgs, DeletedMemories, Depth, GameArgs, GameRef, LibraryArgs, ListMemoriesArgs,
-    MAX_EXPIRY_DAYS, MAX_GAMES, MAX_HOURS, MAX_ID_CHARS, MAX_NAME_CHARS, MAX_OFFSET,
-    MAX_TRAIT_CHARS, MAX_TRAITS, MemoryList, NoArgs, PartialAnalysis, PartialReason, RecommendArgs,
-    ResolvedGame, RuleInput, SaveMemoryArgs, SearchArgs, SearchResults, TasteArgs, TasteReport,
-    UpdateMemoryArgs, WishlistArgs, WithResolved, at_most, bounded_text, minor_units,
-    optional_text, whole,
+    BuyAdviceArgs, BuyAdviceList, CheckedRule, DELETE_ALL_CONFIRMATION, DealsArgs, Decimal,
+    DeleteAllMemoriesArgs, DeleteMemoryArgs, DeletedMemories, Depth, GameArgs, GameRef,
+    LibraryArgs, ListMemoriesArgs, MAX_EXPIRY_DAYS, MAX_GAMES, MAX_HOURS, MAX_ID_CHARS,
+    MAX_NAME_CHARS, MAX_OFFSET, MAX_TRAIT_CHARS, MAX_TRAITS, MemoryList, NoArgs, PartialAnalysis,
+    PartialReason, RecommendArgs, ResolvedGame, RuleInput, SaveMemoryArgs, SearchArgs,
+    SearchResults, TasteArgs, TasteReport, UpdateMemoryArgs, Whole, WishlistArgs, WithResolved,
+    at_most, bounded_text, minor_units, optional_text, whole,
 };
 use crate::progress::ProgressRelay;
 use crate::server::SteamMcpServer;
-use crate::tasks::Refused;
 use crate::{errors, render, schema, ui};
 
 // ---------------------------------------------------------------------------
@@ -175,8 +176,9 @@ where
 struct Prepared<I> {
     call: Call,
     input: I,
-    /// The host renders this tool's view, so the text says so.
+    /// The client renders this tool's view, so the text says so.
     shows_view: bool,
+    admission: Admission,
 }
 
 /// Parses the arguments and resolves the acting user. A failure of either
@@ -188,13 +190,25 @@ fn prepare<I: DeserializeOwned>(
     let server = context.service;
     let request = context.request_context;
     let arguments = serde_json::Value::Object(context.arguments.unwrap_or_default());
-    let input: I = serde_json::from_value(arguments)
-        .map_err(|problem| failure(errors::invalid_arguments_message(name, &problem)))?;
+    // Parsed with the path to each value, so that the error names the
+    // parameter that is wrong (`rule.percent`, `games[1]`).
+    let input: I = serde_path_to_error::deserialize(arguments).map_err(|problem| {
+        let path = problem.path().to_string();
+        let message = problem.into_inner().to_string();
+        failure(errors::invalid_arguments_message(name, &path, &message))
+    })?;
     let user = server
         .identity()
         .resolve(&request.extensions)
         .map_err(|_| failure(errors::no_user_message()))?;
     let shows_view = ui::has_view(name) && ClientExtensions::of(&request).ui;
+    // A user who signed in shares the server with others and has a budget
+    // of calls in flight. The one configured account of a single-user
+    // server has nobody to share with.
+    let budgeted = request
+        .extensions
+        .get::<http::request::Parts>()
+        .is_some_and(|parts| parts.extensions.get::<AuthedUser>().is_some());
     Ok(Prepared {
         call: Call {
             advisor: server.advisor(),
@@ -204,7 +218,45 @@ fn prepare<I: DeserializeOwned>(
         },
         input,
         shows_view,
+        admission: Admission {
+            limiter: server.limiter().clone(),
+            user: budgeted.then_some(user),
+        },
     })
+}
+
+/// How a call gets its place among its user's calls in flight (see
+/// [`crate::limits`]).
+struct Admission {
+    limiter: Arc<Limiter>,
+    /// The user whose budget the call counts against, if any.
+    user: Option<SteamId>,
+}
+
+impl Admission {
+    /// Waits for a slot. Hold what this returns for as long as the call
+    /// runs.
+    async fn admit(&self) -> Result<Option<CallSlot>, Busy> {
+        match self.user {
+            Some(user) => self.limiter.call_slot(user).await.map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The result of a call that found no free slot: the user has too many
+/// calls in flight.
+fn too_many_calls(name: &str, busy: Busy) -> CallToolResult {
+    tracing::warn!(tool = name, ?busy, "tool call refused: too many in flight");
+    let running = match busy {
+        Busy::Calls(running) => running,
+        _ => 0,
+    };
+    failure(format!(
+        "{name} was not run: this user already has {running} tool calls running on this server, \
+         the most it runs for one user at once, and none finished in time. Wait for the running \
+         calls to return, then call again; send fewer calls in parallel."
+    ))
 }
 
 async fn run<I, O, H, Fut>(
@@ -223,17 +275,24 @@ where
         call,
         input,
         shows_view,
+        admission,
     } = match prepare(context, name) {
         Ok(prepared) => prepared,
         Err(result) => return result,
     };
     let cancelled = call.context.ct.clone();
     let deadline = server_deadline;
+    // Waiting for a slot counts against the deadline like the work itself.
+    let work = async {
+        let _slot = admission.admit().await?;
+        Ok::<_, Busy>(handler(call, input).await)
+    };
     // rmcp signals cancellation through the token and leaves stopping to the
     // handler. Dropping the handler future stops the work at its next await.
     let outcome = tokio::select! {
-        outcome = tokio::time::timeout(deadline, handler(call, input)) => match outcome {
-            Ok(outcome) => outcome,
+        outcome = tokio::time::timeout(deadline, work) => match outcome {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(busy)) => return too_many_calls(name, busy),
             Err(_) => return timed_out(name, deadline),
         },
         () = cancelled.cancelled() => Err(Error::Cancelled),
@@ -505,7 +564,7 @@ pub(crate) fn routes() -> Vec<ToolRoute<SteamMcpServer>> {
 
 /// A page size in `1..=max`, or `default`. See [`whole`] for why a value
 /// outside the range is an error.
-fn page_size(requested: Option<u32>, default: u32, max: u32) -> Result<usize, Error> {
+fn page_size(requested: Option<Whole>, default: u32, max: u32) -> Result<usize, Error> {
     Ok(whole(requested, "limit", 1, max, default)? as usize)
 }
 
@@ -514,33 +573,43 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 /// A percentage in `min..=100`, as the schema of `field` declares it.
-fn percent(value: u8, field: &str, min: u8) -> Result<u8, Error> {
-    if !(min..=100).contains(&value) {
-        return Err(invalid(format!(
-            "`{field}` must be a whole number from {min} to 100"
-        )));
-    }
-    Ok(value)
+fn percent(value: Whole, field: &str, min: u32) -> Result<u8, Error> {
+    let value = whole(Some(value), field, min, 100, min)?;
+    u8::try_from(value).map_err(|_| invalid(format!("`{field}` must be at most 100")))
 }
 
-fn hours_filter(value: Option<f64>, field: &str) -> Result<Option<f64>, Error> {
+fn hours_filter(value: Option<Decimal>, field: &str) -> Result<Option<f64>, Error> {
     match value {
-        Some(hours) if !hours.is_finite() || !(0.0..=MAX_HOURS).contains(&hours) => Err(invalid(
-            format!("`{field}` must be a number of hours from 0 to {MAX_HOURS}"),
-        )),
-        other => Ok(other),
+        Some(Decimal(hours)) if !hours.is_finite() || !(0.0..=MAX_HOURS).contains(&hours) => {
+            Err(invalid(format!(
+                "`{field}` must be a number of hours from 0 to {MAX_HOURS}"
+            )))
+        }
+        other => Ok(other.map(|Decimal(hours)| hours)),
     }
+}
+
+/// Memory text as the caller gave it, checked and cleaned by the domain.
+/// The domain speaks of "memory text"; the caller knows the parameter
+/// `text`, so the error names that.
+fn memory_text(text: &str) -> Result<String, Error> {
+    validate_text(text).map_err(|error| match error {
+        Error::InvalidInput(message) => {
+            Error::InvalidInput(message.replacen("memory text", "`text`", 1))
+        }
+        other => other,
+    })
 }
 
 /// When a memory set to last `days` days expires. The error speaks of
 /// `expires_in_days`, the parameter the caller knows, not of the stored
 /// timestamp the domain would complain about.
-fn expiry(clock: &dyn Clock, days: Option<u32>) -> Result<Option<UnixSeconds>, Error> {
+fn expiry(clock: &dyn Clock, days: Option<Whole>) -> Result<Option<UnixSeconds>, Error> {
     const SECONDS_PER_DAY: i64 = 86_400;
-    let Some(days) = days else {
+    if days.is_none() {
         return Ok(None);
-    };
-    let days = whole(Some(days), "expires_in_days", 1, MAX_EXPIRY_DAYS, 1)?;
+    }
+    let days = whole(days, "expires_in_days", 1, MAX_EXPIRY_DAYS, 1)?;
     Ok(Some(
         clock
             .now()
@@ -622,7 +691,7 @@ async fn resolve(call: &Call, game: &GameRef) -> Result<Resolved, Error> {
     }
     let Some((top, rest)) = hits.split_first() else {
         return Err(Error::NotFound(format!(
-            "no Steam game matches '{}'",
+            "no Steam game matches \"{}\"",
             render::name(wanted)
         )));
     };
@@ -666,40 +735,22 @@ fn with_notes<'a>(notes: impl IntoIterator<Item = &'a Resolved>, text: String) -
     lines.join("\n")
 }
 
+/// A rule as the caller wrote it, checked (see [`RuleInput::check`]) and
+/// turned into the domain's, with the game of a feedback rule resolved.
 async fn rule_from_input(call: &Call, input: RuleInput) -> Result<(Rule, Option<Resolved>), Error> {
-    let rule = match input {
-        RuleInput::Taste { subject, sentiment } => {
-            let subject = bounded_text(&subject, "rule.subject", MAX_SUBJECT_CHARS)?;
-            if subject.is_empty() {
-                return Err(invalid(
-                    "`rule.subject` must name a trait, e.g. \"Roguelike\"",
-                ));
-            }
-            Rule::Taste { subject, sentiment }
-        }
-        RuleInput::Budget {
-            max_price,
+    let rule = match input.check()? {
+        CheckedRule::Taste { subject, sentiment } => Rule::Taste { subject, sentiment },
+        CheckedRule::Budget {
+            max_price_cents,
             currency,
-        } => {
-            let currency = currency.trim().to_ascii_uppercase();
-            if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) {
-                return Err(invalid(
-                    "`rule.currency` must be a three-letter ISO 4217 code such as EUR",
-                ));
-            }
-            Rule::Budget {
-                max_price_cents: minor_units(max_price, "rule.max_price")?,
-                currency,
-            }
-        }
-        RuleInput::MinDiscount { percent: value } => Rule::MinDiscount {
-            percent: percent(value, "rule.percent", 1)?,
+        } => Rule::Budget {
+            max_price_cents,
+            currency,
         },
-        RuleInput::Platform { require } => Rule::Platform { require },
-        RuleInput::MinReviewScore { percent: value } => Rule::MinReviewScore {
-            percent: percent(value, "rule.percent", 1)?,
-        },
-        RuleInput::GameFeedback { game, verdict } => {
+        CheckedRule::MinDiscount { percent } => Rule::MinDiscount { percent },
+        CheckedRule::Platform { require } => Rule::Platform { require },
+        CheckedRule::MinReviewScore { percent } => Rule::MinReviewScore { percent },
+        CheckedRule::GameFeedback { game, verdict } => {
             let resolved = resolve(call, &game).await?;
             let rule = Rule::GameFeedback {
                 app_id: resolved.app,
@@ -781,6 +832,12 @@ pub struct AnalysisBudget {
     pub task: Duration,
     /// For the quick analysis that stands in when the budget ran out.
     pub fallback: Duration,
+    /// How long an inline call waits for its turn when the server runs as
+    /// many full analyses as it allows (see [`crate::limits`]) before it
+    /// settles for the quick analysis. Part of `inline`, not on top of it.
+    /// A task waits for as long as its budget lasts: nobody holds a
+    /// request open for it.
+    pub queue: Duration,
 }
 
 impl Default for AnalysisBudget {
@@ -789,6 +846,29 @@ impl Default for AnalysisBudget {
             inline: Duration::from_secs(45),
             task: Duration::from_secs(5 * 60),
             fallback: Duration::from_secs(10),
+            queue: Duration::from_secs(10),
+        }
+    }
+}
+
+impl AnalysisBudget {
+    /// What is left for answering once the work is done.
+    const MARGIN: Duration = Duration::from_secs(2);
+
+    /// The budget of calls that must answer within `deadline`, the limit of
+    /// a tool call. The inline analysis and its fallback together stay
+    /// under it, so that a short request timeout shortens the analysis and
+    /// never replaces the quick profile it falls back to with a timeout
+    /// error. Tasks are not held to it: they outlive the call.
+    pub(crate) fn within(self, deadline: Duration) -> Self {
+        let room = deadline.saturating_sub(Self::MARGIN);
+        let fallback = self.fallback.min(room / 2);
+        let inline = self.inline.min(room.saturating_sub(fallback));
+        AnalysisBudget {
+            inline,
+            fallback,
+            queue: self.queue.min(inline),
+            task: self.task,
         }
     }
 }
@@ -807,93 +887,193 @@ async fn get_taste_profile(context: ToolCallContext<'_, SteamMcpServer>) -> Call
     let server = context.service;
     let budget = server.analysis_budget();
     let deadline = server.tool_deadline();
-    let Prepared { call, input, .. } = match prepare::<TasteArgs>(context, TASTE_PROFILE) {
+    let limiter = server.limiter().clone();
+    let tasks = server.tasks().clone();
+    let Prepared {
+        call,
+        input,
+        admission,
+        ..
+    } = match prepare::<TasteArgs>(context, TASTE_PROFILE) {
         Ok(prepared) => prepared,
         Err(result) => return result.into(),
     };
     let full = input.depth == Some(Depth::Full);
+    let as_task = full && ClientExtensions::of(&call.context).tasks;
 
-    if full && ClientExtensions::of(&call.context).tasks {
-        let (advisor, user) = (call.advisor.clone(), call.user);
-        let started = server
-            .tasks()
-            .start(user, FULL_ANALYSIS, |progress| async move {
-                let advisor = advisor.as_ref();
-                let outcome =
-                    full_analysis(advisor, user, &progress, budget.task, budget.fallback).await;
-                conclude(TASTE_PROFILE, outcome, false)
-            });
-        match started {
-            Ok(started) => {
-                tracing::debug!(
-                    joined = started.joined,
-                    "full taste analysis runs as a task"
-                );
-                return CallToolResponse::Task(CreateTaskResult::new(started.task));
-            }
-            Err(Refused::UserLimit(limit)) => {
-                return failure(format!(
-                    "This user already has {limit} analyses running in the background. Wait for \
-                     one to finish or cancel it; do not call again right away."
-                ))
-                .into();
-            }
-            Err(Refused::ServerBusy) => {
-                return failure(
-                    "The server is running as many background analyses as it allows. Call again \
-                     in a minute, or use depth \"quick\" now."
-                        .to_owned(),
-                )
-                .into();
-            }
-            // Without an id there is no task. The inline path needs none.
-            Err(Refused::NoRandomness) => {}
-        }
+    /// How the call is answered: with a task to poll, or with the result.
+    enum Answer {
+        Task(Task),
+        Inline(ToolResult<TasteReport>),
     }
 
     let cancelled = call.context.ct.clone();
     let progress = ProgressRelay::start(&call.context);
     let work = async {
-        let (advisor, sink) = (call.advisor.as_ref(), progress.sink());
-        if full {
-            full_analysis(advisor, call.user, sink, budget.inline, budget.fallback).await
-        } else {
-            let profile = advisor
-                .taste_profile(call.user, AnalysisDepth::Quick, sink)
-                .await?;
-            Ok(taste_reply(profile, None))
+        let _slot = admission.admit().await?;
+        if as_task {
+            // What a task could only report after a poll is reported at
+            // once: the arguments were checked above, and a library that
+            // cannot be read (hidden, Steam down) fails here, as it would
+            // for a client without tasks.
+            if let Err(error) = library_is_readable(&call, budget.fallback).await {
+                return Ok(Answer::Inline(Err(error)));
+            }
+            let (advisor, user, limiter) = (call.advisor.clone(), call.user, limiter.clone());
+            let started = tasks.start(user, FULL_ANALYSIS, |progress| async move {
+                // Nobody holds a request open for a task, so it may wait
+                // for its turn as long as its budget lasts.
+                let outcome = full_analysis(
+                    &limiter,
+                    advisor.as_ref(),
+                    user,
+                    &progress,
+                    budget.task,
+                    budget.task,
+                    budget.fallback,
+                )
+                .await;
+                conclude(TASTE_PROFILE, outcome, false)
+            });
+            match started {
+                Ok(started) => {
+                    tracing::debug!(
+                        joined = started.joined,
+                        "full taste analysis runs as a task"
+                    );
+                    return Ok(Answer::Task(started.task));
+                }
+                // No room for another task, or no id to give it: the call
+                // is answered inline instead, exactly as for a client
+                // without tasks. Declaring the extension never makes the
+                // answer worse.
+                Err(refused) => {
+                    tracing::debug!(?refused, "no task; answering the full analysis inline");
+                }
+            }
         }
+        let (advisor, sink) = (call.advisor.as_ref(), progress.sink());
+        let outcome = if full {
+            let (inline, queue) = (budget.inline, budget.queue);
+            full_analysis(
+                &limiter,
+                advisor,
+                call.user,
+                sink,
+                inline,
+                queue,
+                budget.fallback,
+            )
+            .await
+        } else {
+            advisor
+                .taste_profile(call.user, AnalysisDepth::Quick, sink)
+                .await
+                .map(|profile| taste_reply(profile, None))
+        };
+        Ok::<_, Busy>(Answer::Inline(outcome))
     };
     let outcome = tokio::select! {
         outcome = tokio::time::timeout(deadline, work) => outcome,
-        () = cancelled.cancelled() => Ok(Err(Error::Cancelled)),
+        () = cancelled.cancelled() => Ok(Ok(Answer::Inline(Err(Error::Cancelled)))),
     };
     progress.finish().await;
     match outcome {
-        Ok(outcome) => conclude(TASTE_PROFILE, outcome, false).into(),
+        Ok(Ok(Answer::Task(task))) => CallToolResponse::Task(CreateTaskResult::new(task)),
+        Ok(Ok(Answer::Inline(outcome))) => conclude(TASTE_PROFILE, outcome, false).into(),
+        Ok(Err(busy)) => too_many_calls(TASTE_PROFILE, busy).into(),
         Err(_) => timed_out(TASTE_PROFILE, deadline).into(),
     }
 }
 
-/// A full analysis that always comes back: with the full profile, or, when
-/// `budget` runs out, with the quick profile and a flag saying so.
+/// Checks the one thing a taste analysis cannot do without, the user's
+/// library, before a task is started for it.
 ///
-/// The domain has no notion of a deadline; dropping its future stops it.
-/// What it fetched until then is in the store cache, which is why the
-/// quick analysis afterwards is cheap and why calling again gets further.
+/// It is the first thing the analysis loads, and the answer is cached, so
+/// asking here costs the analysis nothing. A library that is slow to load
+/// is not a broken one: after `patience` the task is started anyway and
+/// waits where this call cannot.
+async fn library_is_readable(call: &Call, patience: Duration) -> Result<(), Error> {
+    let first_row = LibraryQuery {
+        limit: 1,
+        ..LibraryQuery::default()
+    };
+    match tokio::time::timeout(patience, call.advisor.library(call.user, &first_row)).await {
+        Ok(page) => page.map(|_| ()),
+        Err(_) => Ok(()),
+    }
+}
+
+/// A full analysis that always comes back: with the full profile, or with
+/// the quick profile and a flag saying why it is not the full one.
+///
+/// `budget` covers waiting for a turn and the analysis; of it, at most
+/// `wait` is spent waiting (see [`Limiter::analysis_slot`]). The domain has
+/// no notion of a deadline; dropping its future stops it. What it fetched
+/// until then is in the store cache, which is why the quick analysis
+/// afterwards is cheap and why calling again gets further.
 async fn full_analysis(
+    limiter: &Arc<Limiter>,
     advisor: &dyn Advisor,
     user: SteamId,
     progress: &dyn ProgressSink,
     budget: Duration,
+    wait: Duration,
     fallback: Duration,
 ) -> ToolResult<TasteReport> {
-    let full = advisor.taste_profile(user, AnalysisDepth::Full, progress);
-    if let Ok(profile) = tokio::time::timeout(budget, full).await {
-        // Whatever the domain could not cover (store data that failed to
-        // load) is in the profile's own `coverage`.
-        return Ok(taste_reply(profile?, None));
-    }
+    let started = tokio::time::Instant::now();
+    let wait = wait.min(budget);
+    // Asked without waiting first, so that only a call that really has to
+    // wait reports that it does.
+    let slot = match limiter.analysis_slot(user, Duration::ZERO).await {
+        Err(Busy::OwnAnalysis | Busy::Server) if !wait.is_zero() => {
+            progress.report(0, 1, "Waiting for a turn");
+            limiter.analysis_slot(user, wait).await
+        }
+        granted_or_refused => granted_or_refused,
+    };
+    let partial = match slot {
+        Ok(_slot) => {
+            let left = budget.saturating_sub(started.elapsed());
+            let full = advisor.taste_profile(user, AnalysisDepth::Full, progress);
+            if let Ok(profile) = tokio::time::timeout(left, full).await {
+                // Whatever the domain could not cover (store data that
+                // failed to load) is in the profile's own `coverage`.
+                return Ok(taste_reply(profile?, None));
+            }
+            PartialAnalysis {
+                reason: PartialReason::TimeBudget,
+                message: format!(
+                    "The full analysis did not finish within {} seconds, so this is the quick \
+                     profile of the most played games. What was fetched is cached: call again \
+                     with depth \"full\" to continue.",
+                    budget.as_secs()
+                ),
+            }
+        }
+        Err(busy) => PartialAnalysis {
+            reason: PartialReason::Busy,
+            message: format!(
+                "{} So this is the quick profile of the most played games.",
+                match busy {
+                    Busy::Starts { limit, window } => format!(
+                        "No full analysis was run: {limit} were already started for this user \
+                         in the last {} minutes, the most this server runs. Do not ask for \
+                         depth \"full\" again before some of that time has passed.",
+                        window.as_secs() / 60
+                    ),
+                    Busy::OwnAnalysis => "No second full analysis was started: one is already \
+                                          running for this user. Wait for it rather than calling \
+                                          again."
+                        .to_owned(),
+                    Busy::Server | Busy::Calls(_) => "No full analysis was run: the server is \
+                                                      running as many as it allows at once. Call \
+                                                      again with depth \"full\" in a minute."
+                        .to_owned(),
+                }
+            ),
+        },
+    };
 
     let quick = advisor.taste_profile(user, AnalysisDepth::Quick, &NoProgress);
     let profile = tokio::time::timeout(fallback, quick)
@@ -904,19 +1084,12 @@ async fn full_analysis(
             message: format!(
                 "the taste analysis did not finish within {} seconds; what was fetched is \
                  cached, so calling again continues from there",
-                (budget + fallback).as_secs()
+                started.elapsed().as_secs()
             ),
         })??;
-    // On a small library the quick analysis already covers everything.
-    let partial = (!profile.coverage.complete).then(|| PartialAnalysis {
-        reason: PartialReason::TimeBudget,
-        message: format!(
-            "The full analysis did not finish within {} seconds, so this is the quick profile \
-             of the most played games. What was fetched is cached: call again with depth \
-             \"full\" to continue.",
-            budget.as_secs()
-        ),
-    });
+    // On a small library the quick analysis already covers everything, and
+    // then it is what was asked for.
+    let partial = (!profile.coverage.complete).then_some(partial);
     Ok(taste_reply(profile, partial))
 }
 
@@ -999,7 +1172,7 @@ async fn find_deals(call: Call, args: DealsArgs) -> ToolResult<DealSet> {
             .transpose()?,
         max_price_cents: args
             .max_price
-            .map(|amount| minor_units(amount, "max_price"))
+            .map(|Decimal(amount)| minor_units(amount, "max_price"))
             .transpose()?,
         limit: page_size(args.limit, 10, 50)?,
     };
@@ -1033,7 +1206,7 @@ async fn recommend_games(
     let exclude_traits = clean_traits(args.exclude_traits, "exclude_traits")?;
     let max_price_cents = args
         .max_price
-        .map(|amount| minor_units(amount, "max_price"))
+        .map(|Decimal(amount)| minor_units(amount, "max_price"))
         .transpose()?;
     let limit = page_size(args.limit, 8, 20)?;
     let similar = resolve_all(&call, &args.similar_to.unwrap_or_default(), "similar_to").await?;
@@ -1068,7 +1241,7 @@ async fn recommend_games(
 // ---------------------------------------------------------------------------
 
 async fn save_memory(call: Call, args: SaveMemoryArgs) -> ToolResult<WithResolved<SavedMemory>> {
-    let text = validate_text(&args.text)?;
+    let text = memory_text(&args.text)?;
     let expires_at = expiry(call.clock.as_ref(), args.expires_in_days)?;
     let (rule, resolved) = match args.rule {
         Some(input) => {
@@ -1138,7 +1311,7 @@ async fn update_memory(call: Call, args: UpdateMemoryArgs) -> ToolResult<WithRes
         None => (clear_rule.then_some(None), None),
     };
     let patch = MemoryPatch {
-        text: args.text.as_deref().map(validate_text).transpose()?,
+        text: args.text.as_deref().map(memory_text).transpose()?,
         rule,
         expires_at: match new_expiry {
             Some(at) => Some(Some(at)),
@@ -1211,10 +1384,10 @@ mod tests {
     #[test]
     fn page_sizes_default_and_reject_what_the_schema_excludes() {
         assert_eq!(page_size(None, 50, 200).ok(), Some(50));
-        assert_eq!(page_size(Some(7), 50, 200).ok(), Some(7));
-        assert_eq!(page_size(Some(200), 50, 200).ok(), Some(200));
-        for bad in [0, 201, u32::MAX] {
-            let text = message(page_size(Some(bad), 50, 200).expect_err("out of range"));
+        assert_eq!(page_size(Some(Whole(7)), 50, 200).ok(), Some(7));
+        assert_eq!(page_size(Some(Whole(200)), 50, 200).ok(), Some(200));
+        for bad in [-1, 0, 201, i64::from(u32::MAX), i64::MAX] {
+            let text = message(page_size(Some(Whole(bad)), 50, 200).expect_err("out of range"));
             assert_eq!(text, "`limit` must be a whole number from 1 to 200");
         }
     }
@@ -1223,11 +1396,14 @@ mod tests {
     fn expiry_counts_days_from_now_within_ten_years() {
         let clock = FixedNow(1_000);
         assert_eq!(expiry(&clock, None).ok(), Some(None));
-        assert_eq!(expiry(&clock, Some(2)).ok(), Some(Some(1_000 + 2 * 86_400)));
-        assert!(expiry(&clock, Some(3650)).is_ok());
+        assert_eq!(
+            expiry(&clock, Some(Whole(2))).ok(),
+            Some(Some(1_000 + 2 * 86_400))
+        );
+        assert!(expiry(&clock, Some(Whole(3650))).is_ok());
         // The error names the parameter of the tool, not a stored field.
-        for bad in [0, 3651, 99_999, u32::MAX] {
-            let text = message(expiry(&clock, Some(bad)).expect_err("out of range"));
+        for bad in [-3, 0, 3651, 99_999, i64::MAX] {
+            let text = message(expiry(&clock, Some(Whole(bad))).expect_err("out of range"));
             assert_eq!(
                 text,
                 "`expires_in_days` must be a whole number from 1 to 3650"
@@ -1237,11 +1413,58 @@ mod tests {
 
     #[test]
     fn percentages_keep_to_their_declared_range() {
-        assert_eq!(percent(0, "min_discount_percent", 0).ok(), Some(0));
-        assert_eq!(percent(100, "rule.percent", 1).ok(), Some(100));
-        let text = message(percent(0, "rule.percent", 1).expect_err("zero"));
-        assert_eq!(text, "`rule.percent` must be a whole number from 1 to 100");
-        assert!(percent(101, "rule.percent", 1).is_err());
+        assert_eq!(percent(Whole(0), "min_discount_percent", 0).ok(), Some(0));
+        assert_eq!(
+            percent(Whole(100), "min_discount_percent", 0).ok(),
+            Some(100)
+        );
+        for bad in [-1, 101, 255, 256] {
+            let text =
+                message(percent(Whole(bad), "min_discount_percent", 0).expect_err("out of range"));
+            assert_eq!(
+                text,
+                "`min_discount_percent` must be a whole number from 0 to 100"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_text_errors_name_the_parameter() {
+        assert_eq!(memory_text("  a\tb  ").ok(), Some("a b".to_owned()));
+        let empty = message(memory_text("   ").expect_err("empty"));
+        assert_eq!(empty, "`text` is empty");
+        let long = message(memory_text(&"x".repeat(501)).expect_err("too long"));
+        assert!(
+            long.starts_with("`text` is longer than 500 characters"),
+            "{long}"
+        );
+        let control = message(memory_text("a\u{0007}b").expect_err("control"));
+        assert!(
+            control.starts_with("`text` contains control characters"),
+            "{control}"
+        );
+    }
+
+    #[test]
+    fn a_short_tool_deadline_shortens_the_analysis_and_keeps_the_fallback() {
+        let budget = AnalysisBudget::default();
+        let roomy = budget.within(Duration::from_secs(100));
+        assert_eq!(
+            roomy, budget,
+            "the default deadline leaves the defaults alone"
+        );
+        // `--request-timeout 30` gives a tool deadline of 27 seconds.
+        let tight = budget.within(Duration::from_secs(27));
+        assert_eq!(tight.fallback, Duration::from_secs(10));
+        assert_eq!(tight.inline, Duration::from_secs(15));
+        assert!(tight.inline + tight.fallback < Duration::from_secs(27));
+        assert_eq!(tight.task, budget.task, "a task outlives the call");
+        for seconds in [0, 1, 3, 9, 27, 45, 58, 100, 600] {
+            let deadline = Duration::from_secs(seconds);
+            let fitted = budget.within(deadline);
+            assert!(fitted.inline + fitted.fallback <= deadline, "{seconds}");
+            assert!(fitted.queue <= fitted.inline, "{seconds}");
+        }
     }
 
     #[test]

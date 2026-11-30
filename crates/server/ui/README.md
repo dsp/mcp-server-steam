@@ -69,7 +69,7 @@ and reads exactly these fields back, so the two sides cannot drift apart unnotic
 
 | Call | Arguments sent | Result read |
 | --- | --- | --- |
-| `save_memory` (recommendations, "Not interested") | `{ "text": "Not interested in <name>", "rule": { "type": "game_feedback", "game": "<app id as a string>", "verdict": "not_interested" } }` (the tool input names the game by reference; the stored rule comes back with `app_id` and `name`) | `structuredContent.memory.id` (falls back to `structuredContent.id`). Without an id the card is still dismissed but offers no undo. |
+| `save_memory` (recommendations, "Not interested") | `{ "text": "Not interested (marked in the recommendations view)", "rule": { "type": "game_feedback", "game": "<app id as a string>", "verdict": "not_interested" } }` (the game is named by its app id only, never by the name the store gave it; the stored rule comes back with `app_id` and `name`) | `structuredContent.memory.id` (falls back to `structuredContent.id`). Without an id the card is still dismissed but offers no undo. |
 | `delete_memory` (recommendations undo, memories delete) | `{ "id": "<memory id>" }` | Only success or failure. |
 | `save_memory` (memories, "Add note") | `{ "text": "<note>" }` | `structuredContent.memory` (or a bare `Memory`); `structuredContent.replaced.id` is removed from the list. Without a memory the view calls `list_memories`. |
 | `update_memory` | `{ "id": "<memory id>", "text": "<new text>" }` | `structuredContent.memory` (or a bare `Memory`). Without one the view keeps its own edited copy. |
@@ -122,9 +122,14 @@ Behaviour worth knowing:
 
 Text sent to the model:
 
-- Recommendations, "Tell me more": `Should I buy "<name>" (Steam app <id>)? Give me buy advice.`
-- Recommendations, after each dismissal or undo: `In the recommendations view the user marked these games as not interested (saved as memories): "A", "B".`
-- Memories, after each change: `The user changed their saved memories in the memories view: <up to eight changes>. <n> memories now. Call list_memories before relying on them.`
+- Recommendations, "Tell me more", as a `user` message: `Should I buy Steam app <id> ("<name>")? Give me buy advice.`
+- Recommendations, after each dismissal or undo: `In the recommendations view the user marked these games as not interested (saved as memories): Steam app <id> ("A"), Steam app <id> ("B").`
+- Memories, after each change: `The user changed their saved memories in the memories view: <up to eight changes>. <n> memories now. Call list_memories before relying on them.` A change reads `added the note "<text>"`, `edited <id> to "<text>"` or `deleted <id> "<text>"`.
+
+A game name comes from a store page and memory text may come from one, so neither reaches the model
+as written. The app id is the reference. Names and memory text are cut to 80 characters and passed
+through `sanitize()`, which leaves no quotation mark of any kind in them, and only then put between
+double quotes: the quoted value ends where the view closes it.
 
 ## Security model
 
@@ -144,9 +149,14 @@ pages anyone can publish, memory text may have been written by a model that read
   `steamcommunity.com` (no port, no credentials); the normalised URL is what gets opened.
 - Each file carries its own `<meta>` CSP (`default-src 'none'`, images from the nine origins only,
   no `connect-src`), so the views stay locked down on hosts that ignore `_meta.ui.csp`.
-- Text that leaves the view (chat message, memory text, model context, accessible names) passes
-  through `clean()`: control, format and bidi characters removed, whitespace collapsed, length
-  capped. On screen, inline elements carrying untrusted text use `unicode-bidi: isolate`.
+- Text that leaves the view (chat message, model context, accessible names) passes through
+  `sanitize()`, a port of `sanitize` in `src/render.rs`: one line, nothing invisible, every
+  quotation mark turned into `'`, no heading marker, field separator or memory tag, length capped.
+  `tests/sanitize-vectors.json` holds the two implementations to each other: a Rust test and
+  `sanitize.test.mjs` both reproduce every vector, so a change to one side fails until the other
+  follows. On screen, inline elements carrying untrusted text use `unicode-bidi: isolate`.
+- Labels for enum values are looked up with `pick()`, by own keys only. A value such as
+  `constructor` is shown as text like any other unknown value.
 - Names are clamped to three lines, long strings wrap (`overflow-wrap: anywhere`), so no value can
   cause horizontal scrolling or push controls off screen.
 
@@ -213,7 +223,8 @@ npm run shots -- /some/dir        # screenshots of every view, light and dark, a
 | `static.test.mjs` | Shared blocks identical, self-contained files, banned constructs, allow-lists in step with `resources.json` and this README, size budget |
 | `protocol.test.mjs` | Handshake, loading, text fallback, error, cancelled, theming, safe areas, size reports, teardown, ping, spoofed messages, timeouts, no host, network allow-list, 320 px |
 | `recommendations.test.mjs`, `buy-advice.test.mjs`, `memories.test.mjs` | Rendering of every sample, every action's outgoing request with exact params, host denial paths, keyboard use |
-| `hostile.test.mjs` | Markup, script URLs, long strings, bidi overrides, wrong types and hostile URLs in every field |
+| `hostile.test.mjs` | Markup, script URLs, long strings, bidi overrides, wrong types and hostile URLs in every field; names and memory text that try to leave their quotes |
+| `sanitize.test.mjs` | The views' `sanitize()` against the vectors it shares with the server, and its invariants on generated text |
 
 ## Known gaps
 
@@ -222,7 +233,7 @@ npm run shots -- /some/dir        # screenshots of every view, light and dark, a
 - No real host (Claude, ChatGPT, VS Code) has rendered these yet; only the reference `AppBridge`.
   How strictly real hosts apply `csp` and `prefersBorder` is unverified.
 - The views are English only; numbers, money and dates follow the viewer's locale.
-- Each file is 27 to 31 KB, above the 25 KB target, mostly because the bridge and theme are
-  duplicated per file by design. `static.test.mjs` holds them under 32 KB.
+- Each file is 31 to 34 KB, above the 25 KB target, mostly because the bridge, the theme and the
+  sanitiser are duplicated per file by design. `static.test.mjs` holds them under 36 KB.
 - Undo in the recommendations view exists only while the card is on screen; after a new tool
   result the memory can be removed from the memories view.

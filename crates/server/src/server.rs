@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CancelTaskParams, DiscoverResult,
-    GetPromptRequestParams, GetPromptResponse, GetSkillRequestParams, GetSkillResult,
-    GetTaskParams, GetTaskResult, Implementation, ListPromptsResult, ListResourceTemplatesResult,
-    ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
-    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities,
-    ServerConfig, Tool, UpdateTaskParams,
+    CacheScope, CallToolRequestParams, CallToolResponse, CancelTaskParams, CustomRequest,
+    CustomResult, DiscoverResult, ErrorCode, GetPromptRequestParams, GetPromptResponse,
+    GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult, Implementation,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, ServerCapabilities, ServerConfig, Tool, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -26,6 +26,7 @@ use steam_mcp_core::ports::Clock;
 
 use crate::capabilities::ClientExtensions;
 use crate::identity::Identity;
+use crate::limits::{Limiter, Limits};
 use crate::skills::{self, SkillCatalog};
 use crate::tasks::{TaskLimits, TaskRegistry};
 use crate::tools::AnalysisBudget;
@@ -106,6 +107,8 @@ pub struct SteamMcpServer {
     /// Background analyses. The one piece of state that outlives a
     /// request; clones of the server share it.
     tasks: TaskRegistry,
+    /// How much one user may ask at once. Shared by clones, like the tasks.
+    limiter: Arc<Limiter>,
     budget: AnalysisBudget,
     tool_deadline: Duration,
     legacy_protocol: bool,
@@ -125,6 +128,7 @@ impl SteamMcpServer {
         }
         SteamMcpServer {
             tasks: TaskRegistry::new(TaskLimits::default(), services.clock.clone()),
+            limiter: Limiter::new(Limits::default()),
             shared: Arc::new(Shared {
                 advisor: services.advisor,
                 clock: services.clock,
@@ -162,6 +166,13 @@ impl SteamMcpServer {
     /// Replaces the time budgets of a full taste analysis.
     pub fn with_analysis_budget(mut self, budget: AnalysisBudget) -> Self {
         self.budget = budget;
+        self
+    }
+
+    /// Replaces how much one user may ask of the server at once. Call
+    /// before serving: the server starts over with nothing in flight.
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limiter = Limiter::new(limits);
         self
     }
 
@@ -208,8 +219,16 @@ impl SteamMcpServer {
         &self.tasks
     }
 
+    pub(crate) fn limiter(&self) -> &Arc<Limiter> {
+        &self.limiter
+    }
+
+    /// The time budgets of a full analysis, fitted into the deadline of a
+    /// tool call: whatever the transport's request timeout was set to, an
+    /// inline analysis gives up early enough to still answer with the quick
+    /// profile.
     pub(crate) fn analysis_budget(&self) -> AnalysisBudget {
-        self.budget
+        self.budget.within(self.tool_deadline)
     }
 
     /// The user a `tasks/*` request acts as. A request without a user owns
@@ -358,15 +377,18 @@ impl ServerHandler for SteamMcpServer {
     ) -> Result<ListResourcesResult, ErrorData> {
         single_page(request)?;
         // The user's data, and the views for a client that renders them
-        // (`crate::ui` says why only then). Either variant is the same for
-        // every user, so the list stays publicly cacheable.
+        // (`crate::ui` says why only then). The answer therefore depends on
+        // what the request declared, which no cache key covers: a cache
+        // shared between clients could hand a UI host the list without the
+        // views, or the other way round. So it is for the asking client's
+        // own cache only, where what is declared does not change.
         let mut listed = resources::list();
         if ClientExtensions::of(&context).ui {
             listed.extend(ui::resources());
         }
         Ok(ListResourcesResult::with_all_items(listed)
             .with_ttl_ms(STATIC_LIST_TTL_MS)
-            .with_cache_scope(CacheScope::Public))
+            .with_cache_scope(CacheScope::Private))
     }
 
     async fn list_resource_templates(
@@ -434,7 +456,13 @@ impl ServerHandler for SteamMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<GetSkillResult, ErrorData> {
         let skill = self.shared.skills.get(&request.uri).ok_or_else(|| {
-            ErrorData::invalid_params(format!("no skill is served at {}", request.uri), None)
+            ErrorData::invalid_params(
+                format!(
+                    "no skill is served at {}; skills/list has the URIs",
+                    errors::shown_uri(&request.uri)
+                ),
+                None,
+            )
         })?;
         Ok(GetSkillResult::new(skill)
             .with_ttl_ms(skills::ttl_ms())
@@ -485,6 +513,50 @@ impl ServerHandler for SteamMcpServer {
             Err(unknown_task())
         }
     }
+
+    /// A request rmcp could not read as one of the protocol's lands here,
+    /// with its method. For a method this server does serve, that means
+    /// the parameters were malformed (`tasks/get` without a `taskId`,
+    /// `tools/call` with `arguments` as an array), which is "invalid
+    /// params", not "method not found": the latter tells a client to stop
+    /// using a method that works.
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        match expected_params(&request.method) {
+            Some(expected) => Err(ErrorData::invalid_params(
+                format!("malformed params for {}: {expected}", request.method),
+                None,
+            )),
+            None => Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                crate::render::sanitize(&request.method, 64),
+                None,
+            )),
+        }
+    }
+}
+
+/// What the parameters of a method this server serves look like, for the
+/// error a malformed request gets. `None` for a method it does not serve.
+fn expected_params(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "tools/call" => "`name` must be a string and `arguments`, if present, an object",
+        "prompts/get" => {
+            "`name` must be a string and `arguments`, if present, an object of strings"
+        }
+        "resources/read" | "skills/get" => "`uri` must be a string",
+        "tasks/get" | "tasks/cancel" | "tasks/update" => "`taskId` must be a string",
+        "tools/list"
+        | "prompts/list"
+        | "resources/list"
+        | "resources/templates/list"
+        | "skills/list" => "`cursor`, if present, must be a string",
+        "server/discover" | "ping" => "`params`, if present, must be an object",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

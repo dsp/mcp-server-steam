@@ -46,6 +46,7 @@ pub mod http;
 pub mod identity;
 #[cfg(feature = "interop")]
 pub mod interop;
+mod limits;
 pub mod maintenance;
 pub mod params;
 mod progress;
@@ -66,6 +67,7 @@ mod ui;
 pub use app::run;
 pub use config::{Cli, Config};
 pub use identity::{AuthedUser, Identity, NoUser, PendingUser};
+pub use limits::Limits;
 pub use secret::Secret;
 pub use server::{Services, SteamMcpServer};
 pub use stdio::serve_stdio;

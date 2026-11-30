@@ -1079,7 +1079,9 @@ Notes from the user's memories (not applied automatically; weigh them yourself):
         );
         let empty = DealSet {
             items: Vec::new(),
+            excluded: Vec::new(),
             notes: Vec::new(),
+            degraded: false,
             caveats: vec!["wishlist is private".to_owned()],
         };
         assert_eq!(

@@ -551,6 +551,35 @@ async fn health_check_answers_without_touching_anything() {
 }
 
 #[tokio::test]
+async fn the_root_says_what_is_served_and_where() {
+    // Somebody who opens the address in a browser, or asks with curl
+    // whether anything is there, used to get an empty 404.
+    let running = start(|config| config.auth = token_auth()).await;
+    let response = send(running.http.get(running.url("/"))).await;
+    assert_eq!(response.status(), StatusCode::OK, "no token needed");
+    assert_eq!(content_type(&response), "text/plain; charset=utf-8");
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = response.text().await.expect("body");
+    // The name, the version, the path, and nothing else: it answers
+    // anybody, so no configuration, no user and no secret.
+    assert_eq!(
+        body,
+        format!(
+            "mcp-server-steam {}\nMCP is served at /mcp\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    let head = send(running.http.head(running.url("/"))).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    // It is a page to read, not an endpoint.
+    for method in [reqwest::Method::POST, reqwest::Method::DELETE] {
+        let response = send(running.http.request(method.clone(), running.url("/"))).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method}");
+    }
+    assert!(running.stub.calls().is_empty());
+}
+
+#[tokio::test]
 async fn unknown_hosts_are_rejected() {
     let running = start(|config| {
         config.public_url = Some("https://steam.example.com".parse().expect("url"));
@@ -576,6 +605,11 @@ async fn unknown_hosts_are_rejected() {
     ] {
         let response = send(with_host(rebinding)).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{rebinding}");
+        assert_eq!(
+            response.text().await.expect("body"),
+            "Forbidden: Host header is not allowed",
+            "{rebinding}"
+        );
     }
     assert_eq!(
         running.stub.calls().len(),

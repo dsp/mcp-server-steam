@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! connection ─▶ cap on connections, header timeout, header size limit
-//! request ─▶ deadline ─▶ caller address ─▶ cap per caller ─┬─▶ origin check ─┬─▶ GET  /healthz
-//!                                                          │                 └─▶ gzip ─▶ auth ─▶ body deadline ─▶ rmcp ─▶ SteamMcpServer
-//!                                                          │                     (Host allow-list, body limit,
-//!                                                          │                      protocol headers, POST only)
+//! request ─▶ deadline ─▶ caller address ─▶ cap per caller ─┬─▶ origin check ─┬─▶ GET  /healthz, GET /
+//!                                                          │                 └─▶ gzip ─▶ auth ─▶ body deadline ─▶ Host check ─▶ rmcp ─▶ SteamMcpServer
+//!                                                          │                     (Host allow-list again, body
+//!                                                          │                      limit, protocol headers, POST only)
 //!                                                          └─▶ OAuth endpoints (`--auth oauth` only, see `oauth`)
 //! ```
 //!
@@ -24,6 +24,7 @@
 pub mod admission;
 pub mod auth;
 pub mod client_ip;
+pub mod host;
 pub mod oauth;
 pub mod origin;
 
@@ -61,6 +62,9 @@ use crate::server::SteamMcpServer;
 pub const MCP_PATH: &str = "/mcp";
 /// Path of the liveness probe.
 pub const HEALTH_PATH: &str = "/healthz";
+/// Path that says what this server is, for somebody who opens its address
+/// in a browser.
+pub const ABOUT_PATH: &str = "/";
 
 /// Largest accepted request body. Tool calls are a few hundred bytes; a
 /// megabyte leaves room for any honest client and none for abuse.
@@ -194,21 +198,54 @@ pub fn check_exposure(
     }
 }
 
-/// Whether the server authenticates callers behind a proxy that does not
-/// say who they are. Limits per address are then limits for everybody,
-/// which the operator should know.
+/// Whether sign-ins happen behind a proxy that does not say who the
+/// callers are. The limits per address on starting a sign-in and on
+/// registering a client are then limits for everybody, which the operator
+/// should know. Only the oauth mode has such limits: with static tokens or
+/// without authentication there is no sign-in to slow down.
 fn shares_one_caller_address(config: &HttpConfig) -> bool {
-    config.auth.authenticates()
-        && !config.client_ip.tells_callers_apart()
-        && config
-            .public_url
-            .as_ref()
-            .is_some_and(|url| !url.origin().is_loopback())
+    sign_ins_share_one_address(
+        matches!(config.auth, AuthMode::OAuth(_)),
+        &config.client_ip,
+        config.public_url.as_ref(),
+    )
 }
 
-/// The `Host` values rmcp accepts: loopback names always (health checks,
-/// local clients), the public URL's host, and the specific address the
-/// server listens on. Anything else is treated as DNS rebinding.
+fn sign_ins_share_one_address(
+    has_sign_ins: bool,
+    client_ip: &ClientIpSource,
+    public_url: Option<&PublicUrl>,
+) -> bool {
+    has_sign_ins
+        && !client_ip.tells_callers_apart()
+        && public_url.is_some_and(|url| !url.origin().is_loopback())
+}
+
+/// What to tell the operator of a server that other machines can connect
+/// to and that has no `--public-url`: which `Host` values are accepted, and
+/// the option that accepts the one their clients send.
+fn host_advice(address: SocketAddr) -> String {
+    let port = address.port();
+    if address.ip().is_unspecified() {
+        format!(
+            "no --public-url is set, so only requests addressed to localhost are accepted. \
+             Clients that use this machine's address or name get \"403 Forbidden: Host header \
+             is not allowed\". Add --public-url http://<address>:{port} with the address or \
+             host name those clients use"
+        )
+    } else {
+        format!(
+            "no --public-url is set, so only requests addressed to {} or localhost are \
+             accepted. Clients that use a host name get \"403 Forbidden: Host header is not \
+             allowed\". For a host name, add --public-url http://<name>:{port}",
+            address.ip()
+        )
+    }
+}
+
+/// The `Host` values that are accepted: loopback names always (health
+/// checks, local clients), the public URL's host, and the specific address
+/// the server listens on. Anything else is treated as DNS rebinding.
 fn allowed_hosts(config: &HttpConfig) -> Vec<String> {
     let mut hosts = vec![
         "localhost".to_owned(),
@@ -240,6 +277,8 @@ fn build_router(
     config: &HttpConfig,
     shutdown: CancellationToken,
 ) -> Router {
+    let hosts = allowed_hosts(config);
+    let host_rules = Arc::new(host::HostRules::new(&hosts));
     let mcp_config = StreamableHttpServerConfig::default()
         // No sessions for anyone: legacy peers are served statelessly too.
         .with_legacy_session_mode(false)
@@ -248,7 +287,7 @@ fn build_router(
         // without it is refused up front only when they are not welcome
         // (`--strict-protocol`).
         .with_stateless_protocol_metadata_required(!server.accepts_legacy_protocol())
-        .with_allowed_hosts(allowed_hosts(config))
+        .with_allowed_hosts(hosts)
         .with_max_request_body_bytes(config.max_body_bytes)
         .with_cancellation_token(shutdown);
     let mcp = StreamableHttpService::new(
@@ -260,9 +299,12 @@ fn build_router(
     // check and only ever sees its responses; by default it leaves event
     // streams (progress) and tiny bodies alone. A request that is refused
     // by the auth check never has its body read; one that passes (or, with
-    // `--auth none`, any) has a deadline for it.
+    // `--auth none`, any) has a deadline for it. The Host check is the
+    // innermost: the library would make it at this point too, and louder
+    // (see `host`).
     let protected = Router::new()
         .route_service(MCP_PATH, mcp)
+        .layer(middleware::from_fn_with_state(host_rules, host::check_host))
         .layer(middleware::from_fn_with_state(
             admission::BODY_READ_TIMEOUT,
             admission::bound_body,
@@ -275,6 +317,11 @@ fn build_router(
     let origins = OriginPolicy::new(config.public_url.as_ref(), &config.allowed_origins);
     let mut app = Router::new()
         .route(HEALTH_PATH, get(health))
+        // Anything but a GET finds nothing there, as before.
+        .route(
+            ABOUT_PATH,
+            get(about).fallback(|| async { StatusCode::NOT_FOUND }),
+        )
         .merge(protected)
         .layer(middleware::from_fn_with_state(
             Arc::new(origins),
@@ -317,6 +364,25 @@ async fn health() -> Response {
             (header::CACHE_CONTROL, "no-store"),
         ],
         "{\"status\":\"ok\"}",
+    )
+        .into_response()
+}
+
+/// What somebody sees who opens the server's address in a browser, or
+/// asks it with curl whether anything is there: what this is and where MCP
+/// is served. Nothing about the configuration, Steam or any user: it
+/// answers unauthenticated callers.
+async fn about() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        format!(
+            "{} {}\nMCP is served at {MCP_PATH}\n",
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_PKG_VERSION")
+        ),
     )
         .into_response()
 }
@@ -532,10 +598,7 @@ pub async fn serve_on(
         tracing::warn!(%address, "serving WITHOUT authentication where other machines can reach it");
     }
     if remote && config.public_url.is_none() {
-        tracing::warn!(
-            "no --public-url set: clients must use the listen address or localhost as host name, \
-             other Host headers are rejected"
-        );
+        tracing::warn!("{}", host_advice(address));
     }
     if shares_one_caller_address(&config) {
         tracing::warn!(
@@ -691,21 +754,69 @@ mod tests {
             tokens: auth::TokenSet::new(&[secret]).expect("token"),
             user: steam_mcp_core::SteamId::new(76_561_197_960_287_930).expect("valid id"),
         };
-        let mut config = HttpConfig::new("127.0.0.1:8080".parse().expect("address"), token);
-        assert!(!shares_one_caller_address(&config), "nothing in front");
-        config.public_url = Some("http://localhost:8080".parse().expect("url"));
-        assert!(!shares_one_caller_address(&config), "this machine only");
-        config.public_url = Some("https://steam.example.com".parse().expect("url"));
-        assert!(shares_one_caller_address(&config));
-        config.client_ip.header = Some(http::HeaderName::from_static("x-forwarded-for"));
+        // Where users sign in, the limits on sign-ins are what is shared.
+        let local: PublicUrl = "http://localhost:8080".parse().expect("url");
+        let public: PublicUrl = "https://steam.example.com".parse().expect("url");
+        let unnamed = ClientIpSource::default();
+        let named = ClientIpSource {
+            header: Some(http::HeaderName::from_static("x-forwarded-for")),
+            ..ClientIpSource::default()
+        };
         assert!(
-            !shares_one_caller_address(&config),
+            !sign_ins_share_one_address(true, &unnamed, None),
+            "nothing in front"
+        );
+        assert!(
+            !sign_ins_share_one_address(true, &unnamed, Some(&local)),
+            "this machine only"
+        );
+        assert!(sign_ins_share_one_address(true, &unnamed, Some(&public)));
+        assert!(
+            !sign_ins_share_one_address(true, &named, Some(&public)),
             "the proxy says who calls"
         );
-        // Without authentication there is nothing that is limited per caller.
+        assert!(
+            !sign_ins_share_one_address(false, &unnamed, Some(&public)),
+            "no sign-ins"
+        );
+
+        // Static tokens and no authentication have no sign-in, so there is
+        // nothing to warn about, whatever is in front.
+        let mut config = HttpConfig::new("127.0.0.1:8080".parse().expect("address"), token);
+        config.public_url = Some(public.clone());
+        assert!(!shares_one_caller_address(&config), "token mode");
         let mut open = self::config("127.0.0.1:8080");
-        open.public_url = Some("https://steam.example.com".parse().expect("url"));
-        assert!(!shares_one_caller_address(&open));
+        open.public_url = Some(public);
+        assert!(!shares_one_caller_address(&open), "no authentication");
+    }
+
+    #[test]
+    fn without_a_public_url_the_start_names_the_option_that_lets_other_machines_in() {
+        // Every address: nothing but localhost is accepted as Host.
+        let any = host_advice("0.0.0.0:18097".parse().expect("address"));
+        for needle in [
+            "no --public-url is set",
+            "only requests addressed to localhost are accepted",
+            "403 Forbidden: Host header is not allowed",
+            "Add --public-url http://<address>:18097",
+        ] {
+            assert!(any.contains(needle), "{any}");
+        }
+        assert!(
+            host_advice("[::]:8080".parse().expect("address"))
+                .contains("--public-url http://<address>:8080")
+        );
+        // One address: that address is accepted too, a name for it is not.
+        let one = host_advice("192.168.1.20:8080".parse().expect("address"));
+        for needle in [
+            "only requests addressed to 192.168.1.20 or localhost are accepted",
+            "add --public-url http://<name>:8080",
+        ] {
+            assert!(one.contains(needle), "{one}");
+        }
+        // The advice and the allow-list agree.
+        assert!(allowed_hosts(&config("192.168.1.20:8080")).contains(&"192.168.1.20".to_owned()));
+        assert!(!allowed_hosts(&config("0.0.0.0:18097")).contains(&"0.0.0.0".to_owned()));
     }
 
     #[test]

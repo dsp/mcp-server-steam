@@ -258,7 +258,12 @@
     "played_games": 148,
     "games_with_metadata": 120,
     "hours_covered": 0.93,
-    "complete": false
+    "complete": true,
+    "sampled": {
+      "analysed": 120,
+      "total": 148,
+      "playtime_share": 0.93
+    }
   },
   "caveats": [
     "Your wishlist is private on Steam, so only wishlist games seen earlier were considered.",

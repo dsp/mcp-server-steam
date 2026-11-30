@@ -149,6 +149,7 @@ async fn an_answer_missing_pages_it_needed_is_partial_and_counts_them() {
 
     let profile = world.taste().await;
     assert!(!profile.coverage.complete);
+    assert!(profile.degraded, "the profile says that data is missing");
     assert_eq!(profile.coverage.games_with_metadata, 3);
     let counts = profile.store_gaps.unwrap();
     assert_eq!((counts.looked_up, counts.not_loaded), (4, 1));
@@ -165,6 +166,7 @@ async fn an_answer_missing_pages_it_needed_is_partial_and_counts_them() {
     assert!(set.caveats.is_empty(), "{:?}", set.caveats);
     let profile = world.taste().await;
     assert!(profile.coverage.complete && profile.caveats.is_empty());
+    assert!(!profile.degraded && profile.store_gaps.is_none());
 }
 
 #[tokio::test]
@@ -192,14 +194,19 @@ async fn a_full_analysis_is_complete_and_a_quick_one_is_a_stated_sample() {
         .taste_profile(player(), AnalysisDepth::Full, &NoProgress)
         .await
         .unwrap();
-    assert!(full.coverage.complete);
+    assert!(full.coverage.complete && !full.degraded);
     assert_eq!(full.coverage.sampled, None);
+    // A quick profile asked for as such is a sample, and nothing is wrong
+    // with it.
+    let quick = world.taste().await;
+    assert!(quick.coverage.complete && !quick.degraded);
+    assert!(quick.coverage.sampled.is_some() && quick.caveats.is_empty());
 
     // A missing page makes the same quick analysis incomplete, on top
     // of being a sample: the two are independent.
     world.steam.fail_lookups_of(&[1]);
     let quick = world.taste().await;
-    assert!(!quick.coverage.complete);
+    assert!(!quick.coverage.complete && quick.degraded);
     assert!(quick.coverage.sampled.is_some());
 }
 

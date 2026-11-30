@@ -1151,6 +1151,7 @@ async fn partial_metadata_during_an_outage_is_not_called_complete() {
         after.coverage.played_games
     );
     // Not a sample taken by design: pages are missing, and how many.
+    assert!(after.degraded);
     assert_eq!(after.coverage.sampled, None);
     let gaps = after.store_gaps.expect("the gaps are counted");
     assert_eq!(
@@ -1175,6 +1176,17 @@ async fn partial_metadata_during_an_outage_is_not_called_complete() {
         "{}",
         outcome.text
     );
+    assert!(
+        outcome
+            .text
+            .contains("based on 14 of 28 played games (86% of playtime); data for the rest could not be loaded"),
+        "{}",
+        outcome.text
+    );
+    let structured = outcome.structured.as_ref().expect("structured");
+    assert_eq!(structured["degraded"], true);
+    assert_eq!(structured["coverage"]["complete"], false);
+    assert!(structured.get("partial").is_none(), "nothing was cut short");
 }
 
 /// `--country` is documented as "Store region for prices and availability".

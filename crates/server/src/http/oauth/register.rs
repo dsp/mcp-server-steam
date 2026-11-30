@@ -79,6 +79,13 @@ pub(crate) async fn register(State(server): State<Arc<OAuthServer>>, request: Re
                 "The registration request is too large.",
             );
         }
+        Err(BodyError::TooSlow) => {
+            return oauth_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "invalid_client_metadata",
+                "The registration request did not arrive in time.",
+            );
+        }
     };
     let Ok(registration) = serde_json::from_slice::<Registration>(&body) else {
         return invalid_metadata("The body is not a JSON object of client metadata.");

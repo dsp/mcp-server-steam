@@ -9,7 +9,10 @@
 //!   cookie and stores its hash in the transaction. Every later step
 //!   requires the cookie. A link to somebody else's half-finished sign-in
 //!   (login CSRF: "finish *my* sign-in in *your* browser") therefore goes
-//!   nowhere, because the victim's browser does not hold the cookie.
+//!   nowhere, because the victim's browser does not hold the cookie. Each
+//!   transaction has a cookie of its own, so a second sign-in in the same
+//!   browser (another tab, or a link somebody planted) does not take the
+//!   first one's cookie away.
 //! - **The form token.** The consent form carries a token derived from
 //!   the transaction and the cookie secret, so a decision can only be
 //!   posted from a page this server rendered for this browser.
@@ -17,12 +20,21 @@
 //!   OpenID assertion's nonce is accepted once; a refused sign-in consumes
 //!   the transaction.
 //!
-//! Errors come in two kinds (RFC 6749, section 4.1.2.1). Until the client
-//! and its redirect URI are established, the user gets an error page and
-//! is sent nowhere: redirecting on the word of an unverified request would
-//! make this server an open redirector. After that, errors go back to the
-//! client's redirect URI with `error`, `state` and `iss`.
+//! Nothing is redirected to a client before the user has acted. Anybody
+//! can register a client with any redirect URI, so a server that answered
+//! a malformed `/authorize` with a redirect to the registered address
+//! (as RFC 6749, section 4.1.2.1 allows) would forward every visitor of a
+//! prepared link to an address of the attacker's choosing, under this
+//! server's name. Whatever is wrong with a request before the sign-in is
+//! therefore shown on a page here. The client hears `error`, `state` and
+//! `iss` at its redirect URI only for what a person did: cancelling at
+//! Steam, being refused after signing in, or pressing Deny.
+//!
+//! The steps after `/authorize` are rate limited by what fails. A request
+//! that shows the transaction and the cookie of a sign-in under way is
+//! never refused for what others did from the same address.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,13 +46,15 @@ use steam_mcp_core::SteamId;
 use steam_mcp_storage::{NewAuthorizationCode, NewPendingAuthorization, PendingAuthorization};
 use url::Url;
 
-use super::clients::{ClientError, verified_host};
+use super::clients::{ClientError, metadata_host};
 use super::pages::{self, ClientLabel, Consent};
 use super::ratelimit::Limited;
 use super::redirect::RedirectUri;
 use super::secrets::{
-    constant_time_eq, derive, is_random_id, is_s256_challenge, random_id, random_secret,
+    constant_time_eq, derive, is_base64url, is_random_id, is_s256_challenge, random_id,
+    random_secret,
 };
+use super::token::CODE_PREFIX;
 use super::urls::ServerUrls;
 use super::{
     AUTHORIZATION_TTL_SECONDS, BodyError, CODE_TTL_SECONDS, OAuthServer, Params, Repeated,
@@ -64,48 +78,116 @@ const FORM_LABEL: &str = "steam-mcp consent form";
 // The sign-in cookie
 // ---------------------------------------------------------------------------
 
+/// How many sign-ins one browser can have under way at a time. When a
+/// request to `/authorize` already carries this many sign-in cookies, the
+/// earliest are expired, so that a browser that is sent here over and over
+/// does not collect cookies until its requests no longer fit.
+const MAX_SIGNIN_COOKIES: usize = 8;
+
+/// How much of the transaction id goes into the name of its cookie.
+const COOKIE_SUFFIX_CHARS: usize = 16;
+
+/// What every sign-in cookie's name starts with. With https the `__Host-`
+/// prefix makes browsers refuse the cookie unless it is `Secure`, has
+/// `Path=/` and no `Domain`, so a sibling subdomain cannot plant one.
+fn cookie_base(secure: bool) -> &'static str {
+    if secure {
+        "__Host-steam-mcp-signin-"
+    } else {
+        "steam-mcp-signin-"
+    }
+}
+
+/// The name of the cookie of one pending authorization. The transaction id
+/// is not a secret (it travels in URLs); the cookie's value is.
+fn cookie_name(secure: bool, transaction_id: &str) -> String {
+    let suffix = transaction_id
+        .get(..COOKIE_SUFFIX_CHARS)
+        .unwrap_or(transaction_id);
+    format!("{}{suffix}", cookie_base(secure))
+}
+
+/// A `Set-Cookie` value. `None` if `name` or `value` could not be part of
+/// a header, which does not happen for the names and values made here.
+fn set_cookie(secure: bool, name: &str, value: &str, max_age_seconds: u64) -> Option<HeaderValue> {
+    let secure = if secure { "; Secure" } else { "" };
+    // `Lax`, not `Strict`: the cookie has to come back on the top-level
+    // navigation from Steam, which is cross-site.
+    let cookie = format!(
+        "{name}={value}; Path=/; Max-Age={max_age_seconds}; HttpOnly; SameSite=Lax{secure}"
+    );
+    HeaderValue::from_str(&cookie).ok()
+}
+
+/// The `name=value` pairs of the request's cookies, in the order sent.
+fn cookie_pairs(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|line| line.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+}
+
+/// The secret in the cookie of `transaction_id`. `None` when there is no
+/// such cookie or more than one: with two, something other than this
+/// server set one of them.
+fn cookie_secret<'a>(
+    secure: bool,
+    headers: &'a HeaderMap,
+    transaction_id: &str,
+) -> Option<&'a str> {
+    let name = cookie_name(secure, transaction_id);
+    let mut values = cookie_pairs(headers)
+        .filter(|(key, _)| *key == name)
+        .map(|(_, value)| value);
+    let first = values.next()?;
+    values.next().is_none().then_some(first)
+}
+
+/// The sign-in cookies to expire so that, with one more, the browser
+/// holds at most [`MAX_SIGNIN_COOKIES`]. Browsers send cookies in the
+/// order they were set (RFC 6265, section 5.4), so the first ones are the
+/// earliest sign-ins. A browser that orders them otherwise would lose
+/// another one of more than eight sign-ins under way, nothing worse. Only
+/// names of the shape this server gives its cookies are returned: they go
+/// into response headers.
+fn surplus_cookies(secure: bool, headers: &HeaderMap) -> Vec<&str> {
+    let base = cookie_base(secure);
+    let ours: Vec<&str> = cookie_pairs(headers)
+        .map(|(name, _)| name)
+        .filter(|name| {
+            name.strip_prefix(base).is_some_and(|suffix| {
+                suffix.len() == COOKIE_SUFFIX_CHARS && suffix.bytes().all(is_base64url)
+            })
+        })
+        .collect();
+    let surplus = (ours.len() + 1).saturating_sub(MAX_SIGNIN_COOKIES);
+    // A request can carry any number of cookies; the answer stays small.
+    ours.into_iter()
+        .take(surplus.min(2 * MAX_SIGNIN_COOKIES))
+        .collect()
+}
+
 impl OAuthServer {
-    /// With https the `__Host-` prefix makes browsers refuse the cookie
-    /// unless it is `Secure`, has `Path=/` and no `Domain`, so a sibling
-    /// subdomain cannot plant one.
-    fn cookie_name(&self) -> &'static str {
-        if self.urls.is_secure() {
-            "__Host-steam-mcp-signin"
-        } else {
-            "steam-mcp-signin"
+    /// Adds the header that removes the cookie of a transaction that is
+    /// over. (It would expire by itself with the transaction.)
+    fn forget_cookie(&self, mut response: Response, transaction_id: &str) -> Response {
+        let secure = self.urls.is_secure();
+        if let Some(cookie) = set_cookie(secure, &cookie_name(secure, transaction_id), "", 0) {
+            response.headers_mut().append(header::SET_COOKIE, cookie);
         }
+        response
     }
 
-    fn cookie(&self, value: &str, max_age_seconds: u64) -> HeaderValue {
-        let secure = if self.urls.is_secure() {
-            "; Secure"
-        } else {
-            ""
-        };
-        // `Lax`, not `Strict`: the cookie has to come back on the
-        // top-level navigation from Steam, which is cross-site.
-        let cookie = format!(
-            "{}={value}; Path=/; Max-Age={max_age_seconds}; HttpOnly; SameSite=Lax{secure}",
-            self.cookie_name()
-        );
-        HeaderValue::from_str(&cookie).expect("cookie values are base64url")
-    }
-
-    /// The secret in the request's sign-in cookie. `None` when there is no
-    /// such cookie or more than one: with two, something other than this
-    /// server set one of them.
-    fn cookie_secret<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
-        let name = self.cookie_name();
-        let mut values = headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|line| line.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
-            .filter(|(key, _)| *key == name)
-            .map(|(_, value)| value);
-        let first = values.next()?;
-        values.next().is_none().then_some(first)
+    /// Answers a sign-in step that did not show a sign-in under way, and
+    /// counts it. A caller that keeps sending such requests gets `429`
+    /// for them.
+    fn unproven(&self, caller: IpAddr, response: Response) -> Response {
+        match self.login_limit.hit(caller) {
+            Ok(()) => response,
+            Err(limited) => too_many_requests(limited),
+        }
     }
 }
 
@@ -221,7 +303,7 @@ pub(crate) async fn authorize(
         Ok(None) => return bad_request("The request does not say which application it is from."),
         Err(Repeated) => return bad_request("The request names more than one application."),
     };
-    let client = match server.find_client(client_id).await {
+    let client = match server.find_client(client_id, caller).await {
         Ok(client) => client,
         Err(ClientError::Unknown) => {
             return bad_request(
@@ -250,48 +332,39 @@ pub(crate) async fn authorize(
         );
     };
 
-    // Stage two: everything else is reported to the client.
-    let fail = |state: Option<&str>, error: &str, description: &str| {
-        let target = server.error_target(&redirect_uri, state, error, description);
-        redirect(StatusCode::FOUND, target.as_str())
+    // Stage two: what else the application can have got wrong. Nobody has
+    // decided anything yet, so this is shown here and not sent to the
+    // redirect URI (see the module documentation).
+    let fail = |description: &str| {
+        bad_request(&format!(
+            "The application sent a request this server does not accept. {description} Nothing \
+             was shared with it."
+        ))
     };
     let state = match params.get("state") {
         Ok(state) if state.is_none_or(|state| state.len() <= MAX_STATE_BYTES) => state,
-        // Not echoed: it is either ambiguous or too long to carry.
-        _ => return fail(None, "invalid_request", "state is repeated or too long."),
+        _ => return fail("state is repeated or too long."),
     };
-    let fail = |error: &str, description: &str| fail(state, error, description);
     let one = |name: &'static str| params.get(name).map_err(|Repeated| name);
 
     match one("response_type") {
         Ok(Some("code")) => {}
-        Ok(Some(_)) => {
-            return fail(
-                "unsupported_response_type",
-                "Only response_type=code is supported.",
-            );
-        }
-        Ok(None) => return fail("invalid_request", "response_type is missing."),
-        Err(_) => return fail("invalid_request", "response_type is repeated."),
+        Ok(Some(_)) => return fail("Only response_type=code is supported."),
+        Ok(None) => return fail("response_type is missing."),
+        Err(_) => return fail("response_type is repeated."),
     }
     // PKCE with S256 is mandatory. A missing method means `plain` (RFC
     // 7636), which is refused like any other method.
     match one("code_challenge_method") {
         Ok(Some("S256")) => {}
         _ => {
-            return fail(
-                "invalid_request",
-                "PKCE is required: send code_challenge with code_challenge_method=S256.",
-            );
+            return fail("PKCE is required: send code_challenge with code_challenge_method=S256.");
         }
     }
     let code_challenge = match one("code_challenge") {
         Ok(Some(challenge)) if is_s256_challenge(challenge) => challenge,
         _ => {
-            return fail(
-                "invalid_request",
-                "code_challenge must be the base64url SHA-256 of the code verifier.",
-            );
+            return fail("code_challenge must be the base64url SHA-256 of the code verifier.");
         }
     };
     // RFC 8707: the token will be valid for this server's MCP endpoint and
@@ -300,15 +373,11 @@ pub(crate) async fn authorize(
         Ok(Some(resource)) if server.urls.is_resource(resource) => {}
         Ok(None) => {
             return fail(
-                "invalid_target",
                 "The resource parameter is required and must be this server's MCP endpoint.",
             );
         }
         _ => {
-            return fail(
-                "invalid_target",
-                "The resource parameter does not name this server's MCP endpoint.",
-            );
+            return fail("The resource parameter does not name this server's MCP endpoint.");
         }
     }
     let scope = match one("scope") {
@@ -317,26 +386,26 @@ pub(crate) async fn authorize(
         Err(_) => None,
     };
     let Some(scope) = scope else {
-        return fail("invalid_scope", "Supported scopes: steam, offline_access.");
+        return fail("Supported scopes: steam, offline_access.");
     };
 
     let (transaction_id, cookie_secret) = match (random_id(), random_secret("")) {
         (Ok(id), Ok(secret)) => (id, secret),
         (Err(error), _) | (_, Err(error)) => {
-            tracing::error!(%error, "cannot start an authorization");
-            return fail("server_error", "The server could not start the sign-in.");
+            return server_error("cannot start an authorization", &error);
         }
     };
     let expires_at = server
         .clock
         .now()
         .saturating_add_unsigned(AUTHORIZATION_TTL_SECONDS);
-    if let Err(full) = server.pending.reserve(&transaction_id, caller, expires_at) {
-        tracing::warn!(?full, "too many pending authorizations; refusing a new one");
-        return fail(
-            "temporarily_unavailable",
-            "Too many sign-ins are in progress. Finish or wait for the earlier ones.",
-        );
+    // A new sign-in is never refused for lack of room: the oldest ones
+    // that nobody has come back from Steam for make way.
+    for evicted in server.pending.reserve(&transaction_id, caller, expires_at) {
+        tracing::debug!("dropped the oldest pending authorization to make room for a new one");
+        if let Err(error) = server.store.take_transaction(&evicted).await {
+            tracing::warn!(%error, "cannot remove a pending authorization");
+        }
     }
     let stored = server
         .store
@@ -355,8 +424,7 @@ pub(crate) async fn authorize(
         .await;
     if let Err(error) = stored {
         server.pending.release(&transaction_id);
-        tracing::error!(%error, "cannot store a pending authorization");
-        return fail("server_error", "The server could not start the sign-in.");
+        return server_error("cannot store a pending authorization", &error);
     }
 
     // On to Steam. The transaction id travels in `return_to`; it finds the
@@ -368,10 +436,19 @@ pub(crate) async fn authorize(
     let mut target = server.steam_login_endpoint.clone();
     target.set_query(steam.query());
     let mut response = redirect(StatusCode::FOUND, target.as_str());
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        server.cookie(&cookie_secret, AUTHORIZATION_TTL_SECONDS),
-    );
+    let secure = server.urls.is_secure();
+    let cookies = surplus_cookies(secure, request.headers())
+        .into_iter()
+        .filter_map(|name| set_cookie(secure, name, "", 0))
+        .chain(set_cookie(
+            secure,
+            &cookie_name(secure, &transaction_id),
+            &cookie_secret,
+            AUTHORIZATION_TTL_SECONDS,
+        ));
+    for cookie in cookies {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
     response
 }
 
@@ -382,16 +459,21 @@ pub(crate) async fn authorize(
 impl OAuthServer {
     /// Loads the pending authorization `transaction_id` for the browser
     /// that sent `headers`, or says why not. Returns the transaction and
-    /// the cookie secret that proved the browser.
+    /// the cookie secret that proved the browser. A request that proves
+    /// nothing is counted against `caller`.
     async fn pending_for_browser(
         &self,
         transaction_id: Option<&str>,
         headers: &HeaderMap,
+        caller: IpAddr,
     ) -> Result<(PendingAuthorization, String), Response> {
         let expired = || {
-            start_again(
-                StatusCode::BAD_REQUEST,
-                "This sign-in has expired or was already completed.",
+            self.unproven(
+                caller,
+                start_again(
+                    StatusCode::BAD_REQUEST,
+                    "This sign-in has expired or was already completed.",
+                ),
             )
         };
         let id = transaction_id
@@ -403,19 +485,22 @@ impl OAuthServer {
             .await
             .map_err(|error| server_error("cannot load a pending authorization", &error))?
             .ok_or_else(expired)?;
-        let secret = self
-            .cookie_secret(headers)
+        let secret = cookie_secret(self.urls.is_secure(), headers, &transaction.id)
             .filter(|secret| constant_time_eq(&cookie_hash(secret), &transaction.csrf_secret));
         match secret {
             Some(secret) => Ok((transaction, secret.to_owned())),
             None => {
-                tracing::warn!(
+                // At debug: anybody can cause this line.
+                tracing::debug!(
                     "a sign-in step arrived without the cookie of the browser that started it"
                 );
-                Err(start_again(
-                    StatusCode::FORBIDDEN,
-                    "This sign-in was started in a different browser, or its cookie is missing. \
-                     If you followed a link somebody sent you, do not continue.",
+                Err(self.unproven(
+                    caller,
+                    start_again(
+                        StatusCode::FORBIDDEN,
+                        "This sign-in was started in a different browser, or its cookie is \
+                         missing. If you followed a link somebody sent you, do not continue.",
+                    ),
                 ))
             }
         }
@@ -435,13 +520,11 @@ impl OAuthServer {
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn callback(State(server): State<Arc<OAuthServer>>, request: Request) -> Response {
-    if let Err(limited) = server.login_limit.hit(ClientIp::of(&request)) {
-        return too_many_requests(limited);
-    }
+    let caller = ClientIp::of(&request);
     let params = Params::parse(request.uri().query().unwrap_or_default().as_bytes());
     let transaction_id = params.get("tx").ok().flatten();
     let (transaction, _) = match server
-        .pending_for_browser(transaction_id, request.headers())
+        .pending_for_browser(transaction_id, request.headers(), caller)
         .await
     {
         Ok(found) => found,
@@ -468,7 +551,8 @@ pub(crate) async fn callback(State(server): State<Arc<OAuthServer>>, request: Re
             "access_denied",
             "The sign-in through Steam was cancelled.",
         );
-        return redirect(StatusCode::FOUND, target.as_str());
+        let response = redirect(StatusCode::FOUND, target.as_str());
+        return server.forget_cookie(response, &transaction.id);
     }
 
     // Confirming an assertion costs a call to Steam out of a budget that
@@ -546,7 +630,8 @@ pub(crate) async fn callback(State(server): State<Arc<OAuthServer>>, request: Re
             "access_denied",
             "This server is private and this Steam account is not on its allow-list.",
         );
-        return pages::private_page(login.steam_id, &back, &redirect_uri);
+        let response = pages::private_page(login.steam_id, &back, &redirect_uri);
+        return server.forget_cookie(response, &transaction.id);
     }
 
     match server
@@ -577,13 +662,11 @@ pub(crate) async fn callback(State(server): State<Arc<OAuthServer>>, request: Re
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn consent(State(server): State<Arc<OAuthServer>>, request: Request) -> Response {
-    if let Err(limited) = server.login_limit.hit(ClientIp::of(&request)) {
-        return too_many_requests(limited);
-    }
+    let caller = ClientIp::of(&request);
     let params = Params::parse(request.uri().query().unwrap_or_default().as_bytes());
     let transaction_id = params.get("tx").ok().flatten();
     let (transaction, cookie_secret) = match server
-        .pending_for_browser(transaction_id, request.headers())
+        .pending_for_browser(transaction_id, request.headers(), caller)
         .await
     {
         Ok(found) => found,
@@ -599,7 +682,7 @@ pub(crate) async fn consent(State(server): State<Arc<OAuthServer>>, request: Req
         return bad_request("The address to return to is not usable.");
     };
     let persona = server.persona(steam_id).await;
-    let host = verified_host(&transaction.client_id);
+    let host = metadata_host(&transaction.client_id);
     pages::consent_page(&Consent {
         transaction_id: &transaction.id,
         csrf_token: &form_token(&transaction.id, &cookie_secret),
@@ -607,7 +690,7 @@ pub(crate) async fn consent(State(server): State<Arc<OAuthServer>>, request: Req
         persona: persona.as_deref(),
         client: ClientLabel {
             name: &transaction.client_name,
-            verified_host: host.as_deref(),
+            metadata_host: host.as_deref(),
         },
         redirect: &redirect_uri,
     })
@@ -658,30 +741,41 @@ fn posted_from_own_page(headers: &HeaderMap, own: &Origin) -> bool {
 }
 
 pub(crate) async fn decision(State(server): State<Arc<OAuthServer>>, request: Request) -> Response {
-    if let Err(limited) = server.login_limit.hit(ClientIp::of(&request)) {
-        return too_many_requests(limited);
-    }
+    let caller = ClientIp::of(&request);
     if !posted_from_own_page(request.headers(), &server.origin) {
-        return start_again(
-            StatusCode::FORBIDDEN,
-            "This request did not come from this server's consent page.",
+        return server.unproven(
+            caller,
+            start_again(
+                StatusCode::FORBIDDEN,
+                "This request did not come from this server's consent page.",
+            ),
         );
     }
     let headers = request.headers().clone();
     let body = match read_body(request, "application/x-www-form-urlencoded").await {
         Ok(body) => body,
-        Err(BodyError::ContentType) => return bad_request("The form was not submitted as a form."),
-        Err(BodyError::TooLarge) => {
-            return pages::error_page(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "This sign-in cannot continue",
-                "The submitted form is too large.",
-            );
+        Err(error) => {
+            let (status, message) = match error {
+                BodyError::ContentType => (
+                    StatusCode::BAD_REQUEST,
+                    "The form was not submitted as a form.",
+                ),
+                BodyError::TooLarge => (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "The submitted form is too large.",
+                ),
+                BodyError::TooSlow => (
+                    StatusCode::REQUEST_TIMEOUT,
+                    "The submitted form did not arrive in time.",
+                ),
+            };
+            let page = pages::error_page(status, "This sign-in cannot continue", message);
+            return server.unproven(caller, page);
         }
     };
     let form = Params::parse(&body);
     let (transaction, cookie_secret) = match server
-        .pending_for_browser(form.get("tx").ok().flatten(), &headers)
+        .pending_for_browser(form.get("tx").ok().flatten(), &headers, caller)
         .await
     {
         Ok(found) => found,
@@ -692,10 +786,13 @@ pub(crate) async fn decision(State(server): State<Arc<OAuthServer>>, request: Re
             constant_time_eq(token, &form_token(&transaction.id, &cookie_secret))
         });
     if !token_ok {
-        tracing::warn!("a consent decision arrived without a valid form token");
-        return start_again(
-            StatusCode::FORBIDDEN,
-            "This request did not come from this server's consent page.",
+        tracing::debug!("a consent decision arrived without a valid form token");
+        return server.unproven(
+            caller,
+            start_again(
+                StatusCode::FORBIDDEN,
+                "This request did not come from this server's consent page.",
+            ),
         );
     }
     let allow = match form.get("decision") {
@@ -741,7 +838,7 @@ pub(crate) async fn decision(State(server): State<Arc<OAuthServer>>, request: Re
     };
 
     let target = if allow {
-        let (code, family_id) = match (random_secret("smcp_ac_"), random_id()) {
+        let (code, family_id) = match (random_secret(CODE_PREFIX), random_id()) {
             (Ok(code), Ok(family_id)) => (code, family_id),
             (Err(error), _) | (_, Err(error)) => {
                 return server_error("cannot generate an authorization code", &error);
@@ -778,12 +875,8 @@ pub(crate) async fn decision(State(server): State<Arc<OAuthServer>>, request: Re
             "The user denied the request.",
         )
     };
-    let mut response = pages::redirect_page(&target, &redirect_uri);
     // The cookie has done its job.
-    response
-        .headers_mut()
-        .insert(header::SET_COOKIE, server.cookie("", 0));
-    response
+    server.forget_cookie(pages::redirect_page(&target, &redirect_uri), &taken.id)
 }
 
 #[cfg(test)]
@@ -829,6 +922,80 @@ mod tests {
                 "{site:?}"
             );
         }
+    }
+
+    const TX_ONE: &str = "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaa";
+    const TX_TWO: &str = "BBBBBBBBBBBBBBBBbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn every_transaction_has_a_cookie_of_its_own() {
+        assert_eq!(
+            cookie_name(true, TX_ONE),
+            "__Host-steam-mcp-signin-AAAAAAAAAAAAAAAA"
+        );
+        assert_eq!(
+            cookie_name(false, TX_ONE),
+            "steam-mcp-signin-AAAAAAAAAAAAAAAA"
+        );
+        assert_ne!(cookie_name(true, TX_ONE), cookie_name(true, TX_TWO));
+        assert_eq!(
+            set_cookie(true, &cookie_name(true, TX_ONE), "secret", 600).expect("cookie"),
+            "__Host-steam-mcp-signin-AAAAAAAAAAAAAAAA=secret; Path=/; Max-Age=600; HttpOnly; \
+             SameSite=Lax; Secure"
+        );
+        assert_eq!(
+            set_cookie(false, &cookie_name(false, TX_ONE), "", 0).expect("cookie"),
+            "steam-mcp-signin-AAAAAAAAAAAAAAAA=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+        );
+        assert!(set_cookie(true, "name\r\nSet-Cookie: x", "v", 1).is_none());
+
+        let both = headers(&[(
+            "cookie",
+            "other=1; __Host-steam-mcp-signin-AAAAAAAAAAAAAAAA=one; \
+             __Host-steam-mcp-signin-BBBBBBBBBBBBBBBB=two",
+        )]);
+        assert_eq!(cookie_secret(true, &both, TX_ONE), Some("one"));
+        assert_eq!(cookie_secret(true, &both, TX_TWO), Some("two"));
+        assert_eq!(cookie_secret(false, &both, TX_ONE), None, "another name");
+        assert_eq!(cookie_secret(true, &headers(&[]), TX_ONE), None);
+        // Two cookies of one name: one of them is not from this server.
+        let doubled = headers(&[
+            ("cookie", "__Host-steam-mcp-signin-AAAAAAAAAAAAAAAA=one"),
+            ("cookie", "__Host-steam-mcp-signin-AAAAAAAAAAAAAAAA=planted"),
+        ]);
+        assert_eq!(cookie_secret(true, &doubled, TX_ONE), None);
+    }
+
+    #[test]
+    fn the_earliest_sign_in_cookies_make_way_for_a_new_one() {
+        let named = |n: usize| format!("steam-mcp-signin-{n:016}");
+        let jar = |count: usize| {
+            let line = (0..count)
+                .map(|n| format!("{}=v", named(n)))
+                .collect::<Vec<_>>()
+                .join("; ");
+            headers(&[("cookie", &format!("theme=dark; {line}"))])
+        };
+        assert!(surplus_cookies(false, &headers(&[])).is_empty());
+        assert!(surplus_cookies(false, &jar(MAX_SIGNIN_COOKIES - 1)).is_empty());
+        assert_eq!(surplus_cookies(false, &jar(MAX_SIGNIN_COOKIES)), [named(0)]);
+        assert_eq!(
+            surplus_cookies(false, &jar(MAX_SIGNIN_COOKIES + 2)),
+            [named(0), named(1), named(2)]
+        );
+        // However many arrive, the answer carries a bounded number of headers.
+        assert_eq!(
+            surplus_cookies(false, &jar(500)).len(),
+            2 * MAX_SIGNIN_COOKIES
+        );
+        // Only names this server could have set are echoed into a header.
+        let odd = headers(&[(
+            "cookie",
+            "steam-mcp-signin-short=1; steam-mcp-signin-0000000000000000x=1; \
+             steam-mcp-signin-00000000000000%0d=1; steam-mcp-signin=1; \
+             __Host-steam-mcp-signin-0000000000000000=1; a=1; b=2; c=3; d=4; e=5; f=6; g=7; h=8",
+        )]);
+        assert!(surplus_cookies(false, &odd).is_empty());
     }
 
     #[test]

@@ -259,7 +259,8 @@ pub(crate) async fn check_origin(
         return next.run(request).await;
     };
     if !policy.permits(Some(&origin)) {
-        tracing::warn!(
+        // At debug: any page on the web can make a browser send these.
+        tracing::debug!(
             origin = %loggable(&origin),
             "rejected a request from an origin that is not allowed"
         );

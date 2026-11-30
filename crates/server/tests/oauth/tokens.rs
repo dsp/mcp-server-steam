@@ -53,6 +53,19 @@ async fn assert_refused(harness: &Harness, token: &str, why: &str) {
     assert_eq!(header_text(&response, "cache-control"), Some("no-store"));
 }
 
+/// A secret with the shape of an access (`smcp_at_`) or refresh
+/// (`smcp_rt_`) token that reads as `label` in a failure message. What
+/// does not have the shape is refused without being looked up.
+fn shaped(prefix: &str, label: &str) -> String {
+    let body: String = label
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .chain(std::iter::repeat('A'))
+        .take(43)
+        .collect();
+    format!("{prefix}{body}")
+}
+
 /// Puts a token straight into the store, as if it had been issued with
 /// these properties.
 async fn plant(harness: &Harness, secret: &str, change: impl FnOnce(&mut NewToken)) {
@@ -467,11 +480,12 @@ async fn mcp_serves_only_current_access_tokens_issued_for_it() {
 
     // The control: a planted token with nothing wrong is accepted, so the
     // refusals below are about what was changed.
-    plant(&harness, "planted-good", |token| {
+    let good = shaped("smcp_at_", "good");
+    plant(&harness, &good, |token| {
         token.client_id = request.client_id.clone()
     })
     .await;
-    assert_eq!(harness.status_with("planted-good").await, StatusCode::OK);
+    assert_eq!(harness.status_with(&good).await, StatusCode::OK);
 
     let other_resource = format!("{}/", harness.resource());
     let client = request.client_id.clone();
@@ -513,14 +527,15 @@ async fn mcp_serves_only_current_access_tokens_issued_for_it() {
             Box::new(|token| token.expires_at -= 30 * DAY),
         ),
     ];
-    for (secret, change) in flawed {
+    for (label, change) in flawed {
         let client = client.clone();
-        plant(&harness, secret, |token| {
+        let secret = shaped("smcp_at_", label);
+        plant(&harness, &secret, |token| {
             token.client_id = client;
             change(token);
         })
         .await;
-        assert_refused(&harness, secret, secret).await;
+        assert_refused(&harness, &secret, label).await;
     }
 
     // Things that are not access tokens.
@@ -585,18 +600,17 @@ async fn tokens_of_a_client_that_is_gone_are_worth_nothing() {
     let harness = Harness::start(&["--oauth-public"]).await;
     // A refresh token whose client is no longer registered (clients are
     // evicted when the table is full).
-    plant(&harness, "planted-orphan-refresh", |token| {
+    let orphan = shaped("smcp_rt_", "orphan");
+    plant(&harness, &orphan, |token| {
         token.kind = TokenKind::Refresh;
         token.client_id = "evicted-client".to_owned();
     })
     .await;
-    let response = harness
-        .refresh("evicted-client", "planted-orphan-refresh")
-        .await;
+    let response = harness.refresh("evicted-client", &orphan).await;
     assert_eq!(oauth_error(response).await, bad_request("invalid_client"));
     // Another client cannot adopt it either.
     let other = harness.register("Other", &[WEB_REDIRECT]).await;
-    let response = harness.refresh(&other, "planted-orphan-refresh").await;
+    let response = harness.refresh(&other, &orphan).await;
     assert_eq!(oauth_error(response).await, bad_request("invalid_grant"));
 }
 

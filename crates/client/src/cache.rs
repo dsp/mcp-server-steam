@@ -172,6 +172,22 @@ struct Documents {
 }
 
 impl Documents {
+    async fn write<T: Serialize>(
+        &self,
+        namespace: &'static str,
+        key: &str,
+        value: &T,
+        ttl: Duration,
+    ) {
+        let stored = match serde_json::to_string(value) {
+            Ok(json) => self.cache.put(namespace, key, &json, ttl.as_secs()).await,
+            Err(error) => Err(Error::Storage(error.to_string())),
+        };
+        if let Err(error) = stored {
+            tracing::warn!(namespace, %error, "cache write failed");
+        }
+    }
+
     /// Returns the cached document while fresh; otherwise runs `fetch`,
     /// stores its result for `ttl_for(result)`, and falls back to the
     /// expired document if `fetch` fails and the document was stored no
@@ -210,17 +226,7 @@ impl Documents {
 
         match fetch.await {
             Ok(value) => {
-                let stored = match serde_json::to_string(&value) {
-                    Ok(json) => {
-                        self.cache
-                            .put(namespace, key, &json, ttl_for(&value).as_secs())
-                            .await
-                    }
-                    Err(error) => Err(Error::Storage(error.to_string())),
-                };
-                if let Err(error) = stored {
-                    tracing::warn!(namespace, %error, "cache write failed");
-                }
+                self.write(namespace, key, &value, ttl_for(&value)).await;
                 Ok(value)
             }
             Err(error) if may_serve_stale(&error) => match stale {
@@ -325,9 +331,9 @@ pub struct CachedCatalog {
     source: Arc<dyn AppSource>,
     documents: Documents,
     ttls: CacheTtls,
-    /// Search results by (country, language, limit, term). In process
-    /// memory only: a term is something a user typed.
-    searches: TtlMap<(String, String, usize, String), Vec<SearchHit>>,
+    /// Search results by (country, language, term). In process memory only:
+    /// a term is something a user typed.
+    searches: TtlMap<(String, String, String), Vec<SearchHit>>,
 }
 
 impl CachedCatalog {
@@ -595,39 +601,96 @@ impl Catalog for CachedCatalog {
     /// stale fallback for searches.
     async fn search(&self, term: &str, region: &Region, limit: usize) -> Result<Vec<SearchHit>> {
         let locale = Locale::new(region)?;
-        let key = (
-            locale.country,
-            locale.language,
-            limit,
-            search_term(term)?.to_lowercase(),
-        );
+        let clean = search_term(term)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let key = (locale.country, locale.language, clean.to_lowercase());
         let now = self.documents.clock.now();
-        if let Some(hits) = self.searches.get(&key, now) {
+        if let Some(mut hits) = self.searches.get(&key, now) {
+            hits.truncate(limit);
             return Ok(hits);
         }
-        let hits = self.inner.search(term, region, limit).await?;
+        // Fetch up to the maximum page size so subsequent calls with a larger
+        // limit for the same term hit the cache instead of re-querying Steam.
+        let mut hits = self
+            .inner
+            .search(term, region, crate::store::MAX_SEARCH_HITS)
+            .await?;
         self.searches.insert(
             key,
             hits.clone(),
             self.documents.clock.now(),
             self.ttls.search,
         );
+        hits.truncate(limit);
         Ok(hits)
     }
 
     async fn featured(&self, region: &Region) -> Result<FeaturedLists> {
         let locale = Locale::new(region)?;
         let key = format!("{}:{}", locale.country, locale.language);
-        let ttl = self.ttls.featured;
-        self.documents
-            .read_through(
-                FEATURED,
-                &key,
-                |_| ttl,
-                self.ttls.max_stale_app,
-                self.inner.featured(region),
-            )
-            .await
+        let now = self.documents.clock.now();
+        let mut stale: Option<FeaturedLists> = None;
+        match self.documents.cache.get(FEATURED, &key).await {
+            Ok(Some(entry)) => {
+                if let Ok(value) = serde_json::from_str::<FeaturedLists>(&entry.value) {
+                    if entry.is_fresh(now) {
+                        return Ok(value);
+                    }
+                    if within(entry.stored_at, now, self.ttls.max_stale_app) {
+                        stale = Some(value);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(namespace = FEATURED, %error, "cache read failed"),
+        }
+        match self.inner.featured(region).await {
+            Ok(mut value) => {
+                // `SteamStore::featured` combines two hosts; if one host failed
+                // and returned empty lists, merge with any usable stale half so
+                // a transient hiccup does not wipe out the shared cache.
+                let categories_empty = value.specials.is_empty()
+                    && value.top_sellers.is_empty()
+                    && value.new_releases.is_empty()
+                    && value.coming_soon.is_empty();
+                let mut partial = false;
+                if let Some(prev) = stale {
+                    if categories_empty
+                        && (!prev.specials.is_empty()
+                            || !prev.top_sellers.is_empty()
+                            || !prev.new_releases.is_empty()
+                            || !prev.coming_soon.is_empty())
+                    {
+                        value.specials = prev.specials;
+                        value.top_sellers = prev.top_sellers;
+                        value.new_releases = prev.new_releases;
+                        value.coming_soon = prev.coming_soon;
+                        partial = true;
+                    }
+                    if value.most_played.is_empty() && !prev.most_played.is_empty() {
+                        value.most_played = prev.most_played;
+                        partial = true;
+                    }
+                } else if categories_empty || value.most_played.is_empty() {
+                    partial = true;
+                }
+                // Only write full refreshes for the full TTL; partial results
+                // still return merged data without locking out a prompt retry.
+                if !partial {
+                    self.documents
+                        .write(FEATURED, &key, &value, self.ttls.featured)
+                        .await;
+                }
+                Ok(value)
+            }
+            Err(error) if may_serve_stale(&error) => match stale {
+                Some(value) => Ok(value),
+                None => Err(error),
+            },
+            Err(error) => Err(error),
+        }
     }
 }
 

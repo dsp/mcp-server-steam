@@ -92,6 +92,9 @@ impl HostRules {
                 let Ok(text) = value.to_str() else {
                     return Verdict::Unreadable("Bad Request: Invalid Host header encoding");
                 };
+                if text.contains('@') {
+                    return Verdict::Unreadable("Bad Request: Invalid Host header");
+                }
                 let Ok(authority) = Authority::try_from(text) else {
                     return Verdict::Unreadable("Bad Request: Invalid Host header");
                 };
@@ -232,6 +235,10 @@ mod tests {
         );
         assert_eq!(
             judge(&rules, "not a host"),
+            Verdict::Unreadable("Bad Request: Invalid Host header")
+        );
+        assert_eq!(
+            judge(&rules, "attacker@localhost"),
             Verdict::Unreadable("Bad Request: Invalid Host header")
         );
         let mut headers = HeaderMap::new();

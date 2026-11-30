@@ -71,7 +71,11 @@ pub(super) struct StoreItem {
     visible: Option<bool>,
     /// The app exists but is not offered in the requested country. The
     /// spelling is Steam's.
-    #[serde(default, deserialize_with = "de::bool_or_false")]
+    #[serde(
+        default,
+        alias = "unavailable_for_country_restriction",
+        deserialize_with = "de::bool_or_false"
+    )]
     unvailable_for_country_restriction: bool,
     #[serde(default, deserialize_with = "de::bool_or_false")]
     is_free: bool,
@@ -220,13 +224,15 @@ impl StoreItem {
 
     /// Whether Steam returned a real store page. `success` is an `EResult`
     /// where 1 is OK; unknown ids come back as a bare entry with another
-    /// code and no name.
+    /// code and no name. Country-restricted entries may omit `name` while
+    /// still identifying the app as unavailable in the requested country.
     pub(super) fn is_usable(&self) -> bool {
         self.success.unwrap_or(1) == 1
-            && self
-                .name
-                .as_deref()
-                .is_some_and(|name| !text::name(name).is_empty())
+            && (self.unvailable_for_country_restriction
+                || self
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| !text::name(name).is_empty()))
     }
 
     /// What the entry says about the app in the requested country, as
@@ -240,10 +246,11 @@ impl StoreItem {
 
     pub(super) fn has_price(&self) -> bool {
         !self.is_free
+            && !self.unvailable_for_country_restriction
             && self
                 .best_purchase_option
                 .as_ref()
-                .is_some_and(|option| option.final_price_in_cents.is_some())
+                .is_some_and(|option| option.final_price_in_cents.is_some_and(|cents| cents > 0))
     }
 
     /// Maps the entry onto the domain model.
@@ -272,9 +279,16 @@ impl StoreItem {
         };
         let release = self.release.as_ref();
 
+        let name = self
+            .name
+            .as_deref()
+            .map(text::name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("App {app_id}"));
+
         StoreApp {
             app_id,
-            name: text::name(&self.name.unwrap_or_default()),
+            name,
             kind: match self.kind.unwrap_or(0) {
                 0 => AppKind::Game,
                 1 => AppKind::Demo,
@@ -372,7 +386,10 @@ fn price(option: &PurchaseOption, currency: &str) -> Option<Price> {
     let final_cents = option.final_price_in_cents?;
     Some(Price {
         currency: currency.to_owned(),
-        initial_cents: option.original_price_in_cents.unwrap_or(final_cents),
+        initial_cents: option
+            .original_price_in_cents
+            .unwrap_or(final_cents)
+            .max(final_cents),
         final_cents,
         discount_percent: u8::try_from(option.discount_pct.min(100)).unwrap_or(100),
         discount_ends_at: option

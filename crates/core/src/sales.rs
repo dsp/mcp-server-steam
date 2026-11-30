@@ -213,10 +213,15 @@ impl SaleWindow {
         let (start, end) = (self.starts_at()?, self.ends_at()?);
         let margin = i64::from(self.margin_days()) * DAY;
         if now < start - margin || now >= end + margin {
-            None
-        } else if now < start + margin {
+            return None;
+        }
+        // Keep the inward uncertainty bands from swallowing the middle of a
+        // short sale (Autumn's 7-day margin equals its 7-day length), while
+        // preserving the full outer uncertainty margin on both sides.
+        let inner = margin.min(((end - start) - DAY).max(0) / 2);
+        if now < start + inner {
             Some(SalePhase::Starting)
-        } else if now >= end - margin {
+        } else if now >= end - inner {
             Some(SalePhase::Ending)
         } else {
             Some(SalePhase::Running)
@@ -663,5 +668,26 @@ mod tests {
         for now in [i64::MIN, i64::MAX, -62_167_219_200, 253_402_300_799, 0] {
             let _ = outlook(now);
         }
+    }
+
+    #[test]
+    fn estimated_autumn_sale_has_a_running_phase() {
+        // Autumn 2026 by the rule: 28 September to 5 October (7 days, 7-day margin).
+        // The middle day must be Running (`has_started() == true`), not stuck in Starting.
+        let mid = outlook(utc(2026, 10, 2, 12))
+            .active
+            .expect("mid-Autumn 2026");
+        assert_eq!(mid.name, "Steam Autumn Sale");
+        assert_eq!(mid.phase, SalePhase::Running);
+        assert!(mid.has_started());
+        // Outer uncertainty margins still hold on both sides.
+        assert_eq!(
+            outlook(utc(2026, 9, 22, 12)).active.map(|s| s.phase),
+            Some(SalePhase::Starting)
+        );
+        assert_eq!(
+            outlook(utc(2026, 10, 10, 12)).active.map(|s| s.phase),
+            Some(SalePhase::Ending)
+        );
     }
 }

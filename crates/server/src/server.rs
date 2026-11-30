@@ -453,7 +453,7 @@ impl ServerHandler for SteamMcpServer {
         // own cache only, where what is declared does not change.
         let mut listed = resources::list();
         if ClientExtensions::of(&context).ui {
-            listed.extend(ui::resources());
+            listed.extend(ui::resources(self.tool_prefix()));
         }
         Ok(ListResourcesResult::with_all_items(listed)
             .with_ttl_ms(STATIC_LIST_TTL_MS)
@@ -495,18 +495,64 @@ impl ServerHandler for SteamMcpServer {
             .identity()
             .resolve(&context.extensions)
             .map_err(errors::resource_no_user)?;
+        let budgeted = context
+            .extensions
+            .get::<http::request::Parts>()
+            .is_some_and(|parts| {
+                parts
+                    .extensions
+                    .get::<crate::identity::AuthedUser>()
+                    .is_some()
+            });
         let cancelled = context.ct.clone();
-        tokio::select! {
-            result = resources::read(self.shared.advisor.as_ref(), user, &request.uri) => {
-                result.map(|mut read| {
-                    self.shared.names.translate_resource(&mut read);
-                    read.into()
-                })
-            }
+        let deadline = self.tool_deadline();
+        let work = async {
+            let _slot = if budgeted {
+                Some(self.limiter().call_slot(user).await.map_err(|busy| {
+                    let running = match busy {
+                        crate::limits::Busy::Calls(running) => running,
+                        _ => 0,
+                    };
+                    ErrorData::internal_error(
+                        format!(
+                            "this user already has {running} requests running on this server, \
+                             the most it runs for one user at once; wait and try again"
+                        ),
+                        None,
+                    )
+                })?)
+            } else {
+                None
+            };
+            resources::read(self.shared.advisor.as_ref(), user, &request.uri).await
+        };
+        let result = tokio::select! {
+            outcome = tokio::time::timeout(deadline, work) => match outcome {
+                Ok(result) => result,
+                Err(_) => Err(ErrorData::internal_error(
+                    format!(
+                        "reading {} took longer than {} seconds; try again later",
+                        crate::render::sanitize(&request.uri, 200),
+                        deadline.as_secs().max(1),
+                    ),
+                    None,
+                )),
+            },
             () = cancelled.cancelled() => {
                 Err(ErrorData::invalid_request("the request was cancelled", None))
             }
-        }
+        };
+        result
+            .map(|mut read| {
+                self.shared.names.translate_resource(&mut read);
+                read.into()
+            })
+            .map_err(|mut error| {
+                if let Cow::Owned(message) = self.shared.names.in_text(&error.message) {
+                    error.message = message.into();
+                }
+                error
+            })
     }
 
     // Skills extension. rmcp answers `skills/*` with "method not found"

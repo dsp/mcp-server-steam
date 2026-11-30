@@ -68,7 +68,11 @@ impl State {
 
     /// Whether the client still holds a token, code or pending
     /// authorization that could be used.
-    fn has_live_grant(&self, client_id: &str, now: UnixSeconds) -> bool {
+    fn has_live_grant(&self, client: &OAuthClient, now: UnixSeconds) -> bool {
+        let client_id = client.client_id.as_str();
+        let initial_window_end = client
+            .created_at
+            .saturating_add_unsigned(CLIENT_EVICTION_GRACE_SECONDS);
         self.tokens.values().any(|entry| {
             entry.record.client_id == client_id
                 && !entry.revoked
@@ -76,10 +80,13 @@ impl State {
                 && entry.record.expires_at > now
         }) || self.codes.values().any(|entry| {
             entry.code.client_id == client_id && !entry.redeemed && entry.code.expires_at > now
-        }) || self
-            .transactions
-            .values()
-            .any(|transaction| transaction.client_id == client_id && transaction.expires_at > now)
+        }) || self.transactions.values().any(|transaction| {
+            transaction.client_id == client_id
+                && transaction.expires_at > now
+                && (transaction.steam_id.is_some()
+                    || client.last_used_at.is_some()
+                    || transaction.created_at <= initial_window_end)
+        })
     }
 
     /// The clients that may be evicted, least valuable first. The rules
@@ -94,7 +101,7 @@ impl State {
                 let client = &entry.client;
                 client.created_at <= young_after
                     && client.last_used_at.is_none_or(|used| used <= idle_before)
-                    && !self.has_live_grant(&client.client_id, now)
+                    && !self.has_live_grant(client, now)
             })
             .collect();
         candidates.sort_by_key(|entry| {

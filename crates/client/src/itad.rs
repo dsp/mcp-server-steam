@@ -144,7 +144,10 @@ impl IsThereAnyDeal {
     ) -> Result<Option<GamePrices>> {
         let mut request = self
             .post("/games/overview/v2", json!([game]))
-            .query("country", locale.country.clone());
+            .query("country", locale.country.clone())
+            // Exclude coupon/voucher-only prices: the model cannot tell users
+            // which code to type, so only normal store prices are quoted.
+            .query("vouchers", "false");
         if steam_only {
             request = request.query("shops", STEAM_SHOP.to_string());
         }
@@ -190,7 +193,9 @@ impl PriceHistoryProvider for IsThereAnyDeal {
             });
 
         Ok(Some(PriceHistory {
-            steam_low: steam_low.and_then(Deal::into_point),
+            steam_low: steam_low
+                .filter(|deal| deal.shop_id() == Some(STEAM_SHOP))
+                .and_then(Deal::into_point),
             all_time_low: all_time_low.and_then(Deal::into_point),
             best_current_elsewhere,
         }))

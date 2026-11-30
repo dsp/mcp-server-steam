@@ -75,13 +75,20 @@ pub const CLIENT_IDLE_EVICTION_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// table is full of clients that must not be evicted.
 pub const CLIENT_REGISTRATION_SERVICE: &str = "OAuth client registration";
 
-/// Longest identifier the store accepts: client ids, pending
-/// authorization ids and token family ids. The server generates them, so
-/// this only guards against a bug.
+/// Longest server-generated identifier the store accepts: registered
+/// client ids, pending authorization ids and token family ids. The server
+/// generates them, so this only guards against a bug.
 pub const MAX_ID_BYTES: usize = 128;
 
-/// Longest client name, in bytes. The name is untrusted display text.
-pub const MAX_CLIENT_NAME_BYTES: usize = 256;
+/// Longest OAuth `client_id` the store accepts in authorizations, codes
+/// and tokens. Client ID Metadata Documents identify themselves by an
+/// `https://` URL, which can be longer than a generated id.
+pub const MAX_CLIENT_ID_BYTES: usize = 1_024;
+
+/// Longest client name, in bytes. The name is untrusted display text;
+/// 384 bytes comfortably holds 80 multi-byte Unicode characters plus an
+/// ellipsis.
+pub const MAX_CLIENT_NAME_BYTES: usize = 384;
 
 /// Most redirect URIs one client may register.
 pub const MAX_REDIRECT_URIS: usize = 10;
@@ -462,7 +469,7 @@ impl NewPendingAuthorization {
     /// Checks the record against the store's limits.
     pub fn validate(&self) -> Result<()> {
         check_len("the pending authorization id", &self.id, MAX_ID_BYTES)?;
-        check_len("the client id", &self.client_id, MAX_ID_BYTES)?;
+        check_len("the client id", &self.client_id, MAX_CLIENT_ID_BYTES)?;
         check_len("the client name", &self.client_name, MAX_CLIENT_NAME_BYTES)?;
         check_len(
             "the redirect URI",
@@ -485,7 +492,7 @@ impl NewAuthorizationCode {
     /// Checks the record against the store's limits.
     pub fn validate(&self) -> Result<()> {
         check_len("the token family id", &self.family_id, MAX_ID_BYTES)?;
-        check_len("the client id", &self.client_id, MAX_ID_BYTES)?;
+        check_len("the client id", &self.client_id, MAX_CLIENT_ID_BYTES)?;
         check_len(
             "the redirect URI",
             &self.redirect_uri,
@@ -505,7 +512,7 @@ impl NewToken {
     /// Checks the record against the store's limits.
     pub fn validate(&self) -> Result<()> {
         check_len("the token family id", &self.family_id, MAX_ID_BYTES)?;
-        check_len("the client id", &self.client_id, MAX_ID_BYTES)?;
+        check_len("the client id", &self.client_id, MAX_CLIENT_ID_BYTES)?;
         check_len("the scope", &self.scope, MAX_SCOPE_BYTES)?;
         check_optional_len("the resource", self.resource.as_deref(), MAX_RESOURCE_BYTES)
     }

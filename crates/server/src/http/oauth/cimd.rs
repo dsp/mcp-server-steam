@@ -46,7 +46,7 @@ use super::ratelimit::{RateLimiter, Rule};
 use super::redirect::RedirectUri;
 
 /// Longest accepted `client_id`, URL or not.
-pub(crate) const MAX_CLIENT_ID_BYTES: usize = 1_024;
+pub(crate) const MAX_CLIENT_ID_BYTES: usize = steam_mcp_storage::MAX_CLIENT_ID_BYTES;
 /// Largest metadata document read.
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 /// Total time for one fetch: connect, TLS, headers and body.

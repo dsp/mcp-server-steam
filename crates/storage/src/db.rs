@@ -131,6 +131,9 @@ fn into_error(operation: &str, error: DbError) -> Error {
 }
 
 struct Shared {
+    /// Serializes entry to the blocking pool so concurrent callers wait
+    /// asynchronously instead of parking Tokio blocking threads on `connection`.
+    gate: Arc<tokio::sync::Semaphore>,
     connection: Mutex<Connection>,
     clock: Arc<dyn Clock>,
 }
@@ -264,6 +267,7 @@ impl Database {
     fn from_connection(connection: Connection, clock: Arc<dyn Clock>) -> Database {
         Database {
             shared: Arc::new(Shared {
+                gate: Arc::new(tokio::sync::Semaphore::new(1)),
                 connection: Mutex::new(connection),
                 clock,
             }),
@@ -321,18 +325,19 @@ impl Database {
             })
             .await?;
         let limit = limit as u64;
-        let more = [
-            auth.transactions,
-            auth.codes,
-            auth.tokens,
-            auth.nonces,
-            revoked_families,
-            memories.memories,
-            memories.recommendations,
-            cache_entries,
-        ]
-        .into_iter()
-        .any(|count| count >= limit);
+        let more = limit > 0
+            && [
+                auth.transactions,
+                auth.codes,
+                auth.tokens,
+                auth.nonces,
+                revoked_families,
+                memories.memories,
+                memories.recommendations,
+                cache_entries,
+            ]
+            .into_iter()
+            .any(|count| count >= limit);
         Ok(PurgeReport {
             auth,
             revoked_families,
@@ -374,8 +379,13 @@ impl Database {
         F: FnOnce(&mut Connection) -> DbResult<T> + Send + 'static,
         T: Send + 'static,
     {
+        let permit = Arc::clone(&self.shared.gate)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Storage("the database connection is closed".to_owned()))?;
         let shared = Arc::clone(&self.shared);
         run_blocking(move || {
+            let _permit = permit;
             // A panic in an earlier closure poisons the mutex but cannot
             // leave the connection half-written: its transaction rolled
             // back when it was dropped during unwinding. Carrying on is
@@ -718,13 +728,15 @@ fn configure_and_migrate(connection: &mut Connection, migrations: &[&str]) -> Db
     // an fsync per write.
     let journal_mode: String =
         connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-    if !matches!(journal_mode.as_str(), "wal" | "memory") {
+    let wal_or_memory = matches!(journal_mode.as_str(), "wal" | "memory");
+    if !wal_or_memory {
         tracing::warn!(
             journal_mode,
             "the filesystem does not support WAL; continuing with a rollback journal"
         );
     }
-    connection.pragma_update(None, "synchronous", "NORMAL")?;
+    let synchronous = if wal_or_memory { "NORMAL" } else { "FULL" };
+    connection.pragma_update(None, "synchronous", synchronous)?;
     connection.pragma_update(None, "foreign_keys", true)?;
 
     migrate(connection, migrations)

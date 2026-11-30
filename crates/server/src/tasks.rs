@@ -139,6 +139,14 @@ struct Tasks {
     sweeping: bool,
 }
 
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        for entry in self.by_id.values() {
+            entry.stop.cancel();
+        }
+    }
+}
+
 impl Tasks {
     /// Removes a task from the registry and every index, stopping its work.
     fn remove(&mut self, id: &str) {

@@ -294,7 +294,7 @@ impl AuthStore for SqliteAuthStore {
     async fn insert_client(&self, client: NewOAuthClient) -> Result<OAuthClient> {
         client.validate()?;
         let now = self.db.now();
-        let max_clients = self.max_clients as i64;
+        let max_clients = i64::try_from(self.max_clients).unwrap_or(i64::MAX);
         self.db
             .write("register client", move |tx| {
                 // Checked first, so that a registration that is going to
@@ -311,16 +311,22 @@ impl AuthStore for SqliteAuthStore {
                 let count: i64 = tx
                     .prepare_cached("SELECT COUNT(*) FROM oauth_clients")?
                     .query_row([], |row| row.get(0))?;
-                let excess = count + 1 - max_clients;
+                let excess = count.saturating_add(1).saturating_sub(max_clients);
                 if excess > 0 {
                     let young_after = now.saturating_sub_unsigned(CLIENT_EVICTION_GRACE_SECONDS);
                     let idle_before = now.saturating_sub_unsigned(CLIENT_IDLE_EVICTION_SECONDS);
+                    let grace = i64::try_from(CLIENT_EVICTION_GRACE_SECONDS).unwrap_or(i64::MAX);
                     // Only clients that hold nothing live, are past the
                     // grace period and were not used lately. Never-used
                     // ones sort first (oldest registration first), then
                     // used ones by least recent use. The table is capped,
                     // so the scan is bounded, and each NOT EXISTS is one
                     // probe of an index on `client_id`.
+                    //
+                    // An unauthenticated `/authorize` (steam_id IS NULL)
+                    // protects a never-used client only when started during
+                    // its initial registration grace window, so an attacker
+                    // cannot keep pinning unused clients indefinitely.
                     let evicted = tx
                         .prepare_cached(
                             "DELETE FROM oauth_clients WHERE rowid IN (
@@ -337,13 +343,17 @@ impl AuthStore for SqliteAuthStore {
                                          AND a.redeemed_at IS NULL AND a.expires_at > ?3)
                                    AND NOT EXISTS (
                                        SELECT 1 FROM authorization_transactions AS p
-                                       WHERE p.client_id = c.client_id AND p.expires_at > ?3)
+                                       WHERE p.client_id = c.client_id
+                                         AND p.expires_at > ?3
+                                         AND (p.steam_id IS NOT NULL
+                                              OR c.last_used_at IS NOT NULL
+                                              OR p.created_at <= c.created_at + ?5))
                                  ORDER BY c.last_used_at IS NOT NULL,
                                           COALESCE(c.last_used_at, c.created_at),
                                           c.rowid
                                  LIMIT ?4)",
                         )?
-                        .execute(params![young_after, idle_before, now, excess])?;
+                        .execute(params![young_after, idle_before, now, excess, grace])?;
                     if (evicted as i64) < excess {
                         // Returning an error rolls the evictions back: a
                         // refused registration changes nothing.
@@ -573,6 +583,22 @@ impl AuthStore for SqliteAuthStore {
 
     async fn take_code(&self, hash: &SecretHash) -> Result<CodeRedemption> {
         let hash = *hash;
+        // Avoid opening a BEGIN IMMEDIATE write transaction for forged or
+        // unknown codes (which can arrive in unauthenticated `/token` floods).
+        let exists = self
+            .db
+            .read("check authorization code", move |connection| {
+                let found: bool = connection
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM authorization_codes WHERE code_hash = ?1)",
+                    )?
+                    .query_row([hash.as_bytes()], |row| row.get(0))?;
+                Ok(found)
+            })
+            .await?;
+        if !exists {
+            return Ok(CodeRedemption::Invalid);
+        }
         let now = self.db.now();
         self.db
             .write("redeem authorization code", move |tx| {
@@ -694,6 +720,23 @@ impl AuthStore for SqliteAuthStore {
     }
 
     async fn rotate_refresh_token(&self, rotation: RefreshRotation) -> Result<RotationOutcome> {
+        // Avoid opening a BEGIN IMMEDIATE write transaction when the
+        // presented token does not exist at all.
+        let presented = rotation.presented;
+        let exists = self
+            .db
+            .read("check refresh token", move |connection| {
+                let found: bool = connection
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM tokens WHERE token_hash = ?1 AND kind = 'refresh')",
+                    )?
+                    .query_row([presented.as_bytes()], |row| row.get(0))?;
+                Ok(found)
+            })
+            .await?;
+        if !exists {
+            return Ok(RotationOutcome::Invalid);
+        }
         let now = self.db.now();
         self.db
             .write("rotate refresh token", move |tx| {

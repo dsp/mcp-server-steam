@@ -370,12 +370,12 @@ impl SteamWebApi {
     }
 
     /// Resolves an empty answer for a list that shares the library's privacy
-    /// setting: empty because hidden, or genuinely empty?
+    /// setting: empty because hidden, non-existent account, or genuinely empty?
     async fn empty_or_private<T>(&self, user: SteamId) -> Result<Vec<T>> {
         if self.game_details_visible(user).await? {
             Ok(Vec::new())
         } else {
-            Err(Error::PrivateProfile)
+            Err(self.hidden_library_error(user).await)
         }
     }
 }
@@ -435,7 +435,7 @@ impl PlayerData for SteamWebApi {
             .get("/IWishlistService/GetWishlist/v1/")?
             .query("steamid", user.to_string());
         let wishlist: Wishlist = self.call(request).await?;
-        let Some(items) = wishlist.items else {
+        let Some(items) = wishlist.items.filter(|items| !items.is_empty()) else {
             return self.empty_or_private(user).await;
         };
         Ok(items

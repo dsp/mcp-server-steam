@@ -105,11 +105,12 @@ const OWN_CURRENCY: &[(&str, &str)] = &[
     ("ZA", "ZAR"),
 ];
 
-/// Countries Steam bills in euros: the euro area plus the EU members whose
-/// own currency Steam does not support.
+/// Countries Steam bills in euros: the euro area plus the European countries
+/// whose own currency Steam does not support.
 const EURO: &[&str] = &[
-    "AD", "AT", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "ES", "FI", "FR", "GR", "HR", "HU", "IE",
-    "IT", "LT", "LU", "LV", "MC", "MT", "NL", "PT", "RO", "SE", "SI", "SK", "SM", "VA",
+    "AD", "AL", "AT", "BA", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "ES", "FI", "FR", "GR", "HR",
+    "HU", "IE", "IS", "IT", "LT", "LU", "LV", "MC", "ME", "MK", "MT", "NL", "PT", "RO", "RS", "SE",
+    "SI", "SK", "SM", "VA",
 ];
 
 /// Best guess for an upper-case country code. Steam bills every country

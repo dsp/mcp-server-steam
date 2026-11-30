@@ -153,14 +153,15 @@ pub(crate) fn tool_meta(tool: &str) -> Option<MetaObject> {
 }
 
 /// The views, for `resources/list` of a client that renders them.
-pub(crate) fn resources() -> Vec<Resource> {
+pub(crate) fn resources(prefix: &ToolPrefix) -> Vec<Resource> {
     VIEWS
         .iter()
         .map(|view| {
+            let size = html_for(view, prefix).len() as u64;
             Resource::new(view.uri, view.name)
                 .with_description(view.description)
                 .with_mime_type(MIME_TYPE)
-                .with_size(view.html.len() as u64)
+                .with_size(size)
         })
         .collect()
 }

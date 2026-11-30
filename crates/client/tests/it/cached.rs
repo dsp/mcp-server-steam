@@ -1046,16 +1046,21 @@ async fn search_results_are_remembered_in_memory_and_never_written_down() {
     assert_eq!(rig.upstream.calls(), 1, "same query, differently typed");
 
     catalog.search("hades", &us(), 1).await.expect("search");
+    assert_eq!(
+        rig.upstream.calls(),
+        1,
+        "different limit reuses cached results"
+    );
     catalog.search("celeste", &us(), 5).await.expect("search");
     catalog
         .search("hades", &region("DE", "english"), 5)
         .await
         .expect("search");
-    assert_eq!(rig.upstream.calls(), 4);
+    assert_eq!(rig.upstream.calls(), 3);
 
     rig.clock.advance(15 * 60);
     catalog.search("hades", &us(), 5).await.expect("search");
-    assert_eq!(rig.upstream.calls(), 5, "expired after fifteen minutes");
+    assert_eq!(rig.upstream.calls(), 4, "expired after fifteen minutes");
 
     // Nothing a user typed is ever written to the shared, persistent
     // cache: not as a key, not as a value, under no namespace.

@@ -73,7 +73,7 @@ pub(crate) const DEFAULT_BATCH_MAX_WAIT: Duration = Duration::from_secs(25);
 const MAX_SEARCH_TERM_CHARS: usize = 200;
 
 /// Most hits one search returns, whatever the caller asks for.
-const MAX_SEARCH_HITS: usize = 50;
+pub(crate) const MAX_SEARCH_HITS: usize = 50;
 
 /// Most apps kept per featured list.
 const MAX_FEATURED_APPS: usize = 200;
@@ -332,15 +332,32 @@ impl SteamStore {
         ids: &[AppId],
         locale: &Locale,
     ) -> Result<HashMap<AppId, items::StoreItem>> {
-        let request = Request::get("/IStoreBrowseService/GetItems/v1/")
-            .query("input_json", items::request(ids, locale).to_string())
-            .key_header(KEY_HEADER, self.key.as_ref())
-            .max_wait(self.batch_max_wait);
-        let reply = self.api.send(&request).await?.success()?;
+        let input_json = items::request(ids, locale).to_string();
+        let make = |with_key: bool| {
+            let mut request = Request::get("/IStoreBrowseService/GetItems/v1/")
+                .query("input_json", input_json.clone())
+                .max_wait(self.batch_max_wait);
+            if with_key {
+                request = request.key_header(KEY_HEADER, self.key.as_ref());
+            }
+            request
+        };
+        let reply = match self.api.send(&make(true)).await?.success() {
+            Ok(reply) => reply,
+            // GetItems is a public endpoint: if the configured key is rejected,
+            // retry anonymously so public catalog lookups still work.
+            Err(Error::Unauthorized(_)) if self.key.is_some() => {
+                self.api.send(&make(false)).await?.success()?
+            }
+            Err(error) => return Err(error),
+        };
         let items = reply
             .json::<ItemsEnvelope>()?
             .response
             .ok_or_else(|| reply.unexpected("the answer has no usable `response` object"))?;
+        if !ids.is_empty() && items.store_items.is_empty() {
+            return Err(reply.unexpected("GetItems returned no store_items"));
+        }
         Ok(items
             .store_items
             .into_iter()
@@ -362,10 +379,14 @@ impl SteamStore {
         id: AppId,
         locale: &Locale,
         filters: &str,
-    ) -> Result<Option<appdetails::Entry>> {
+    ) -> Result<appdetails::Entry> {
         let request = Self::appdetails_request(id, locale, filters);
         let reply = self.store.send(&request).await?.success()?;
-        Ok(appdetails::parse(reply.json()?).remove(&id.to_string()))
+        let mut parsed = appdetails::parse(reply.json()?)
+            .ok_or_else(|| reply.unexpected("appdetails answer was not a JSON object"))?;
+        parsed
+            .remove(&id.to_string())
+            .ok_or_else(|| reply.unexpected("appdetails answer omitted the requested app"))
     }
 
     async fn batch<'a>(&self, asked: &'a [AppId], locale: &Locale) -> Batch<'a> {
@@ -381,7 +402,7 @@ impl SteamStore {
         Ok(self
             .appdetails(id, locale, appdetails::FILTERS)
             .await?
-            .and_then(|entry| entry.into_app(id)))
+            .into_app(id))
     }
 
     async fn app_details_many(
@@ -401,9 +422,10 @@ impl SteamStore {
 
     /// The ISO currency code for prices in the locale's country.
     ///
-    /// `priced` must be an app that has a price there; it is what the store
-    /// is asked about when the country's currency is not known yet.
-    async fn currency(&self, locale: &Locale, priced: AppId) -> String {
+    /// `priced` must be apps that have a positive price there; up to three
+    /// are tried when the country's currency is not known yet, so a single
+    /// bundle-only or region-restricted app does not force a guess.
+    async fn currency(&self, locale: &Locale, priced: &[AppId]) -> String {
         if let Lookup::Use(code) = self.currencies.lookup(&locale.country) {
             return code;
         }
@@ -413,17 +435,25 @@ impl SteamStore {
         match self.currencies.lookup(&locale.country) {
             Lookup::Use(code) => code,
             Lookup::Probe => {
-                let confirmed = match self.appdetails(priced, locale, "price_overview").await {
-                    Ok(entry) => entry.and_then(appdetails::Entry::currency),
-                    Err(error) => {
-                        tracing::debug!(
-                            %error,
-                            country = %locale.country,
-                            "could not confirm the store currency; using the built-in table"
-                        );
-                        None
+                let mut confirmed = None;
+                for &app in priced.iter().take(3) {
+                    match self.appdetails(app, locale, "price_overview").await {
+                        Ok(entry) => {
+                            if let Some(code) = entry.currency() {
+                                confirmed = Some(code);
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                %error,
+                                country = %locale.country,
+                                "could not confirm the store currency; using the built-in table"
+                            );
+                            break;
+                        }
                     }
-                };
+                }
                 self.currencies.learn(&locale.country, confirmed)
             }
         }
@@ -437,9 +467,15 @@ impl SteamStore {
     }
 
     async fn most_played(&self) -> Result<Vec<AppId>> {
-        let request = Request::get("/ISteamChartsService/GetMostPlayedGames/v1/")
-            .key_header(KEY_HEADER, self.key.as_ref());
-        let reply = self.api.send(&request).await?.success()?;
+        let path = "/ISteamChartsService/GetMostPlayedGames/v1/";
+        let request = Request::get(path).key_header(KEY_HEADER, self.key.as_ref());
+        let reply = match self.api.send(&request).await?.success() {
+            Ok(reply) => reply,
+            Err(Error::Unauthorized(_)) if self.key.is_some() => {
+                self.api.send(&Request::get(path)).await?.success()?
+            }
+            Err(error) => return Err(error),
+        };
         let mut ranks = reply
             .json::<ChartsEnvelope>()?
             .response
@@ -563,9 +599,15 @@ impl AppSource for SteamStore {
         if !found.is_empty() {
             match self.tags.names(&locale.language).await {
                 Ok(tag_names) => {
-                    let currency = match found.iter().find(|(_, item)| item.has_price()) {
-                        Some((priced, _)) => Some(self.currency(&locale, *priced).await),
-                        None => None,
+                    let priced: Vec<AppId> = found
+                        .iter()
+                        .filter(|(_, item)| item.has_price())
+                        .map(|(id, _)| *id)
+                        .collect();
+                    let currency = if priced.is_empty() {
+                        None
+                    } else {
+                        Some(self.currency(&locale, &priced).await)
                     };
                     lookup.found.extend(found.into_iter().map(|(id, item)| {
                         let availability = item.availability();

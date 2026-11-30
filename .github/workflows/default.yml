@@ -42,14 +42,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: Read rust-version from Cargo.toml
         id: msrv
-        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
       - name: Install Rust ${{ steps.msrv.outputs.version }}
-        run: rustup toolchain install ${{ steps.msrv.outputs.version }} --profile minimal
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: rustup toolchain install "$MSRV" --profile minimal
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv
       - name: Check
-        run: cargo +${{ steps.msrv.outputs.version }} check --workspace --all-targets --all-features --locked
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: cargo +"$MSRV" check --workspace --all-targets --all-features --locked
 
   views:
     name: MCP Apps views

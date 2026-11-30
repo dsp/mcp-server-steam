@@ -68,9 +68,9 @@ pub(crate) struct TagDirectory {
     clock: Arc<dyn Clock>,
     persistent: Option<Arc<dyn KeyValueCache>>,
     ttl: Duration,
-    /// Held across the fetch on purpose: concurrent first requests wait for
-    /// one download instead of each starting their own.
-    memo: Mutex<HashMap<String, Memo>>,
+    /// One async lock per language so a cold fetch for one language does not
+    /// block warm reads for other languages.
+    memo: std::sync::Mutex<HashMap<String, Arc<Mutex<Option<Memo>>>>>,
 }
 
 impl TagDirectory {
@@ -82,7 +82,7 @@ impl TagDirectory {
             clock: Arc::new(SystemClock),
             persistent: None,
             ttl: DEFAULT_TTL,
-            memo: Mutex::new(HashMap::new()),
+            memo: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -97,36 +97,45 @@ impl TagDirectory {
         self.ttl = ttl;
     }
 
+    fn language_slot(&self, language: &str) -> Arc<Mutex<Option<Memo>>> {
+        let mut map = self
+            .memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(language.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+
     /// Tag names in `language`, which must already be validated.
     ///
     /// Fails only when the dictionary has never been obtained: an app whose
     /// tags silently come back empty would poison every cache above this
     /// layer with a page that looks complete.
     pub(crate) async fn names(&self, language: &str) -> Result<Arc<TagNames>> {
-        let mut memo = self.memo.lock().await;
+        let slot = self.language_slot(language);
+        let mut memo = slot.lock().await;
         let now = self.clock.now();
-        if let Some(known) = memo.get(language)
+        if let Some(known) = memo.as_ref()
             && known.use_until > now
         {
             return Ok(known.names.clone());
         }
 
-        let mut stale = memo.get(language).map(|known| known.names.clone());
+        let mut stale = memo.as_ref().map(|known| known.names.clone());
         if let Some(cache) = &self.persistent {
             match cache.get(NAMESPACE, language).await {
                 Ok(Some(entry)) => {
                     if let Ok(names) = serde_json::from_str::<TagNames>(&entry.value)
+                        && !names.is_empty()
                         && names.len() <= MAX_TAGS
                     {
                         let names = Arc::new(names);
                         if entry.is_fresh(now) {
-                            memo.insert(
-                                language.to_owned(),
-                                Memo {
-                                    names: names.clone(),
-                                    use_until: entry.expires_at,
-                                },
-                            );
+                            *memo = Some(Memo {
+                                names: names.clone(),
+                                use_until: entry.expires_at,
+                            });
                             return Ok(names);
                         }
                         stale = Some(names);
@@ -153,13 +162,10 @@ impl TagDirectory {
                     }
                 }
                 let names = Arc::new(names);
-                memo.insert(
-                    language.to_owned(),
-                    Memo {
-                        names: names.clone(),
-                        use_until: now.saturating_add_unsigned(self.ttl.as_secs()),
-                    },
-                );
+                *memo = Some(Memo {
+                    names: names.clone(),
+                    use_until: now.saturating_add_unsigned(self.ttl.as_secs()),
+                });
                 Ok(names)
             }
             Err(error) => {
@@ -168,21 +174,31 @@ impl TagDirectory {
                     language,
                     "the tag list could not be refreshed; using a stale copy"
                 );
-                memo.insert(
-                    language.to_owned(),
-                    Memo {
-                        names: names.clone(),
-                        use_until: now.saturating_add(RETRY_AFTER_FAILURE),
-                    },
-                );
+                *memo = Some(Memo {
+                    names: names.clone(),
+                    use_until: now.saturating_add(RETRY_AFTER_FAILURE),
+                });
                 Ok(names)
             }
         }
     }
 
-    /// Downloads the dictionary: the official list first, then the store's
-    /// keyless "popular tags" page, which is smaller but was verified live.
+    /// Downloads the dictionary: the official list first (when a Web API key
+    /// is configured), then the store's keyless "popular tags" page, which is
+    /// smaller but was verified live.
     async fn fetch(&self, language: &str) -> Result<TagNames> {
+        let to_map = |tags: Vec<WireTag>| -> TagNames {
+            tags.into_iter()
+                .filter_map(|tag| {
+                    Some((
+                        tag.tagid?,
+                        text::clean_opt(tag.name, text::MAX_LABEL_CHARS)?,
+                    ))
+                })
+                .take(MAX_TAGS)
+                .collect()
+        };
+
         let official = async {
             let request = Request::get("/IStoreService/GetTagList/v1/")
                 .query("language", language)
@@ -193,40 +209,33 @@ impl TagDirectory {
                 .response
                 .map(|list| list.tags)
                 .unwrap_or_default();
-            if tags.is_empty() {
-                return Err(reply.unexpected("the tag list is empty"));
+            let map = to_map(tags);
+            if map.is_empty() {
+                return Err(reply.unexpected("the tag list has no usable tags"));
             }
-            Ok(tags)
+            Ok(map)
         };
-        let tags = match official.await {
-            Ok(tags) => tags,
+        match official.await {
+            Ok(map) => return Ok(map),
             Err(error) => {
                 tracing::debug!(%error, "GetTagList failed; trying the store's popular tags");
-                let request = Request::get(format!("/tagdata/populartags/{language}"));
-                let reply = self.store.send(&request).await?.success()?;
-                let tags = reply.json::<serde_json::Value>()?;
-                let tags: Vec<WireTag> = match tags {
-                    serde_json::Value::Array(items) => items
-                        .into_iter()
-                        .filter_map(|item| WireTag::deserialize(item).ok())
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                if tags.is_empty() {
-                    return Err(reply.unexpected("the popular tag list is empty"));
-                }
-                tags
             }
+        }
+
+        let request = Request::get(format!("/tagdata/populartags/{language}"));
+        let reply = self.store.send(&request).await?.success()?;
+        let tags = reply.json::<serde_json::Value>()?;
+        let tags: Vec<WireTag> = match tags {
+            serde_json::Value::Array(items) => items
+                .into_iter()
+                .filter_map(|item| WireTag::deserialize(item).ok())
+                .collect(),
+            _ => Vec::new(),
         };
-        Ok(tags
-            .into_iter()
-            .filter_map(|tag| {
-                Some((
-                    tag.tagid?,
-                    text::clean_opt(tag.name, text::MAX_LABEL_CHARS)?,
-                ))
-            })
-            .take(MAX_TAGS)
-            .collect())
+        let map = to_map(tags);
+        if map.is_empty() {
+            return Err(reply.unexpected("the popular tag list has no usable tags"));
+        }
+        Ok(map)
     }
 }

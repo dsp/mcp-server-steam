@@ -1169,3 +1169,35 @@ async fn memory_ids_are_random_lowercase_base32() {
         .expect("save");
     assert_ne!(first.memory.id, second.memory.id);
 }
+
+#[tokio::test]
+async fn purge_with_zero_limit_does_not_report_more() {
+    let clock = clock();
+    let db = in_memory_db(&clock).await;
+    let report = db
+        .purge_all_with(
+            T0,
+            steam_mcp_storage::PurgePolicy {
+                max_rows_per_table: 0,
+                ..steam_mcp_storage::PurgePolicy::default()
+            },
+        )
+        .await
+        .expect("purge");
+    assert!(!report.more);
+}
+
+#[tokio::test]
+async fn sqlite_auth_store_handles_usize_max_client_cap() {
+    let clock = clock();
+    let store = steam_mcp_storage::SqliteAuthStore::new(in_memory_db(&clock).await)
+        .with_max_clients(usize::MAX);
+    store
+        .insert_client(steam_mcp_storage::NewOAuthClient {
+            client_id: "unlimited-client".to_owned(),
+            client_name: None,
+            redirect_uris: vec!["https://client.example/cb".to_owned()],
+        })
+        .await
+        .expect("usize::MAX cap must not wrap negative");
+}

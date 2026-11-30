@@ -144,7 +144,7 @@ impl Rule {
     /// so "my budget is 20" followed by "my budget is 40" leaves one budget.
     pub fn dedup_key(&self) -> String {
         match self {
-            Rule::Taste { subject, .. } => format!("taste:{}", normalize_subject(subject)),
+            Rule::Taste { subject, .. } => format!("taste:{}", crate::traits::canonical(subject)),
             Rule::Budget { .. } => "budget".to_owned(),
             Rule::MinDiscount { .. } => "min_discount".to_owned(),
             Rule::Platform { require } => format!("platform:{require:?}").to_lowercase(),
@@ -363,9 +363,14 @@ fn clean(raw: &str, what: &str, multiline: bool) -> Result<String, crate::Error>
             }
             None => {}
         }
+        let prev = previous;
         previous = Some(c);
         let line_break = matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}');
         if line_break && multiline {
+            // Collapse CRLF into a single newline instead of creating a blank line.
+            if c == '\n' && prev == Some('\r') {
+                continue;
+            }
             visible.push('\n');
         } else if c == '\t' || (c.is_whitespace() && !c.is_control()) {
             visible.push(' ');
@@ -375,7 +380,6 @@ fn clean(raw: &str, what: &str, multiline: bool) -> Result<String, crate::Error>
             visible.push(c);
         }
     }
-    // "\r\n" became two breaks; runs of blank lines are capped here anyway.
     let mut lines: Vec<String> = Vec::new();
     for line in visible.split('\n') {
         let words: Vec<&str> = line.split(' ').filter(|word| !word.is_empty()).collect();
@@ -694,5 +698,29 @@ mod tests {
         let long = "x".repeat(MAX_GAME_NAME_CHARS + 50);
         assert_eq!(sanitize_name(&long).chars().count(), MAX_GAME_NAME_CHARS);
         assert_eq!(sanitize_name("\u{E0001}\u{202E}"), "");
+    }
+
+    #[test]
+    fn dedup_key_folds_plurals_and_aliases_like_traits() {
+        let key = |subject: &str| {
+            Rule::Taste {
+                subject: subject.to_owned(),
+                sentiment: Sentiment::Love,
+            }
+            .dedup_key()
+        };
+        assert_eq!(key("roguelikes"), key("roguelike"));
+        assert_eq!(key("Cooperative"), key("Co-op"));
+        assert_eq!(key("Science Fiction"), key("Sci-fi"));
+        assert_eq!(key("Role-Playing Game"), key("RPG"));
+    }
+
+    #[test]
+    fn crlf_becomes_a_single_line_break() {
+        assert_eq!(validate_text("first\r\nsecond").unwrap(), "first\nsecond");
+        assert_eq!(
+            validate_text("first\r\n\r\nsecond").unwrap(),
+            "first\n\nsecond"
+        );
     }
 }

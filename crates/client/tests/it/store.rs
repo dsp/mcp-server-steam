@@ -1448,3 +1448,94 @@ async fn featured_lists_are_bounded() {
     }
     assert_eq!(lists.specials.len(), 200);
 }
+
+#[tokio::test]
+async fn empty_get_items_and_null_appdetails_are_unresolved_not_missing() {
+    let hosts = Hosts::start().await;
+    // GetItems returns an empty response object instead of store_items.
+    hosts
+        .api(GET_ITEMS, support::json(200, json!({"response": {}})))
+        .await;
+    // Fallback appdetails soft-throttles with JSON `null`.
+    hosts
+        .store(APPDETAILS, support::json(200, json!(null)))
+        .await;
+
+    let answer = hosts
+        .client()
+        .apps(&[PORTAL_2], &us())
+        .await
+        .expect("degraded answer");
+    assert!(answer.found.is_empty());
+    assert!(
+        answer.missing.is_empty(),
+        "empty GetItems / null appdetails must never negative-cache as missing"
+    );
+    assert_eq!(answer.unresolved, [PORTAL_2]);
+    assert!(answer.failure.is_some());
+}
+
+#[tokio::test]
+async fn country_restricted_item_without_name_is_not_classified_as_missing() {
+    let hosts = Hosts::start().await;
+    hosts
+        .api(
+            GET_ITEMS,
+            support::json(
+                200,
+                json!({
+                    "response": {
+                        "store_items": [{
+                            "appid": PORTAL_2.0,
+                            "success": 1,
+                            "visible": false,
+                            "unvailable_for_country_restriction": true
+                        }]
+                    }
+                }),
+            ),
+        )
+        .await;
+    hosts
+        .api(TAG_LIST, ok("synthetic/tag_list_store.json"))
+        .await;
+
+    let answer = hosts.client().apps(&[PORTAL_2], &us()).await.expect("apps");
+    assert!(answer.missing.is_empty());
+    assert_eq!(answer.found.len(), 1);
+    assert_eq!(
+        answer.found[0].app.availability,
+        steam_mcp_core::model::Availability::NotSoldInCountry
+    );
+}
+
+#[tokio::test]
+async fn invalid_api_key_falls_back_anonymously_for_public_get_items() {
+    let hosts = Hosts::start().await;
+    // Reject requests carrying x-webapi-key with 403, accept anonymous ones.
+    Mock::given(method("GET"))
+        .and(path(GET_ITEMS))
+        .and(header("x-webapi-key", STEAM_KEY))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&hosts.api)
+        .await;
+    hosts
+        .api(GET_ITEMS, ok("synthetic/get_items_mixed.json"))
+        .await;
+    hosts
+        .api(TAG_LIST, ok("synthetic/tag_list_store.json"))
+        .await;
+    hosts
+        .currency_probe(ok("appdetails_multi_price_overview.json"))
+        .await;
+
+    let apps = hosts
+        .client()
+        .apps(&[PORTAL_2], &us())
+        .await
+        .expect("anonymous retry succeeds")
+        .into_apps();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].app_id, PORTAL_2);
+}

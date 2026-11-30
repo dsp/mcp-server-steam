@@ -301,6 +301,23 @@ impl Fetched {
             None
         }
     }
+
+    /// The failure, when none of `candidates` loaded and at least one of them
+    /// could not be fetched (even if played games for taste were cached).
+    fn candidate_failure(&mut self, candidates: &[AppId]) -> Option<Error> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let any_loaded = candidates
+            .iter()
+            .any(|id| self.apps.iter().any(|app| app.app_id == *id));
+        let any_unresolved = candidates.iter().any(|id| self.unresolved.contains(id));
+        if !any_loaded && any_unresolved {
+            Some(self.failure.take().unwrap_or_else(unreachable_store))
+        } else {
+            None
+        }
+    }
 }
 
 /// "Steam could not be reached: 3 games are shown with store data from
@@ -808,7 +825,10 @@ impl SteamAdvisor {
         memories: &[Memory],
         depth: AnalysisDepth,
     ) -> (Vec<AppId>, bool) {
-        let mut played: Vec<&OwnedGame> = owned.iter().filter(|g| g.is_played()).collect();
+        let mut played: Vec<&OwnedGame> = owned
+            .iter()
+            .filter(|g| crate::taste::playtime_evidence(g.playtime_minutes) > 0.0)
+            .collect();
         played.sort_by(|a, b| {
             b.playtime_minutes
                 .cmp(&a.playtime_minutes)
@@ -1149,14 +1169,23 @@ impl Advisor for SteamAdvisor {
 
         let (fetched, histories) = futures_util::join!(
             self.taste_context(&personal),
-            join_all(apps.iter().map(|id| async move {
+            join_all(asked.iter().map(|id| async move {
                 match find(id) {
-                    Some(_) => self.history_status(*id, region).await.map(Some),
+                    Some(_) => self
+                        .history_status(*id, region)
+                        .await
+                        .map(|status| Some((*id, status))),
                     None => Ok(None),
                 }
             })),
         );
         let fetched = fetched?;
+        let mut history_by_id = BTreeMap::new();
+        for entry in histories {
+            if let Some((id, status)) = entry? {
+                history_by_id.insert(id, status);
+            }
+        }
         let now = self.clock.now();
         let owned_ids = personal.owned_ids();
         let taste = TasteModel::build(&personal.owned, &fetched.apps, &personal.memories, now);
@@ -1171,9 +1200,9 @@ impl Advisor for SteamAdvisor {
         };
         let mut gaps = fetched.counts(&owned_ids);
         gaps.looked_up += asked.len() as u32;
-        let mut stale_targets: Vec<UnixSeconds> = Vec::new();
-        for (id, history) in apps.iter().zip(histories) {
-            let (Some(page), Some(history)) = (find(id), history?) else {
+        let mut stale_targets: BTreeMap<AppId, UnixSeconds> = BTreeMap::new();
+        for id in apps {
+            let (Some(page), Some(history)) = (find(id), history_by_id.get(id)) else {
                 if set.unanswered.iter().all(|gap| gap.app_id != *id) {
                     let failure = pages.unresolved.contains(id).then(|| {
                         pages
@@ -1204,7 +1233,9 @@ impl Advisor for SteamAdvisor {
                 .filter(|_| personal.library == LibraryAccess::Available)
                 .map(|parent| personal.owned_game(parent).is_some());
             let stale_as_of = page.stale.then_some(page.fetched_at);
-            stale_targets.extend(stale_as_of);
+            if let Some(as_of) = stale_as_of {
+                stale_targets.insert(*id, as_of);
+            }
             let mut item = advise(&AdviceInput {
                 app: store,
                 owned: personal.owned_game(*id),
@@ -1244,17 +1275,18 @@ impl Advisor for SteamAdvisor {
                 "{no_page} requested {games} no store page (removed from the store, or a wrong id) and got no advice."
             ));
         }
-        if let Some(oldest) = stale_targets.iter().copied().min() {
+        if let Some(oldest) = stale_targets.values().copied().min() {
             set.caveats.push(stale_caveat(
                 stale_targets.len(),
                 now.saturating_sub(oldest),
             ));
         }
         gaps.not_loaded += not_loaded as u32;
-        for as_of in stale_targets {
+        for as_of in stale_targets.into_values() {
             gaps.add_stale(as_of);
         }
         set.caveats.extend(context_caveats);
+        set.caveats.extend(personal.caveats);
         set.store_gaps = gaps.reportable();
         set.degraded = set.store_gaps.is_some();
         Ok(set)
@@ -1284,10 +1316,21 @@ impl Advisor for SteamAdvisor {
         let (mut ids, _) =
             self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
         let cap = self.config.candidate_cap;
-        ids.extend(personal.wishlist.iter().take(cap).map(|w| w.app_id));
+        let mut sorted_wishlist = personal.wishlist.clone();
+        sorted_wishlist.sort_by(|a, b| {
+            (a.priority == 0)
+                .cmp(&(b.priority == 0))
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| b.added_at.cmp(&a.added_at))
+                .then_with(|| a.app_id.cmp(&b.app_id))
+        });
+        let considered = &sorted_wishlist[..sorted_wishlist.len().min(cap)];
+        let candidate_ids: Vec<AppId> = considered.iter().map(|w| w.app_id).collect();
+        ids.extend(candidate_ids.iter().copied());
         let mut fetched = self.fetch_apps(ids, &personal.region, &NoProgress).await?;
-        // The wishlist itself loaded; without a single store page there is
-        // still nothing to show.
+        // The wishlist itself loaded; if nothing at all could be loaded (not
+        // even cached library pages), fail with the upstream error. Otherwise
+        // return the wishlist view with `not_loaded` listing the missing items.
         if !personal.wishlist.is_empty()
             && let Some(error) = fetched.total_failure()
         {
@@ -1296,7 +1339,6 @@ impl Advisor for SteamAdvisor {
         let now = self.clock.now();
         let owned_ids = personal.owned_ids();
         let taste = TasteModel::build(&personal.owned, &fetched.apps, &personal.memories, now);
-        let considered = &personal.wishlist[..personal.wishlist.len().min(cap)];
         let unresolved: Vec<AppId> = fetched.unresolved.iter().copied().collect();
         let mut view = wishlist_view(&WishlistInput {
             wishlist: considered,
@@ -1371,19 +1413,80 @@ impl Advisor for SteamAdvisor {
         }
 
         let owned: BTreeSet<AppId> = personal.owned.iter().map(|g| g.app_id).collect();
-        let wished = personal.wishlist.iter().map(|w| w.app_id);
-        let candidates = wished
-            .filter(|_| request.include_wishlist)
-            .chain(featured.released_ids())
-            .filter(|id| !owned.contains(id))
-            .take(self.config.candidate_cap);
+        let mut sorted_wishlist = personal.wishlist.clone();
+        sorted_wishlist.sort_by(|a, b| {
+            (a.priority == 0)
+                .cmp(&(b.priority == 0))
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| b.added_at.cmp(&a.added_at))
+                .then_with(|| a.app_id.cmp(&b.app_id))
+        });
+        let wished: Vec<AppId> = if request.include_wishlist {
+            unique(
+                sorted_wishlist
+                    .iter()
+                    .map(|w| w.app_id)
+                    .filter(|id| !owned.contains(id)),
+            )
+        } else {
+            Vec::new()
+        };
+        let store_ids: Vec<AppId> = unique(
+            featured
+                .released_ids()
+                .into_iter()
+                .filter(|id| !owned.contains(id)),
+        );
+        let cap = self.config.candidate_cap;
+        let total_unique = unique(wished.iter().chain(&store_ids).copied()).len();
+        let candidates: Vec<AppId> = if wished.is_empty() {
+            store_ids.into_iter().take(cap).collect()
+        } else if store_ids.is_empty() {
+            wished.into_iter().take(cap).collect()
+        } else {
+            let half = cap / 2;
+            let wish_share = wished
+                .len()
+                .min(half.max(cap.saturating_sub(store_ids.len())));
+            let store_share = cap.saturating_sub(wish_share);
+            let mut chosen = Vec::with_capacity(cap.min(total_unique));
+            let mut seen = BTreeSet::new();
+            for id in wished.iter().copied().take(wish_share) {
+                if seen.insert(id) {
+                    chosen.push(id);
+                }
+            }
+            let mut store_added = 0;
+            for id in store_ids {
+                if store_added >= store_share {
+                    break;
+                }
+                if seen.insert(id) {
+                    chosen.push(id);
+                    store_added += 1;
+                }
+            }
+            for id in wished.into_iter().skip(wish_share) {
+                if chosen.len() >= cap {
+                    break;
+                }
+                if seen.insert(id) {
+                    chosen.push(id);
+                }
+            }
+            chosen
+        };
+        if candidates.len() < total_unique {
+            caveats.push(format!(
+                "Only {} of {total_unique} candidate deals were looked up.",
+                candidates.len()
+            ));
+        }
         let (mut ids, _) =
             self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
-        let candidates: Vec<AppId> = candidates.collect();
-        let any_candidates = !candidates.is_empty();
-        ids.extend(candidates);
+        ids.extend(candidates.iter().copied());
         let mut fetched = self.fetch_apps(ids, &personal.region, &NoProgress).await?;
-        if any_candidates && let Some(error) = fetched.total_failure() {
+        if let Some(error) = fetched.candidate_failure(&candidates) {
             return Err(error);
         }
         let now = self.clock.now();
@@ -1501,7 +1604,6 @@ impl Advisor for SteamAdvisor {
         }
         let (mut ids, covers_all) =
             self.evidence_ids(&personal.owned, &personal.memories, AnalysisDepth::Quick);
-        let any_candidates = !plan.ids.is_empty() || !plan.backlog.is_empty();
 
         // The backlog is ranked whole from what the catalog already has;
         // upstream lookups go to what it cannot answer. Candidates of
@@ -1549,10 +1651,11 @@ impl Advisor for SteamAdvisor {
             budget: plan.backlog_budget + free,
             now,
         });
+        let candidate_ids: Vec<AppId> = plan.ids.iter().chain(&backlog_plan.ids).copied().collect();
         ids.extend(plan.ids);
         ids.extend(backlog_plan.ids);
         let mut fetched = self.fetch_apps(ids, &personal.region, progress).await?;
-        if any_candidates && let Some(error) = fetched.total_failure() {
+        if let Some(error) = fetched.candidate_failure(&candidate_ids) {
             return Err(error);
         }
         let owned_ids = personal.owned_ids();

@@ -188,8 +188,17 @@ function money(cents, currency) {
 
 // Unix seconds or "YYYY-MM-DD", in the viewer's locale.
 function when(value) {
-  const ymd = /^(\d{4})-(\d\d)-(\d\d)$/.exec(value);
-  const date = ymd ? new Date(+ymd[1], ymd[2] - 1, +ymd[3]) : new Date(Number(value) * 1000);
+  const ymd = typeof value === 'string' ? /^(\d{4})-(\d\d)-(\d\d)$/.exec(value) : null;
+  if (ymd) {
+    const date = new Date(+ymd[1], ymd[2] - 1, +ymd[3]);
+    if (Number.isNaN(date.getTime())) return h('span', { text: value });
+    const text = date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+    return h('time', { datetime: value, text });
+  }
+  const ts = typeof value === 'number'
+    ? value
+    : (typeof value === 'string' && /^-?\d{6,}$/.test(value.trim()) ? Number(value) : Number.NaN);
+  const date = new Date(ts * 1000);
   if (Number.isNaN(date.getTime())) return h('span', { text: String(value) });
   const text = date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
   return h('time', { datetime: date.toISOString().slice(0, 10), text });
@@ -634,9 +643,24 @@ function gameCard(advice) {
 
 function render(data) {
   const items = list(data.advice);
-  if (!items.length) return showState('No advice to show', 'Ask about a specific game to get a verdict.');
-  app.replaceChildren(h('h1', { class: 'sr', text: 'Buy advice' }),
-    h('div', { class: 'grid' + (items.length === 1 ? ' single' : '') }, items.map(gameCard)));
+  const unanswered = list(data.unanswered);
+  const caveats = list(data.caveats);
+  if (!items.length && !unanswered.length && !caveats.length) {
+    return showState('No advice to show', 'Ask about a specific game to get a verdict.');
+  }
+  app.replaceChildren(
+    h('h1', { class: 'sr', text: 'Buy advice' }),
+    caveats.length && section('Caveats', h('div', { class: 'muted' }, bullets(caveats))),
+    items.length && h('div', { class: 'grid' + (items.length === 1 ? ' single' : '') }, items.map(gameCard)),
+    unanswered.length && section(
+      'No advice available',
+      h('div', { class: 'muted' }, bullets(unanswered.map((u) => {
+        const id = Number(u.app_id) || 0;
+        const detail = typeof u.detail === 'string' && u.detail ? u.detail : words(u.reason || 'unavailable');
+        return `App ${id}: ${detail}`;
+      }))),
+    ),
+  );
 }
 
 startView('steam-buy-advice', 'Weighing it up…', (data) => Array.isArray(data.advice), render);

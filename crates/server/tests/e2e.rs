@@ -1125,10 +1125,10 @@ async fn scale_thousand_games_cost_of_recommend_and_taste() {
     // Measured: 7 requests.
     let (total, batches) = cost("taste quick cold");
     assert!(total <= 8 && batches == 3, "{table}");
-    // A full analysis of 700 played games is 14 batches. Measured: 18
-    // requests.
+    // A full analysis fetches only played games with taste evidence (>= 2 h;
+    // 468 of the 700 played games here): 10 batches, 14 requests total.
     let (total, batches) = cost("taste full cold");
-    assert!(total <= 19 && batches == 14, "{table}");
+    assert!(total <= 15 && batches == 10, "{table}");
     assert!(
         by_label["taste full cold"].elapsed < Duration::from_secs(10),
         "{table}"

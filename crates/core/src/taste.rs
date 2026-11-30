@@ -926,10 +926,45 @@ impl TasteModel {
     /// memory about "co-op" does not list four co-op variants. At most
     /// `limit` likes are returned; memories always make the cut.
     pub fn profile(&self, stats: LibraryStats, complete: bool, limit: usize) -> TasteProfile {
+        // Compute the strongest governed trait for every taste rule in a
+        // single pass over `self.traits` (O(R * T) instead of O(R^2 * T)).
+        let mut best_for_rule: Vec<Option<&TraitStat>> = vec![None; self.rules.len()];
+        let mut history_likes = Vec::new();
+        let mut history_dislikes = Vec::new();
+        for stat in self.traits.values() {
+            if let Some(index) = self.rule_for_trait(&stat.name) {
+                if stat.games > 0 {
+                    let slot = &mut best_for_rule[index];
+                    let better = match *slot {
+                        None => true,
+                        Some(current) => {
+                            stat.weighted
+                                .total_cmp(&current.weighted)
+                                .then_with(|| current.name.cmp(&stat.name))
+                                == Ordering::Greater
+                        }
+                    };
+                    if better {
+                        *slot = Some(stat);
+                    }
+                }
+                continue;
+            }
+            if self.is_remembered(&stat.name) {
+                continue;
+            }
+            let entry = history_affinity(stat);
+            if entry.score >= PROFILE_MIN_SCORE && stat.games > 0 {
+                history_likes.push(entry);
+            } else if entry.score <= -PROFILE_MIN_SCORE {
+                history_dislikes.push(entry);
+            }
+        }
+
         let mut likes = Vec::new();
         let mut dislikes = Vec::new();
-        for index in 0..self.rules.len() {
-            let entry = self.rule_affinity(index);
+        for (index, governed) in best_for_rule.into_iter().enumerate() {
+            let entry = self.rule_affinity(index, governed);
             if entry.score > 0.0 {
                 likes.push(entry);
             } else {
@@ -937,17 +972,8 @@ impl TasteModel {
             }
         }
         let remembered = likes.len();
-        for stat in self.traits.values() {
-            if self.is_remembered(&stat.name) {
-                continue;
-            }
-            let entry = history_affinity(stat);
-            if entry.score >= PROFILE_MIN_SCORE && stat.games > 0 {
-                likes.push(entry);
-            } else if entry.score <= -PROFILE_MIN_SCORE {
-                dislikes.push(entry);
-            }
-        }
+        likes.extend(history_likes);
+        dislikes.extend(history_dislikes);
         sort_affinities(&mut likes[remembered..], true);
         likes = cap_by_kind(likes, remembered, limit);
         sort_affinities(&mut likes, true);
@@ -969,17 +995,8 @@ impl TasteModel {
     }
 
     /// The profile entry of one taste memory.
-    fn rule_affinity(&self, index: usize) -> TraitAffinity {
+    fn rule_affinity(&self, index: usize, governed: Option<&TraitStat>) -> TraitAffinity {
         let rule = &self.rules[index];
-        let governed = self
-            .traits
-            .values()
-            .filter(|stat| stat.games > 0 && self.rule_for_trait(&stat.name) == Some(index))
-            .max_by(|a, b| {
-                a.weighted
-                    .total_cmp(&b.weighted)
-                    .then_with(|| b.name.cmp(&a.name))
-            });
         let history = governed.map_or(0.0, TraitStat::affinity);
         // The profile shows stated preferences on its own fixed scale
         // (−1, −0.6, 0.6, 1); the values used inside a fit differ.

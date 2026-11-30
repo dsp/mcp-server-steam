@@ -137,7 +137,12 @@ pub(crate) fn get(
     let spec = PROMPTS
         .iter()
         .find(|spec| spec.name == name)
-        .ok_or_else(|| ErrorData::invalid_params(format!("unknown prompt: {name}"), None))?;
+        .ok_or_else(|| {
+            ErrorData::invalid_params(
+                format!("unknown prompt: {}", crate::render::sanitize(name, 64)),
+                None,
+            )
+        })?;
     let argument = |wanted: &str| argument_value(spec, arguments, wanted);
     let body = match spec.body {
         Body::Fixed(text) => text.to_owned(),

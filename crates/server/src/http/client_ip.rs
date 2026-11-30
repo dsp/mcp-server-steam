@@ -124,17 +124,25 @@ impl ClientIpSource {
 /// The entry `hops` from the right of the address list in header `name`,
 /// or the last entry when the list is shorter. A repeated header is one
 /// list, in the order of its lines.
+///
+/// Splits on raw bytes before UTF-8 decoding so non-UTF-8 `obs-text` bytes
+/// sent by an untrusted caller on the left cannot invalidate the
+/// proxy-vouched entry on the right.
 fn vouched_address(headers: &HeaderMap, name: &HeaderName, hops: usize) -> Option<IpAddr> {
-    let mut entries: Vec<&str> = Vec::new();
+    let mut entries: Vec<&[u8]> = Vec::new();
     for line in headers.get_all(name) {
-        entries.extend(line.to_str().ok()?.split(',').map(str::trim));
+        entries.extend(line.as_bytes().split(|&b| b == b','));
     }
     let chosen = if entries.len() >= hops {
         entries.get(entries.len() - hops)
     } else {
         entries.last()
     };
-    chosen.copied().and_then(parse_address)
+    chosen
+        .copied()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .map(str::trim)
+        .and_then(parse_address)
 }
 
 /// An address as proxies write it: bare, `[v6]`, or with a port.
@@ -291,12 +299,20 @@ mod tests {
             source(2).resolve(&forwarded(&["unknown, 192.0.2.10"]), Some(PEER)),
             PEER
         );
-        // A header line that is not text invalidates the whole list.
+        // An opaque byte in the chosen entry falls back to the peer.
         let mut headers = forwarded(&["198.51.100.7"]);
         headers.append(
             "x-forwarded-for",
             HeaderValue::from_bytes(b"\xff").expect("opaque bytes are a header value"),
         );
         assert_eq!(source(1).resolve(&headers, Some(PEER)), PEER);
+        // Untrusted opaque bytes on the left must not defeat the proxy-vouched
+        // address appended on the right.
+        let mut poisoned = HeaderMap::new();
+        poisoned.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 198.51.100.7").expect("header"),
+        );
+        assert_eq!(source(1).resolve(&poisoned, Some(PEER)), ip("198.51.100.7"));
     }
 }

@@ -116,14 +116,18 @@ struct FullGame {
 }
 
 /// Reads a response body, which is an object keyed by app id. Anything else
-/// (the endpoint answers `null` for requests it dislikes) reads as empty.
-pub(super) fn parse(body: Value) -> HashMap<String, Entry> {
+/// (such as `null`, which Steam answers for requests it dislikes or throttles)
+/// returns `None` so callers treat it as an upstream failure rather than
+/// negative-caching a real game as missing.
+pub(super) fn parse(body: Value) -> Option<HashMap<String, Entry>> {
     match body {
-        Value::Object(entries) => entries
-            .into_iter()
-            .filter_map(|(id, entry)| Some((id, Entry::deserialize(entry).ok()?)))
-            .collect(),
-        _ => HashMap::new(),
+        Value::Object(entries) => Some(
+            entries
+                .into_iter()
+                .filter_map(|(id, entry)| Some((id, Entry::deserialize(entry).ok()?)))
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
@@ -152,6 +156,7 @@ impl Entry {
                 Some("game") => AppKind::Game,
                 Some("dlc") => AppKind::Dlc,
                 Some("demo") => AppKind::Demo,
+                Some("software" | "application") => AppKind::Software,
                 Some("music") => AppKind::Soundtrack,
                 _ => AppKind::Other,
             },
@@ -325,11 +330,11 @@ mod tests {
     }
 
     #[test]
-    fn anything_but_an_object_reads_as_no_entries() {
-        assert!(parse(json!(null)).is_empty());
-        assert!(parse(json!([])).is_empty());
-        assert!(parse(json!("nope")).is_empty());
-        let parsed = parse(json!({"1": {"success": true, "data": []}, "2": 5}));
+    fn anything_but_an_object_is_rejected() {
+        assert!(parse(json!(null)).is_none());
+        assert!(parse(json!([])).is_none());
+        assert!(parse(json!("nope")).is_none());
+        let parsed = parse(json!({"1": {"success": true, "data": []}, "2": 5})).expect("object");
         assert_eq!(parsed.len(), 1);
         let entry = parsed.into_iter().next().expect("entry").1;
         assert!(entry.into_app(AppId(1)).is_none());

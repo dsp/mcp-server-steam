@@ -300,13 +300,16 @@ fn lower(confidence: Confidence) -> Confidence {
 pub fn advise(input: &AdviceInput<'_>) -> BuyAdvice {
     let mut weighing = Weighing::new(input);
     weighing.ownership_caveat();
-    let (verdict, mut confidence) = match weighing.decisive() {
+    let (mut verdict, mut confidence) = match weighing.decisive() {
         Some(verdict) => (verdict, Confidence::High),
         None => weighing.weigh(),
     };
     let judged = !matches!(verdict, Verdict::AlreadyOwned | Verdict::NoAdvice);
     if judged && input.library != LibraryAccess::Available {
         confidence = lower(confidence);
+        if verdict == Verdict::BuyNow && confidence < Confidence::Medium {
+            verdict = Verdict::Consider;
+        }
     }
     let (verdict, confidence) = weighing.older_copy(verdict, confidence);
     weighing.finish(verdict, confidence)
@@ -537,8 +540,8 @@ impl<'a> Weighing<'a> {
         if needs_base {
             verdict = Verdict::Consider;
         }
-        // A rule that could not be checked decides nothing, but the
-        // advice is less sure for it.
+        // A rule that could not be checked never decides the verdict, but
+        // the advice is one step less sure for it.
         let unchecked = self.unchecked_rules();
         (
             verdict,
@@ -894,6 +897,7 @@ impl<'a> Weighing<'a> {
             );
             self.add(Signal::PriceHistory, Direction::Neutral, 1, detail);
             self.price_is_good = false;
+            self.price_will_improve = true;
         } else {
             let detail = format!(
                 "The lowest recorded price is {lowest}, {cheaper}% below the current {current}."
@@ -1041,6 +1045,7 @@ impl<'a> Weighing<'a> {
         let mut game = GameCard::from_store(input.app);
         game.owned = input.owned.map(Ownership::from);
         game.on_wishlist = input.on_wishlist;
+        game.stale_as_of = input.stale_as_of;
         // Most important first; equal weights keep the order of analysis.
         self.factors
             .sort_by_key(|factor| std::cmp::Reverse(factor.weight));
@@ -2210,5 +2215,17 @@ mod tests {
             discount_ends_at: Some(i64::MIN),
         });
         let _ = Case::souls_fan().low(u64::MAX).advise(&app);
+    }
+
+    #[test]
+    fn a_token_discount_far_above_historic_low_stays_wait_for_sale() {
+        let full = Case::souls_fan().low(500).advise(&souls(0));
+        let token_discount = Case::souls_fan().low(500).advise(&souls(10));
+        assert_eq!(full.verdict, Verdict::WaitForSale);
+        assert_eq!(
+            token_discount.verdict,
+            Verdict::WaitForSale,
+            "10% off must not flip WaitForSale into BuyNow when historic low is 75% off"
+        );
     }
 }

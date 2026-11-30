@@ -1309,6 +1309,9 @@ async fn update_memory(call: Call, args: UpdateMemoryArgs) -> ToolResult<WithRes
             "pass either `expires_in_days` or `clear_expiry`, not both",
         ));
     }
+    // Validate text before calling `rule_from_input`, which may perform a
+    // Steam store lookup for a game_feedback rule given by name.
+    let text = args.text.as_deref().map(memory_text).transpose()?;
     let (rule, resolved) = match args.rule {
         Some(input) => {
             let (rule, resolved) = rule_from_input(&call, input).await?;
@@ -1317,7 +1320,7 @@ async fn update_memory(call: Call, args: UpdateMemoryArgs) -> ToolResult<WithRes
         None => (clear_rule.then_some(None), None),
     };
     let patch = MemoryPatch {
-        text: args.text.as_deref().map(memory_text).transpose()?,
+        text,
         rule,
         expires_at: match new_expiry {
             Some(at) => Some(Some(at)),

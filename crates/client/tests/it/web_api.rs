@@ -712,9 +712,11 @@ async fn what_makes_a_library_hidden_is_looked_up_once() {
     assert_eq!(requests_to(&server, OWNED).await.len(), probes);
     assert_eq!(requests_to(&server, SUMMARIES).await.len(), 1);
 
-    // Per account: another one is looked up on its own.
-    let err = api.wishlist(someone()).await.expect_err("private");
-    assert!(matches!(err, Error::PrivateProfile), "{err:?}");
+    // Per account: another one is looked up on its own (and since the mock
+    // summary only lists robin, someone() is reported as NotFound rather than
+    // PrivateProfile).
+    let err = api.wishlist(someone()).await.expect_err("unknown account");
+    assert!(matches!(err, Error::NotFound(_)), "{err:?}");
     assert_eq!(requests_to(&server, OWNED).await.len(), probes + 1);
 }
 

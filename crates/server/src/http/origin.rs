@@ -165,7 +165,8 @@ impl FromStr for PublicUrl {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let uri: Uri = text.trim().parse().map_err(|_| OriginError::NotAUrl)?;
         let origin = Origin::from_uri(&uri)?;
-        let explicit_port = uri.authority().is_some_and(|a| a.port_u16().is_some());
+        let explicit_port =
+            uri.authority().is_some_and(|a| a.port_u16().is_some()) && !origin.has_default_port();
         Ok(PublicUrl {
             origin,
             explicit_port,

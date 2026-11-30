@@ -4,15 +4,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use steam_mcp_core::ports::Clock;
 use steam_mcp_core::testing::FixedClock;
 use steam_mcp_core::{Error, SteamId};
 use steam_mcp_storage::{
     AuthPurge, AuthStore, AuthorizationCode, CLIENT_EVICTION_GRACE_SECONDS,
     CLIENT_IDLE_EVICTION_SECONDS, CLIENT_REGISTRATION_SERVICE, ClientRegistration, CodeRedemption,
-    DEFAULT_MAX_OAUTH_CLIENTS, InMemoryAuthStore, MAX_CLIENT_NAME_BYTES, MAX_CODE_CHALLENGE_BYTES,
-    MAX_CSRF_SECRET_BYTES, MAX_ID_BYTES, MAX_REDIRECT_URI_BYTES, MAX_REDIRECT_URIS,
-    MAX_RESOURCE_BYTES, MAX_SCOPE_BYTES, MAX_STATE_BYTES, NewAuthorizationCode, NewOAuthClient,
-    NewPendingAuthorization, NewToken, OAuthClient, PendingAuthorization,
+    DEFAULT_MAX_OAUTH_CLIENTS, InMemoryAuthStore, MAX_CLIENT_ID_BYTES, MAX_CLIENT_NAME_BYTES,
+    MAX_CODE_CHALLENGE_BYTES, MAX_CSRF_SECRET_BYTES, MAX_ID_BYTES, MAX_REDIRECT_URI_BYTES,
+    MAX_REDIRECT_URIS, MAX_RESOURCE_BYTES, MAX_SCOPE_BYTES, MAX_STATE_BYTES, NewAuthorizationCode,
+    NewOAuthClient, NewPendingAuthorization, NewToken, OAuthClient, PendingAuthorization,
     REVOKED_FAMILY_RETENTION_SECONDS, RefreshRotation, RotationOutcome, SecretHash,
     SqliteAuthStore, SuccessorToken, TokenIssue, TokenKind, TokenRecord,
 };
@@ -55,6 +56,7 @@ run_against_both!(Fixture:
     a_registration_flood_cannot_evict_a_client_that_is_signing_in,
     touched_flood_clients_cannot_evict_a_client_people_use,
     a_client_with_live_grants_is_never_evicted,
+    late_unauthenticated_authorizations_do_not_pin_unused_clients,
     a_full_table_refuses_registrations_with_a_retry_hint,
     oversized_records_are_refused,
     records_at_the_size_limits_are_stored,
@@ -621,7 +623,7 @@ async fn oversized_records_are_refused(store: &dyn AuthStore, _: &FixedClock) {
             ..base()
         },
         NewPendingAuthorization {
-            client_id: over(MAX_ID_BYTES),
+            client_id: over(MAX_CLIENT_ID_BYTES),
             ..base()
         },
         NewPendingAuthorization {
@@ -665,7 +667,7 @@ async fn oversized_records_are_refused(store: &dyn AuthStore, _: &FixedClock) {
             ..base()
         },
         NewAuthorizationCode {
-            client_id: over(MAX_ID_BYTES),
+            client_id: over(MAX_CLIENT_ID_BYTES),
             ..base()
         },
         NewAuthorizationCode {
@@ -697,7 +699,7 @@ async fn oversized_records_are_refused(store: &dyn AuthStore, _: &FixedClock) {
             ..base()
         },
         NewToken {
-            client_id: over(MAX_ID_BYTES),
+            client_id: over(MAX_CLIENT_ID_BYTES),
             ..base()
         },
         NewToken {
@@ -738,7 +740,7 @@ async fn records_at_the_size_limits_are_stored(store: &dyn AuthStore, _: &FixedC
 
     let transaction = NewPendingAuthorization {
         id: at(MAX_ID_BYTES),
-        client_id: at(MAX_ID_BYTES),
+        client_id: at(MAX_CLIENT_ID_BYTES),
         client_name: at(MAX_CLIENT_NAME_BYTES),
         redirect_uri: at(MAX_REDIRECT_URI_BYTES),
         state: Some(at(MAX_STATE_BYTES)),
@@ -754,7 +756,34 @@ async fn records_at_the_size_limits_are_stored(store: &dyn AuthStore, _: &FixedC
         .await
         .expect("take")
         .expect("exists");
+    assert_eq!(found.client_id.len(), MAX_CLIENT_ID_BYTES);
     assert_eq!(found.state, Some(at(MAX_STATE_BYTES)));
+}
+
+async fn late_unauthenticated_authorizations_do_not_pin_unused_clients(
+    store: &dyn AuthStore,
+    clock: &FixedClock,
+) {
+    for id in ["stale-1", "stale-2", "stale-3"] {
+        store.insert_client(new_client(id)).await.expect("register");
+    }
+    // Past the initial registration grace window, none of them were ever used.
+    clock.advance(GRACE + 1);
+    let now = clock.now();
+    // Repeated unauthenticated `/authorize` hits (`steam_id = None`) must not
+    // protect never-used clients from eviction forever.
+    for id in ["stale-1", "stale-2", "stale-3"] {
+        store
+            .put_transaction(pending_for(id, &format!("tx-{id}"), now + GRACE))
+            .await
+            .expect("park");
+    }
+    store
+        .insert_client(new_client("legitimate"))
+        .await
+        .expect("unused clients with only late unauthenticated transactions must be evictable");
+    assert!(!client_exists(store, "stale-1").await);
+    assert!(client_exists(store, "legitimate").await);
 }
 
 async fn pending_authorization_lifecycle(store: &dyn AuthStore, clock: &FixedClock) {

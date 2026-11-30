@@ -88,6 +88,9 @@ jsonschema = { version = "0.63", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 # A paused clock for the task and time-budget tests.
 tokio = { workspace = true, features = ["test-util"] }
+# Steam and IsThereAnyDeal on a local port, for the end-to-end tests of the
+# real composition (`tests/e2e.rs`).
+wiremock = "0.6.5"
 
 [lints]
 workspace = true

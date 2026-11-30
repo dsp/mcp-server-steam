@@ -8,7 +8,7 @@
 //!
 //! [`build_services_with`] takes [`Overrides`] for the few things a test
 //! of the whole composition has to replace: where the upstream services
-//! live, and the clock.
+//! live, how patiently they are asked, and the clock.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +56,13 @@ pub struct Overrides {
     /// Replaces the default rate limits of the authorization server.
     #[cfg(any(test, feature = "testing"))]
     pub oauth_limits: Option<Limits>,
+    /// Replaces the timeouts and the retry policy of the Steam clients, so
+    /// that a test of a failing upstream does not sit out real backoffs.
+    #[cfg(any(test, feature = "testing"))]
+    pub http: Option<steam_mcp_client::HttpConfig>,
+    /// Replaces the client-side rate limits of the Steam clients.
+    #[cfg(any(test, feature = "testing"))]
+    pub rate_limits: Option<steam_mcp_client::RateLimits>,
 }
 
 impl Default for Overrides {
@@ -69,6 +76,10 @@ impl Default for Overrides {
             metadata_fetcher: None,
             #[cfg(any(test, feature = "testing"))]
             oauth_limits: None,
+            #[cfg(any(test, feature = "testing"))]
+            http: None,
+            #[cfg(any(test, feature = "testing"))]
+            rate_limits: None,
         }
     }
 }
@@ -197,9 +208,19 @@ pub async fn build_services_with(config: &Config, overrides: Overrides) -> anyho
     let clients = SteamClients::builder(shared_cache, clock.clone())
         .steam_api_key(config.steam_api_key.as_ref().map(|key| key.expose()))
         .itad_api_key(config.itad_api_key.as_ref().map(|key| key.expose()))
-        .base_urls(overrides.base_urls.clone())
-        .build()
-        .context("cannot set up the Steam clients")?;
+        .base_urls(overrides.base_urls.clone());
+    #[cfg(any(test, feature = "testing"))]
+    let clients = {
+        let clients = match overrides.http.clone() {
+            Some(http) => clients.http(http),
+            None => clients,
+        };
+        match overrides.rate_limits {
+            Some(limits) => clients.rate_limits(limits),
+            None => clients,
+        }
+    };
+    let clients = clients.build().context("cannot set up the Steam clients")?;
 
     let user = resolve_user(
         config.user.as_ref(),
